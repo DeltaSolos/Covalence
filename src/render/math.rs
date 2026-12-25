@@ -1,7 +1,393 @@
-use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use tiny_skia::Pixmap;
 
 use crate::model::{FontFamilyHint, Point, Rect};
 use crate::render::text::{draw_text_rgba, measure_text_width, FontAtlas};
+
+const LATEX_PARSE_CACHE_CAP: usize = 64;
+const MATH_LAYOUT_CACHE_CAP: usize = 16;
+
+#[derive(Debug, Clone)]
+enum ParsedSegment {
+    Math(MathNode),
+    Prose(String),
+}
+
+struct ParsedLatexDoc {
+    lines: Vec<Vec<ParsedSegment>>,
+}
+
+struct LatexParseCache {
+    entries: HashMap<String, (Arc<ParsedLatexDoc>, u64)>,
+    tick: u64,
+}
+
+impl LatexParseCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn get_or_parse(&mut self, value: &str) -> Arc<ParsedLatexDoc> {
+        if let Some((doc, last_used)) = self.entries.get_mut(value) {
+            self.tick = self.tick.wrapping_add(1);
+            *last_used = self.tick;
+            return Arc::clone(doc);
+        }
+        let lines: Vec<Vec<ParsedSegment>> = value
+            .lines()
+            .map(|line| {
+                split_math_segments(line)
+                    .into_iter()
+                    .map(|(is_m, s)| {
+                        if is_m {
+                            ParsedSegment::Math(parse_latex_math(&s))
+                        } else {
+                            ParsedSegment::Prose(s)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let doc = Arc::new(ParsedLatexDoc { lines });
+        if self.entries.len() >= LATEX_PARSE_CACHE_CAP {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries
+            .insert(value.to_string(), (Arc::clone(&doc), self.tick));
+        doc
+    }
+}
+
+fn get_parsed_latex_doc(value: &str) -> Arc<ParsedLatexDoc> {
+    static CACHE: OnceLock<Mutex<LatexParseCache>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(LatexParseCache::new()));
+    if let Ok(mut guard) = lock.lock() {
+        guard.get_or_parse(value)
+    } else {
+        Arc::new(ParsedLatexDoc {
+            lines: value
+                .lines()
+                .map(|line| {
+                    split_math_segments(line)
+                        .into_iter()
+                        .map(|(is_m, s)| {
+                            if is_m {
+                                ParsedSegment::Math(parse_latex_math(&s))
+                            } else {
+                                ParsedSegment::Prose(s)
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Flat reusable arena for single-pass `O(N)` bottom-up measured math layout with zero
+/// per-call heap allocations once warmed.
+#[derive(Clone, Copy, Default)]
+struct MeasuredNodeEntry {
+    metrics: MathBoxMetrics,
+    /// Number of entries in `nodes` occupied by this node + all descendants.
+    subtree_len: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MeasuredMatrixLayout {
+    col_start: u32,
+    col_end: u32,
+    row_start: u32,
+    row_end: u32,
+    total_h: f32,
+}
+
+#[derive(Default)]
+struct MathLayoutArena {
+    nodes: Vec<MeasuredNodeEntry>,
+    matrices: Vec<MeasuredMatrixLayout>,
+    floats: Vec<f32>,
+    pairs: Vec<(f32, f32)>,
+    prose_widths: Vec<f32>,
+    line_dims: Vec<(f32, f32, f32)>,
+}
+
+impl MathLayoutArena {
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.matrices.clear();
+        self.floats.clear();
+        self.pairs.clear();
+        self.prose_widths.clear();
+        self.line_dims.clear();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutCacheKey {
+    serif_font_ptr: usize,
+    sans_font_ptr: usize,
+    avail_w_q: i32,
+    avail_h_q: i32,
+    base_px_q: i32,
+    min_px_q: i32,
+}
+
+struct CachedMathLayout {
+    raw_value: String,
+    parsed: Arc<ParsedLatexDoc>,
+    key: LayoutCacheKey,
+    px: f32,
+    total_h: f32,
+    arena: MathLayoutArena,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct MathLayoutCache {
+    entries: Vec<CachedMathLayout>,
+    tick: u64,
+}
+
+thread_local! {
+    static MATH_ARENA: RefCell<MathLayoutArena> = RefCell::new(MathLayoutArena::default());
+    static MATH_LAYOUT_CACHE: RefCell<MathLayoutCache> = RefCell::new(MathLayoutCache::default());
+}
+
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    ((x + 128) * 257) >> 16
+}
+
+#[inline(always)]
+fn blend_pixel_cov(data: &mut [u8], idx: usize, color: [u8; 4], cov: u32) {
+    if cov == 0 {
+        return;
+    }
+    let ca = color[3] as u32;
+    let src_a = if ca == 255 { cov } else { div255(cov * ca) };
+    if src_a == 0 {
+        return;
+    }
+    let cr = color[0] as u32;
+    let cg = color[1] as u32;
+    let cb = color[2] as u32;
+    if src_a == 255 {
+        data[idx] = cr as u8;
+        data[idx + 1] = cg as u8;
+        data[idx + 2] = cb as u8;
+        data[idx + 3] = 255;
+    } else {
+        let inv_a = 255 - src_a;
+        let dr = data[idx] as u32;
+        let dg = data[idx + 1] as u32;
+        let db = data[idx + 2] as u32;
+        let da = data[idx + 3] as u32;
+        data[idx] = div255(cr * src_a + dr * inv_a) as u8;
+        data[idx + 1] = div255(cg * src_a + dg * inv_a) as u8;
+        data[idx + 2] = div255(cb * src_a + db * inv_a) as u8;
+        data[idx + 3] = (src_a + div255(da * inv_a)).min(255) as u8;
+    }
+}
+
+/// Zero-allocation direct anti-aliased segment rasterizer for math rules, radicals, accents,
+/// and tall delimiters (eliminates `tiny_skia::PathBuilder` + `stroke_path` heap allocations).
+fn draw_aa_segment(pixmap: &mut Pixmap, a: Point, b: Point, color: [u8; 4], width: f32) {
+    if color[3] == 0 || width <= 0.0 {
+        return;
+    }
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let pw_usize = pw as usize;
+    let data = pixmap.data_mut();
+    let half_w = width * 0.5;
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+
+    // Fast path: axis-aligned horizontal bar (fraction bar, vinculum overbar, `\bar`, `\vec` stem)
+    if dy.abs() < 1e-3 {
+        let x0 = a.x.min(b.x);
+        let x1 = a.x.max(b.x);
+        let y_mid = (a.y + b.y) * 0.5;
+        let ix0 = (x0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(pw - 1);
+        let iy0 = ((y_mid - half_w - 0.5).floor() as i32).max(0);
+        let iy1 = ((y_mid + half_w + 0.5).ceil() as i32).min(ph - 1);
+        if ix0 > ix1 || iy0 > iy1 {
+            return;
+        }
+        for py in iy0..=iy1 {
+            let cy = py as f32 + 0.5;
+            let cov_y = (half_w + 0.5 - (cy - y_mid).abs()).clamp(0.0, 1.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            let row = py as usize * pw_usize;
+            for px in ix0..=ix1 {
+                let cx = px as f32 + 0.5;
+                let cov_x = ((cx + 0.5 - x0).min(x1 - (cx - 0.5))).clamp(0.0, 1.0);
+                let cov = (cov_x * cov_y * 255.0 + 0.5) as u32;
+                if cov > 0 {
+                    blend_pixel_cov(data, (row + px as usize) * 4, color, cov);
+                }
+            }
+        }
+        return;
+    }
+
+    // Fast path: axis-aligned vertical bar (`|` delimiter)
+    if dx.abs() < 1e-3 {
+        let y0 = a.y.min(b.y);
+        let y1 = a.y.max(b.y);
+        let x_mid = (a.x + b.x) * 0.5;
+        let ix0 = ((x_mid - half_w - 0.5).floor() as i32).max(0);
+        let ix1 = ((x_mid + half_w + 0.5).ceil() as i32).min(pw - 1);
+        let iy0 = (y0.floor() as i32).max(0);
+        let iy1 = (y1.ceil() as i32).min(ph - 1);
+        if ix0 > ix1 || iy0 > iy1 {
+            return;
+        }
+        for py in iy0..=iy1 {
+            let cy = py as f32 + 0.5;
+            let cov_y = ((cy + 0.5 - y0).min(y1 - (cy - 0.5))).clamp(0.0, 1.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            let row = py as usize * pw_usize;
+            for px in ix0..=ix1 {
+                let cx = px as f32 + 0.5;
+                let cov_x = (half_w + 0.5 - (cx - x_mid).abs()).clamp(0.0, 1.0);
+                let cov = (cov_x * cov_y * 255.0 + 0.5) as u32;
+                if cov > 0 {
+                    blend_pixel_cov(data, (row + px as usize) * 4, color, cov);
+                }
+            }
+        }
+        return;
+    }
+
+    // General diagonal segment: sweep tight perpendicular band along major axis
+    let len2 = dx * dx + dy * dy;
+    let inv_len2 = 1.0 / len2;
+    let pad = half_w + 1.25;
+    let r_outer = half_w + 0.5;
+    let r_outer2 = r_outer * r_outer;
+    let r_inner = (half_w - 0.5).max(0.0);
+    let r_inner2 = r_inner * r_inner;
+
+    if dx.abs() >= dy.abs() {
+        let (p0, p1) = if a.x <= b.x { (a, b) } else { (b, a) };
+        let slope = (p1.y - p0.y) / (p1.x - p0.x);
+        let ix0 = ((p0.x - pad).floor() as i32).max(0);
+        let ix1 = ((p1.x + pad).ceil() as i32).min(pw - 1);
+        let band = (pad * (1.0 + slope * slope).sqrt()).ceil() as i32 + 1;
+        for px in ix0..=ix1 {
+            let cx = px as f32 + 0.5;
+            let t_x = ((cx - p0.x) / (p1.x - p0.x)).clamp(0.0, 1.0);
+            let y_est = p0.y + t_x * (p1.y - p0.y);
+            let iy0 = ((y_est.floor() as i32) - band).max(0);
+            let iy1 = ((y_est.ceil() as i32) + band).min(ph - 1);
+            for py in iy0..=iy1 {
+                let cy = py as f32 + 0.5;
+                let t = (((cx - a.x) * dx + (cy - a.y) * dy) * inv_len2).clamp(0.0, 1.0);
+                let nx = a.x + t * dx - cx;
+                let ny = a.y + t * dy - cy;
+                let d2 = nx * nx + ny * ny;
+                if d2 < r_outer2 {
+                    let cov = if d2 <= r_inner2 {
+                        255
+                    } else {
+                        ((r_outer - d2.sqrt()).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+                    };
+                    if cov > 0 {
+                        blend_pixel_cov(data, (py as usize * pw_usize + px as usize) * 4, color, cov);
+                    }
+                }
+            }
+        }
+    } else {
+        let (p0, p1) = if a.y <= b.y { (a, b) } else { (b, a) };
+        let inv_slope = (p1.x - p0.x) / (p1.y - p0.y);
+        let iy0 = ((p0.y - pad).floor() as i32).max(0);
+        let iy1 = ((p1.y + pad).ceil() as i32).min(ph - 1);
+        let band = (pad * (1.0 + inv_slope * inv_slope).sqrt()).ceil() as i32 + 1;
+        for py in iy0..=iy1 {
+            let cy = py as f32 + 0.5;
+            let t_y = ((cy - p0.y) / (p1.y - p0.y)).clamp(0.0, 1.0);
+            let x_est = p0.x + t_y * (p1.x - p0.x);
+            let ix0 = ((x_est.floor() as i32) - band).max(0);
+            let ix1 = ((x_est.ceil() as i32) + band).min(pw - 1);
+            let row = py as usize * pw_usize;
+            for px in ix0..=ix1 {
+                let cx = px as f32 + 0.5;
+                let t = (((cx - a.x) * dx + (cy - a.y) * dy) * inv_len2).clamp(0.0, 1.0);
+                let nx = a.x + t * dx - cx;
+                let ny = a.y + t * dy - cy;
+                let d2 = nx * nx + ny * ny;
+                if d2 < r_outer2 {
+                    let cov = if d2 <= r_inner2 {
+                        255
+                    } else {
+                        ((r_outer - d2.sqrt()).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+                    };
+                    if cov > 0 {
+                        blend_pixel_cov(data, (row + px as usize) * 4, color, cov);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct MathStrokeBatch;
+
+impl MathStrokeBatch {
+    #[inline]
+    fn new() -> Self {
+        Self
+    }
+
+    #[inline]
+    fn push_line(&mut self, pixmap: &mut Pixmap, a: Point, b: Point, color: [u8; 4], width: f32) {
+        draw_aa_segment(pixmap, a, b, color, width);
+    }
+
+    #[inline]
+    fn push_polyline(
+        &mut self,
+        pixmap: &mut Pixmap,
+        pts: &[(f32, f32)],
+        color: [u8; 4],
+        width: f32,
+    ) {
+        for win in pts.windows(2) {
+            draw_aa_segment(
+                pixmap,
+                Point::new(win[0].0, win[0].1),
+                Point::new(win[1].0, win[1].1),
+                color,
+                width,
+            );
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, _pixmap: &mut Pixmap, _color: [u8; 4]) {}
+}
 
 /// Parsed LaTeX math AST node.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,20 +456,21 @@ pub fn split_math_segments(input: &str) -> Vec<(bool, String)> {
         return vec![(false, input.to_string())];
     }
 
-    let chars: Vec<char> = input.chars().collect();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
     let mut out = Vec::new();
     let mut i = 0;
-    let mut text_buf = String::new();
-    while i < chars.len() {
-        if chars[i] == '$' {
-            let is_display = i + 1 < chars.len() && chars[i + 1] == '$';
+    let mut text_start = 0;
+    while i < len {
+        if bytes[i] == b'$' {
+            let is_display = i + 1 < len && bytes[i + 1] == b'$';
             let delim_len = if is_display { 2 } else { 1 };
             let start = i + delim_len;
             let mut end = None;
             let mut j = start;
-            while j < chars.len() {
-                if chars[j] == '$' {
-                    if !is_display || (j + 1 < chars.len() && chars[j + 1] == '$') {
+            while j < len {
+                if bytes[j] == b'$' {
+                    if !is_display || (j + 1 < len && bytes[j + 1] == b'$') {
                         end = Some(j);
                         break;
                     }
@@ -91,20 +478,19 @@ pub fn split_math_segments(input: &str) -> Vec<(bool, String)> {
                 j += 1;
             }
             if let Some(close_pos) = end {
-                if !text_buf.is_empty() {
-                    out.push((false, std::mem::take(&mut text_buf)));
+                if i > text_start {
+                    out.push((false, input[text_start..i].to_string()));
                 }
-                let math_src: String = chars[start..close_pos].iter().collect();
-                out.push((true, math_src.trim().to_string()));
+                out.push((true, input[start..close_pos].trim().to_string()));
                 i = close_pos + delim_len;
+                text_start = i;
                 continue;
             }
         }
-        text_buf.push(chars[i]);
         i += 1;
     }
-    if !text_buf.is_empty() {
-        out.push((false, text_buf));
+    if text_start < len {
+        out.push((false, input[text_start..].to_string()));
     }
     out
 }
@@ -475,22 +861,44 @@ fn lookup_latex_symbol(cmd: &str) -> String {
     .to_string()
 }
 
+#[inline]
+fn serif_asc_desc(atlas: &FontAtlas, px: f32) -> (f32, f32) {
+    let (base_asc, base_desc, _) = atlas.line_metrics(FontFamilyHint::Serif, px);
+    (base_asc.max(px * 0.72), base_desc.abs().max(px * 0.22))
+}
+
 /// Measures a `MathNode` at font size `px` using `FontAtlas`.
 pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBoxMetrics {
+    let (asc, desc) = serif_asc_desc(atlas, px);
+    measure_math_node_fast(atlas, node, px, asc, desc)
+}
+
+fn measure_math_node_fast(
+    atlas: &FontAtlas,
+    node: &MathNode,
+    px: f32,
+    asc: f32,
+    desc: f32,
+) -> MathBoxMetrics {
     let family = FontFamilyHint::Serif;
-    let (base_asc, base_desc, _) = atlas.line_metrics(family, px);
-    let desc = base_desc.abs().max(px * 0.22);
-    let asc = base_asc.max(px * 0.72);
     match node {
         MathNode::Text(s) | MathNode::Symbol(s) => {
             let is_big_op = matches!(s.as_str(), "∑" | "∏" | "∫" | "∮");
-            let eff_px = if is_big_op { px * 1.45 } else { px };
-            let w = measure_text_width(atlas, family, s, eff_px);
-            let (a, d, _) = atlas.line_metrics(family, eff_px);
-            MathBoxMetrics {
-                width: w,
-                ascent: a.max(eff_px * 0.72),
-                descent: d.abs().max(eff_px * 0.22),
+            if is_big_op {
+                let eff_px = px * 1.45;
+                let w = measure_text_width(atlas, family, s, eff_px);
+                let (a, d) = serif_asc_desc(atlas, eff_px);
+                MathBoxMetrics {
+                    width: w,
+                    ascent: a,
+                    descent: d,
+                }
+            } else {
+                MathBoxMetrics {
+                    width: measure_text_width(atlas, family, s, px),
+                    ascent: asc,
+                    descent: desc,
+                }
             }
         }
         MathNode::Row(items) => {
@@ -498,7 +906,7 @@ pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBox
             let mut max_a = asc * 0.8;
             let mut max_d = desc * 0.8;
             for item in items {
-                let m = measure_math_node(atlas, item, px);
+                let m = measure_math_node_fast(atlas, item, px, asc, desc);
                 w += m.width;
                 max_a = max_a.max(m.ascent);
                 max_d = max_d.max(m.descent);
@@ -511,8 +919,9 @@ pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBox
         }
         MathNode::Frac(num, den) => {
             let sub_px = (px * 0.82).max(6.0);
-            let nm = measure_math_node(atlas, num, sub_px);
-            let dm = measure_math_node(atlas, den, sub_px);
+            let (sa, sd) = serif_asc_desc(atlas, sub_px);
+            let nm = measure_math_node_fast(atlas, num, sub_px, sa, sd);
+            let dm = measure_math_node_fast(atlas, den, sub_px, sa, sd);
             let pad_x = px * 0.22;
             let axis = px * 0.30;
             let gap = px * 0.14;
@@ -523,11 +932,13 @@ pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBox
             }
         }
         MathNode::Sqrt { index, radicand } => {
-            let rm = measure_math_node(atlas, radicand, px);
+            let rm = measure_math_node_fast(atlas, radicand, px, asc, desc);
             let hook_w = px * 0.55;
-            let idx_w = index
-                .as_ref()
-                .map_or(0.0, |idx| measure_math_node(atlas, idx, (px * 0.55).max(5.0)).width * 0.65);
+            let idx_w = index.as_ref().map_or(0.0, |idx| {
+                let idx_px = (px * 0.55).max(5.0);
+                let (ia, id) = serif_asc_desc(atlas, idx_px);
+                measure_math_node_fast(atlas, idx, idx_px, ia, id).width * 0.65
+            });
             MathBoxMetrics {
                 width: idx_w + hook_w + rm.width + px * 0.16,
                 ascent: rm.ascent + px * 0.22,
@@ -535,11 +946,22 @@ pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBox
             }
         }
         MathNode::Script { base, sub, sup } => {
-            let bm = measure_math_node(atlas, base, px);
+            let bm = measure_math_node_fast(atlas, base, px, asc, desc);
             let spx = (px * 0.68).max(5.5);
-            let subm = sub.as_ref().map(|n| measure_math_node(atlas, n, spx));
-            let supm = sup.as_ref().map(|n| measure_math_node(atlas, n, spx));
-            let sw = subm.map_or(0.0, |m| m.width).max(supm.map_or(0.0, |m| m.width));
+            let (sa, sd) = if sub.is_some() || sup.is_some() {
+                serif_asc_desc(atlas, spx)
+            } else {
+                (asc, desc)
+            };
+            let subm = sub
+                .as_ref()
+                .map(|n| measure_math_node_fast(atlas, n, spx, sa, sd));
+            let supm = sup
+                .as_ref()
+                .map(|n| measure_math_node_fast(atlas, n, spx, sa, sd));
+            let sw = subm
+                .map_or(0.0, |m| m.width)
+                .max(supm.map_or(0.0, |m| m.width));
             let mut a = bm.ascent;
             let mut d = bm.descent;
             if let Some(sm) = supm {
@@ -555,7 +977,7 @@ pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBox
             }
         }
         MathNode::Accent { inner, .. } => {
-            let im = measure_math_node(atlas, inner, px);
+            let im = measure_math_node_fast(atlas, inner, px, asc, desc);
             MathBoxMetrics {
                 width: im.width.max(px * 0.45),
                 ascent: im.ascent + px * 0.28,
@@ -563,7 +985,7 @@ pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBox
             }
         }
         MathNode::Delimited { open, close, inner } => {
-            let im = measure_math_node(atlas, inner, px);
+            let im = measure_math_node_fast(atlas, inner, px, asc, desc);
             let dw = if *open != ' ' { px * 0.35 } else { 0.0 }
                 + if *close != ' ' { px * 0.35 } else { 0.0 };
             MathBoxMetrics {
@@ -574,15 +996,23 @@ pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBox
         }
         MathNode::Matrix { open, close, rows } => {
             let cell_px = (px * 0.84).max(6.0);
+            let (ca, cd) = serif_asc_desc(atlas, cell_px);
             let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-            let mut col_w = vec![0.0_f32; ncols];
+            let mut col_w_stack = [0.0_f32; 16];
+            let mut col_w_heap = Vec::new();
+            let col_w: &mut [f32] = if ncols <= 16 {
+                &mut col_w_stack[..ncols]
+            } else {
+                col_w_heap.resize(ncols, 0.0);
+                &mut col_w_heap
+            };
             let mut total_h = 0.0_f32;
             let col_gap = px * 0.5;
             let row_gap = px * 0.25;
             for row in rows {
                 let mut rh = cell_px;
                 for (c, cell) in row.iter().enumerate() {
-                    let cm = measure_math_node(atlas, cell, cell_px);
+                    let cm = measure_math_node_fast(atlas, cell, cell_px, ca, cd);
                     col_w[c] = col_w[c].max(cm.width);
                     rh = rh.max(cm.height());
                 }
@@ -591,8 +1021,8 @@ pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBox
             if rows.len() > 1 {
                 total_h += row_gap * (rows.len() - 1) as f32;
             }
-            let inner_w: f32 = col_w.iter().sum::<f32>()
-                + col_gap * ncols.saturating_sub(1) as f32;
+            let inner_w: f32 =
+                col_w.iter().sum::<f32>() + col_gap * ncols.saturating_sub(1) as f32;
             let dw = if *open != ' ' { px * 0.42 } else { 0.0 }
                 + if *close != ' ' { px * 0.42 } else { 0.0 };
             let half = total_h * 0.5;
@@ -606,6 +1036,220 @@ pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBox
     }
 }
 
+/// Single-pass bottom-up measurement of `node` into `arena`, recording every subtree's metrics
+/// and matrix cell dimensions so `draw_measured_node` is strictly `O(N)` with zero re-measurement.
+fn measure_into_arena(
+    atlas: &FontAtlas,
+    node: &MathNode,
+    px: f32,
+    asc: f32,
+    desc: f32,
+    arena: &mut MathLayoutArena,
+) -> MathBoxMetrics {
+    let my_idx = arena.nodes.len();
+    arena.nodes.push(MeasuredNodeEntry::default());
+    let family = FontFamilyHint::Serif;
+
+    let metrics = match node {
+        MathNode::Text(s) | MathNode::Symbol(s) => {
+            let is_big_op = matches!(s.as_str(), "∑" | "∏" | "∫" | "∮");
+            if is_big_op {
+                let eff_px = px * 1.45;
+                let w = measure_text_width(atlas, family, s, eff_px);
+                let (a, d) = serif_asc_desc(atlas, eff_px);
+                MathBoxMetrics {
+                    width: w,
+                    ascent: a,
+                    descent: d,
+                }
+            } else {
+                MathBoxMetrics {
+                    width: measure_text_width(atlas, family, s, px),
+                    ascent: asc,
+                    descent: desc,
+                }
+            }
+        }
+        MathNode::Row(items) => {
+            let mut w = 0.0_f32;
+            let mut max_a = asc * 0.8;
+            let mut max_d = desc * 0.8;
+            for item in items {
+                let m = measure_into_arena(atlas, item, px, asc, desc, arena);
+                w += m.width;
+                max_a = max_a.max(m.ascent);
+                max_d = max_d.max(m.descent);
+            }
+            MathBoxMetrics {
+                width: w,
+                ascent: max_a,
+                descent: max_d,
+            }
+        }
+        MathNode::Frac(num, den) => {
+            let sub_px = (px * 0.82).max(6.0);
+            let (sa, sd) = serif_asc_desc(atlas, sub_px);
+            let nm = measure_into_arena(atlas, num, sub_px, sa, sd, arena);
+            let dm = measure_into_arena(atlas, den, sub_px, sa, sd, arena);
+            let pad_x = px * 0.22;
+            let axis = px * 0.30;
+            let gap = px * 0.14;
+            MathBoxMetrics {
+                width: nm.width.max(dm.width) + pad_x * 2.0,
+                ascent: axis + gap + nm.height(),
+                descent: (gap + dm.height() - axis).max(dm.height() * 0.55),
+            }
+        }
+        MathNode::Sqrt { index, radicand } => {
+            let idx_w = if let Some(idx) = index {
+                let idx_px = (px * 0.55).max(5.0);
+                let (ia, id) = serif_asc_desc(atlas, idx_px);
+                measure_into_arena(atlas, idx, idx_px, ia, id, arena).width * 0.65
+            } else {
+                0.0
+            };
+            let rm = measure_into_arena(atlas, radicand, px, asc, desc, arena);
+            let hook_w = px * 0.55;
+            MathBoxMetrics {
+                width: idx_w + hook_w + rm.width + px * 0.16,
+                ascent: rm.ascent + px * 0.22,
+                descent: rm.descent,
+            }
+        }
+        MathNode::Script { base, sub, sup } => {
+            let bm = measure_into_arena(atlas, base, px, asc, desc, arena);
+            let spx = (px * 0.68).max(5.5);
+            let (sa, sd) = if sub.is_some() || sup.is_some() {
+                serif_asc_desc(atlas, spx)
+            } else {
+                (asc, desc)
+            };
+            // Preorder: base, then sup, then sub (matches draw_measured_node order!)
+            let supm = sup
+                .as_ref()
+                .map(|n| measure_into_arena(atlas, n, spx, sa, sd, arena));
+            let subm = sub
+                .as_ref()
+                .map(|n| measure_into_arena(atlas, n, spx, sa, sd, arena));
+            let sw = subm
+                .map_or(0.0, |m| m.width)
+                .max(supm.map_or(0.0, |m| m.width));
+            let mut a = bm.ascent;
+            let mut d = bm.descent;
+            if let Some(sm) = supm {
+                a = a.max(bm.ascent * 0.55 + sm.height());
+            }
+            if let Some(sm) = subm {
+                d = d.max(bm.descent + sm.height() * 0.55);
+            }
+            MathBoxMetrics {
+                width: bm.width + sw + px * 0.08,
+                ascent: a,
+                descent: d,
+            }
+        }
+        MathNode::Accent { inner, .. } => {
+            let im = measure_into_arena(atlas, inner, px, asc, desc, arena);
+            MathBoxMetrics {
+                width: im.width.max(px * 0.45),
+                ascent: im.ascent + px * 0.28,
+                descent: im.descent,
+            }
+        }
+        MathNode::Delimited { open, close, inner } => {
+            let im = measure_into_arena(atlas, inner, px, asc, desc, arena);
+            let dw = if *open != ' ' { px * 0.35 } else { 0.0 }
+                + if *close != ' ' { px * 0.35 } else { 0.0 };
+            MathBoxMetrics {
+                width: im.width + dw + px * 0.12,
+                ascent: im.ascent + px * 0.08,
+                descent: im.descent + px * 0.08,
+            }
+        }
+        MathNode::Matrix { open, close, rows } => {
+            let mat_idx = arena.matrices.len();
+            arena.matrices.push(MeasuredMatrixLayout::default());
+
+            let cell_px = (px * 0.84).max(6.0);
+            let (ca, cd) = serif_asc_desc(atlas, cell_px);
+            let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+            let nrows = rows.len();
+
+            let mut col_w_stack = [0.0_f32; 16];
+            let mut col_w_heap = Vec::new();
+            let col_w: &mut [f32] = if ncols <= 16 {
+                &mut col_w_stack[..ncols]
+            } else {
+                col_w_heap.resize(ncols, 0.0);
+                &mut col_w_heap
+            };
+
+            let mut row_m_stack = [(0.0_f32, 0.0_f32); 16];
+            let mut row_m_heap = Vec::new();
+            let row_m: &mut [(f32, f32)] = if nrows <= 16 {
+                &mut row_m_stack[..nrows]
+            } else {
+                row_m_heap.resize(nrows, (0.0, 0.0));
+                &mut row_m_heap
+            };
+
+            let col_gap = px * 0.5;
+            let row_gap = px * 0.25;
+            let mut total_h = 0.0_f32;
+            for (r_idx, row) in rows.iter().enumerate() {
+                let mut max_a = cell_px * 0.72;
+                let mut max_d = cell_px * 0.25;
+                for (c, cell) in row.iter().enumerate() {
+                    let cm = measure_into_arena(atlas, cell, cell_px, ca, cd, arena);
+                    col_w[c] = col_w[c].max(cm.width);
+                    max_a = max_a.max(cm.ascent);
+                    max_d = max_d.max(cm.descent);
+                }
+                row_m[r_idx] = (max_a, max_d);
+                total_h += max_a + max_d;
+            }
+            if nrows > 1 {
+                total_h += row_gap * (nrows - 1) as f32;
+            }
+
+            let col_start = arena.floats.len() as u32;
+            arena.floats.extend_from_slice(col_w);
+            let col_end = arena.floats.len() as u32;
+
+            let row_start = arena.pairs.len() as u32;
+            arena.pairs.extend_from_slice(row_m);
+            let row_end = arena.pairs.len() as u32;
+
+            arena.matrices[mat_idx] = MeasuredMatrixLayout {
+                col_start,
+                col_end,
+                row_start,
+                row_end,
+                total_h,
+            };
+
+            let inner_w: f32 =
+                col_w.iter().sum::<f32>() + col_gap * ncols.saturating_sub(1) as f32;
+            let dw = if *open != ' ' { px * 0.42 } else { 0.0 }
+                + if *close != ' ' { px * 0.42 } else { 0.0 };
+            let half = total_h * 0.5;
+            let axis = px * 0.30;
+            MathBoxMetrics {
+                width: inner_w + dw + px * 0.24,
+                ascent: half + axis,
+                descent: (half - axis).max(px * 0.2),
+            }
+        }
+    };
+
+    let subtree_len = (arena.nodes.len() - my_idx) as u32;
+    arena.nodes[my_idx] = MeasuredNodeEntry {
+        metrics,
+        subtree_len,
+    };
+    metrics
+}
+
 /// Renders a `MathNode` onto `pixmap` with its math baseline at `(x, baseline_y)`.
 pub fn draw_math_node(
     pixmap: &mut Pixmap,
@@ -616,8 +1260,49 @@ pub fn draw_math_node(
     px: f32,
     color: [u8; 4],
 ) {
+    MATH_ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena.clear();
+        let (asc, desc) = serif_asc_desc(atlas, px);
+        measure_into_arena(atlas, node, px, asc, desc, &mut arena);
+        let mut cursor = 0usize;
+        let mut mat_cursor = 0usize;
+        let mut strokes = MathStrokeBatch::new();
+        draw_measured_node(
+            pixmap,
+            atlas,
+            node,
+            x,
+            baseline_y,
+            px,
+            color,
+            &arena,
+            &mut cursor,
+            &mut mat_cursor,
+            &mut strokes,
+        );
+        strokes.flush(pixmap, color);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_measured_node(
+    pixmap: &mut Pixmap,
+    atlas: &FontAtlas,
+    node: &MathNode,
+    x: f32,
+    baseline_y: f32,
+    px: f32,
+    color: [u8; 4],
+    arena: &MathLayoutArena,
+    cursor: &mut usize,
+    mat_cursor: &mut usize,
+    strokes: &mut MathStrokeBatch,
+) {
+    *cursor += 1;
     let family = FontFamilyHint::Serif;
     let sw = (px * 0.068).clamp(0.9, 2.6);
+
     match node {
         MathNode::Text(s) | MathNode::Symbol(s) => {
             let is_big_op = matches!(s.as_str(), "∑" | "∏" | "∫" | "∮");
@@ -628,21 +1313,28 @@ pub fn draw_math_node(
         MathNode::Row(items) => {
             let mut cx = x;
             for item in items {
-                let m = measure_math_node(atlas, item, px);
-                draw_math_node(pixmap, atlas, item, cx, baseline_y, px, color);
+                let m = arena.nodes[*cursor].metrics;
+                draw_measured_node(
+                    pixmap, atlas, item, cx, baseline_y, px, color, arena, cursor, mat_cursor,
+                    strokes,
+                );
                 cx += m.width;
             }
         }
         MathNode::Frac(num, den) => {
             let sub_px = (px * 0.82).max(6.0);
-            let nm = measure_math_node(atlas, num, sub_px);
-            let dm = measure_math_node(atlas, den, sub_px);
+            let num_idx = *cursor;
+            let num_entry = arena.nodes[num_idx];
+            let nm = num_entry.metrics;
+            let den_idx = num_idx + num_entry.subtree_len as usize;
+            let dm = arena.nodes[den_idx].metrics;
+
             let pad_x = px * 0.22;
             let w = nm.width.max(dm.width) + pad_x * 2.0;
             let axis_y = baseline_y - px * 0.30;
             let gap = px * 0.14;
             // Fraction bar
-            draw_math_line(
+            strokes.push_line(
                 pixmap,
                 Point::new(x + pad_x * 0.4, axis_y),
                 Point::new(x + w - pad_x * 0.4, axis_y),
@@ -652,24 +1344,43 @@ pub fn draw_math_node(
             // Numerator centered above bar
             let nx = x + (w - nm.width) * 0.5;
             let ny = axis_y - gap - nm.descent;
-            draw_math_node(pixmap, atlas, num, nx, ny, sub_px, color);
+            draw_measured_node(
+                pixmap, atlas, num, nx, ny, sub_px, color, arena, cursor, mat_cursor, strokes,
+            );
             // Denominator centered below bar
             let dx = x + (w - dm.width) * 0.5;
             let dy = axis_y + gap + dm.ascent;
-            draw_math_node(pixmap, atlas, den, dx, dy, sub_px, color);
+            draw_measured_node(
+                pixmap, atlas, den, dx, dy, sub_px, color, arena, cursor, mat_cursor, strokes,
+            );
         }
         MathNode::Sqrt { index, radicand } => {
-            let rm = measure_math_node(atlas, radicand, px);
             let hook_w = px * 0.55;
             let idx_px = (px * 0.55).max(5.0);
-            let idx_w = index
-                .as_ref()
-                .map_or(0.0, |idx| measure_math_node(atlas, idx, idx_px).width * 0.65);
+            let (idx_w, rm) = if index.is_some() {
+                let idx_entry = arena.nodes[*cursor];
+                let rad_idx = *cursor + idx_entry.subtree_len as usize;
+                (idx_entry.metrics.width * 0.65, arena.nodes[rad_idx].metrics)
+            } else {
+                (0.0, arena.nodes[*cursor].metrics)
+            };
             let rx = x + idx_w + hook_w;
             let top_y = baseline_y - rm.ascent - px * 0.14;
             let bot_y = baseline_y + rm.descent * 0.4;
             if let Some(idx) = index {
-                draw_math_node(pixmap, atlas, idx, x, top_y + px * 0.45, idx_px, color);
+                draw_measured_node(
+                    pixmap,
+                    atlas,
+                    idx,
+                    x,
+                    top_y + px * 0.45,
+                    idx_px,
+                    color,
+                    arena,
+                    cursor,
+                    mat_cursor,
+                    strokes,
+                );
             }
             // Crisp radical checkmark + vinculum overbar
             let pts = [
@@ -679,39 +1390,50 @@ pub fn draw_math_node(
                 (rx - px * 0.06, top_y),
                 (rx + rm.width + px * 0.10, top_y),
             ];
-            draw_math_polyline(pixmap, &pts, color, sw);
-            draw_math_node(pixmap, atlas, radicand, rx, baseline_y, px, color);
+            strokes.push_polyline(pixmap, &pts, color, sw);
+            draw_measured_node(
+                pixmap, atlas, radicand, rx, baseline_y, px, color, arena, cursor, mat_cursor,
+                strokes,
+            );
         }
         MathNode::Script { base, sub, sup } => {
-            let bm = measure_math_node(atlas, base, px);
-            draw_math_node(pixmap, atlas, base, x, baseline_y, px, color);
+            let bm = arena.nodes[*cursor].metrics;
+            draw_measured_node(
+                pixmap, atlas, base, x, baseline_y, px, color, arena, cursor, mat_cursor, strokes,
+            );
             let spx = (px * 0.68).max(5.5);
             let sx = x + bm.width + px * 0.04;
             if let Some(sup_node) = sup {
-                let sm = measure_math_node(atlas, sup_node, spx);
+                let sm = arena.nodes[*cursor].metrics;
                 let sy = baseline_y - bm.ascent * 0.55 - sm.descent;
-                draw_math_node(pixmap, atlas, sup_node, sx, sy, spx, color);
+                draw_measured_node(
+                    pixmap, atlas, sup_node, sx, sy, spx, color, arena, cursor, mat_cursor, strokes,
+                );
             }
             if let Some(sub_node) = sub {
-                let sm = measure_math_node(atlas, sub_node, spx);
+                let sm = arena.nodes[*cursor].metrics;
                 let sy = baseline_y + sm.ascent * 0.45;
-                draw_math_node(pixmap, atlas, sub_node, sx, sy, spx, color);
+                draw_measured_node(
+                    pixmap, atlas, sub_node, sx, sy, spx, color, arena, cursor, mat_cursor, strokes,
+                );
             }
         }
         MathNode::Accent { kind, inner } => {
-            let im = measure_math_node(atlas, inner, px);
-            draw_math_node(pixmap, atlas, inner, x, baseline_y, px, color);
+            let im = arena.nodes[*cursor].metrics;
+            draw_measured_node(
+                pixmap, atlas, inner, x, baseline_y, px, color, arena, cursor, mat_cursor, strokes,
+            );
             let ay = baseline_y - im.ascent - px * 0.12;
             let x0 = x + px * 0.04;
             let x1 = (x + im.width - px * 0.04).max(x0 + px * 0.35);
             match kind {
                 AccentKind::Bar => {
-                    draw_math_line(pixmap, Point::new(x0, ay), Point::new(x1, ay), color, sw);
+                    strokes.push_line(pixmap, Point::new(x0, ay), Point::new(x1, ay), color, sw);
                 }
                 AccentKind::Vec => {
-                    draw_math_line(pixmap, Point::new(x0, ay), Point::new(x1, ay), color, sw);
+                    strokes.push_line(pixmap, Point::new(x0, ay), Point::new(x1, ay), color, sw);
                     let ah = px * 0.14;
-                    draw_math_polyline(
+                    strokes.push_polyline(
                         pixmap,
                         &[(x1 - ah, ay - ah * 0.6), (x1, ay), (x1 - ah, ay + ah * 0.6)],
                         color,
@@ -721,7 +1443,7 @@ pub fn draw_math_node(
                 AccentKind::Hat => {
                     let mid = (x0 + x1) * 0.5;
                     let ah = px * 0.16;
-                    draw_math_polyline(
+                    strokes.push_polyline(
                         pixmap,
                         &[(x0, ay + ah * 0.4), (mid, ay - ah), (x1, ay + ah * 0.4)],
                         color,
@@ -730,7 +1452,7 @@ pub fn draw_math_node(
                 }
                 AccentKind::Dot => {
                     let mid = (x0 + x1) * 0.5;
-                    draw_math_line(
+                    strokes.push_line(
                         pixmap,
                         Point::new(mid - sw * 0.6, ay),
                         Point::new(mid + sw * 0.6, ay),
@@ -741,49 +1463,38 @@ pub fn draw_math_node(
             }
         }
         MathNode::Delimited { open, close, inner } => {
-            let im = measure_math_node(atlas, inner, px);
+            let im = arena.nodes[*cursor].metrics;
             let top_y = baseline_y - im.ascent - px * 0.05;
             let bot_y = baseline_y + im.descent + px * 0.05;
             let mut cx = x;
             if *open != ' ' {
-                draw_tall_delim(pixmap, *open, cx, top_y, bot_y, px * 0.35, color, sw);
+                push_tall_delim(strokes, pixmap, *open, cx, top_y, bot_y, px * 0.35, color, sw);
                 cx += px * 0.40;
             }
-            draw_math_node(pixmap, atlas, inner, cx, baseline_y, px, color);
+            draw_measured_node(
+                pixmap, atlas, inner, cx, baseline_y, px, color, arena, cursor, mat_cursor, strokes,
+            );
             cx += im.width + px * 0.06;
             if *close != ' ' {
-                draw_tall_delim(pixmap, *close, cx, top_y, bot_y, px * 0.35, color, sw);
+                push_tall_delim(strokes, pixmap, *close, cx, top_y, bot_y, px * 0.35, color, sw);
             }
         }
         MathNode::Matrix { open, close, rows } => {
+            let mat = arena.matrices[*mat_cursor];
+            *mat_cursor += 1;
+            let col_w = &arena.floats[mat.col_start as usize..mat.col_end as usize];
+            let row_m = &arena.pairs[mat.row_start as usize..mat.row_end as usize];
+            let ncols = col_w.len();
             let cell_px = (px * 0.84).max(6.0);
-            let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-            let mut col_w = vec![0.0_f32; ncols];
-            let mut row_m: Vec<(f32, f32)> = Vec::with_capacity(rows.len());
             let col_gap = px * 0.5;
             let row_gap = px * 0.25;
-            let mut total_h = 0.0_f32;
-            for row in rows {
-                let mut max_a = cell_px * 0.72;
-                let mut max_d = cell_px * 0.25;
-                for (c, cell) in row.iter().enumerate() {
-                    let cm = measure_math_node(atlas, cell, cell_px);
-                    col_w[c] = col_w[c].max(cm.width);
-                    max_a = max_a.max(cm.ascent);
-                    max_d = max_d.max(cm.descent);
-                }
-                row_m.push((max_a, max_d));
-                total_h += max_a + max_d;
-            }
-            if rows.len() > 1 {
-                total_h += row_gap * (rows.len() - 1) as f32;
-            }
             let axis_y = baseline_y - px * 0.30;
-            let top_y = axis_y - total_h * 0.5;
-            let bot_y = axis_y + total_h * 0.5;
+            let top_y = axis_y - mat.total_h * 0.5;
+            let bot_y = axis_y + mat.total_h * 0.5;
+
             let mut cx = x;
             if *open != ' ' {
-                draw_tall_delim(pixmap, *open, cx, top_y, bot_y, px * 0.40, color, sw);
+                push_tall_delim(strokes, pixmap, *open, cx, top_y, bot_y, px * 0.40, color, sw);
                 cx += px * 0.46;
             }
             let inner_x0 = cx;
@@ -793,8 +1504,8 @@ pub fn draw_math_node(
                 let row_bl = cur_y + ra;
                 let mut cell_x = inner_x0;
                 for (c, cell) in row.iter().enumerate() {
-                    let cm = measure_math_node(atlas, cell, cell_px);
-                    draw_math_node(
+                    let cm = arena.nodes[*cursor].metrics;
+                    draw_measured_node(
                         pixmap,
                         atlas,
                         cell,
@@ -802,15 +1513,20 @@ pub fn draw_math_node(
                         row_bl,
                         cell_px,
                         color,
+                        arena,
+                        cursor,
+                        mat_cursor,
+                        strokes,
                     );
                     cell_x += col_w[c] + col_gap;
                 }
                 cur_y += ra + rd + row_gap;
             }
-            let inner_w: f32 = col_w.iter().sum::<f32>()
-                + col_gap * ncols.saturating_sub(1) as f32;
+            let inner_w: f32 =
+                col_w.iter().sum::<f32>() + col_gap * ncols.saturating_sub(1) as f32;
             if *close != ' ' {
-                draw_tall_delim(
+                push_tall_delim(
+                    strokes,
                     pixmap,
                     *close,
                     inner_x0 + inner_w + px * 0.08,
@@ -823,6 +1539,73 @@ pub fn draw_math_node(
             }
         }
     }
+}
+
+fn measure_doc_fit_dims(atlas: &FontAtlas, parsed: &[Vec<ParsedSegment>], px: f32) -> (f32, f32) {
+    let (asc, desc) = serif_asc_desc(atlas, px);
+    let mut max_line_w = 0.0_f32;
+    let mut total_h = 0.0_f32;
+    for segs in parsed {
+        let mut lw = 0.0_f32;
+        let mut lh = px * 1.1;
+        for seg in segs {
+            match seg {
+                ParsedSegment::Math(node) => {
+                    let m = measure_math_node_fast(atlas, node, px, asc, desc);
+                    lw += m.width;
+                    lh = lh.max(m.height());
+                }
+                ParsedSegment::Prose(txt) => {
+                    lw += measure_text_width(atlas, FontFamilyHint::Sans, txt, px * 0.92);
+                }
+            }
+        }
+        max_line_w = max_line_w.max(lw);
+        total_h += lh + px * 0.25;
+    }
+    (max_line_w, total_h)
+}
+
+fn measure_doc_into_arena(
+    atlas: &FontAtlas,
+    parsed: &[Vec<ParsedSegment>],
+    px: f32,
+    arena: &mut MathLayoutArena,
+) -> (f32, f32, f32) {
+    arena.clear();
+    let (asc, desc) = serif_asc_desc(atlas, px);
+    let mut max_line_w = 0.0_f32;
+    let mut fit_total_h = 0.0_f32;
+    let mut render_total_h = 0.0_f32;
+
+    for segs in parsed {
+        let mut lw = 0.0_f32;
+        let mut lh = px * 1.1;
+        let mut max_a = px * 0.75;
+        let mut max_d = px * 0.25;
+        for seg in segs {
+            match seg {
+                ParsedSegment::Math(node) => {
+                    let m = measure_into_arena(atlas, node, px, asc, desc, arena);
+                    lw += m.width;
+                    lh = lh.max(m.height());
+                    max_a = max_a.max(m.ascent);
+                    max_d = max_d.max(m.descent);
+                }
+                ParsedSegment::Prose(txt) => {
+                    let tw = measure_text_width(atlas, FontFamilyHint::Sans, txt, px * 0.92);
+                    arena.prose_widths.push(tw);
+                    lw += tw;
+                }
+            }
+        }
+        arena.line_dims.push((lw, max_a, max_d));
+        max_line_w = max_line_w.max(lw);
+        fit_total_h += lh + px * 0.25;
+        render_total_h += max_a + max_d + px * 0.22;
+    }
+
+    (max_line_w, fit_total_h, render_total_h)
 }
 
 /// Renders a math-containing field's text inside `rect`, automatically choosing a **larger,
@@ -839,128 +1622,177 @@ pub fn draw_latex_field_rendered(
     min_px: f32,
     color: [u8; 4],
 ) {
-    let lines: Vec<&str> = value.lines().collect();
-    if lines.is_empty() {
-        return;
-    }
     let avail_w = (rect.w - pad_x * 2.0).max(8.0);
     let avail_h = (rect.h - 6.0).max(8.0);
 
-    // Boost display math font size generously inside spacious math/drawing boxes so equations
-    // are immediately legible once you finish typing compact LaTeX!
-    let target_max_px = if rect.h >= base_px * 2.4 {
-        (base_px * 1.65).min((avail_h / lines.len() as f32) * 0.52).max(base_px * 1.15)
-    } else {
-        (base_px * 1.15).min(avail_h * 0.72).max(min_px)
+    let layout_key = LayoutCacheKey {
+        serif_font_ptr: atlas
+            .font(FontFamilyHint::Serif)
+            .map_or(0, |f| f as *const _ as usize),
+        sans_font_ptr: atlas
+            .font(FontFamilyHint::Sans)
+            .map_or(0, |f| f as *const _ as usize),
+        avail_w_q: (avail_w * 10.0).round() as i32,
+        avail_h_q: (avail_h * 10.0).round() as i32,
+        base_px_q: (base_px * 10.0).round() as i32,
+        min_px_q: (min_px * 10.0).round() as i32,
     };
 
-    // Parse each line's segments once
-    let parsed_lines: Vec<Vec<(bool, MathNode, String)>> = lines
-        .iter()
-        .map(|line| {
-            split_math_segments(line)
-                .into_iter()
-                .map(|(is_m, s)| {
-                    let node = if is_m {
-                        parse_latex_math(&s)
-                    } else {
-                        MathNode::Text(s.clone())
-                    };
-                    (is_m, node, s)
-                })
-                .collect()
-        })
-        .collect();
+    MATH_LAYOUT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.tick = cache.tick.wrapping_add(1);
+        let cur_tick = cache.tick;
 
-    // Auto-fit font size downward only if needed so rendered math fits inside `rect` cleanly
-    let mut px = target_max_px.max(min_px);
-    for _ in 0..16 {
-        let mut max_line_w = 0.0_f32;
-        let mut total_h = 0.0_f32;
-        for segs in &parsed_lines {
-            let mut lw = 0.0_f32;
-            let mut lh = px * 1.1;
-            for (is_m, node, txt) in segs {
-                if *is_m {
-                    let m = measure_math_node(atlas, node, px);
-                    lw += m.width;
-                    lh = lh.max(m.height());
-                } else {
-                    lw += measure_text_width(atlas, FontFamilyHint::Sans, txt, px * 0.92);
+        let slot_idx = cache
+            .entries
+            .iter()
+            .position(|e| e.key == layout_key && e.raw_value == value);
+
+        let idx = if let Some(hit_idx) = slot_idx {
+            cache.entries[hit_idx].last_used = cur_tick;
+            hit_idx
+        } else {
+            let parsed_doc = get_parsed_latex_doc(value);
+            if parsed_doc.lines.is_empty() {
+                return;
+            }
+            let target_max_px = if rect.h >= base_px * 2.4 {
+                (base_px * 1.65)
+                    .min((avail_h / parsed_doc.lines.len() as f32) * 0.52)
+                    .max(base_px * 1.15)
+            } else {
+                (base_px * 1.15).min(avail_h * 0.72).max(min_px)
+            };
+
+            let dst_idx = if cache.entries.len() < MATH_LAYOUT_CACHE_CAP {
+                cache.entries.push(CachedMathLayout {
+                    raw_value: value.to_string(),
+                    parsed: parsed_doc,
+                    key: layout_key,
+                    px: 0.0,
+                    total_h: 0.0,
+                    arena: MathLayoutArena::default(),
+                    last_used: cur_tick,
+                });
+                cache.entries.len() - 1
+            } else {
+                let oldest = cache
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                cache.entries[oldest].raw_value.clear();
+                cache.entries[oldest].raw_value.push_str(value);
+                cache.entries[oldest].parsed = parsed_doc;
+                cache.entries[oldest].key = layout_key;
+                cache.entries[oldest].last_used = cur_tick;
+                oldest
+            };
+
+            let slot = &mut cache.entries[dst_idx];
+            let parsed = &slot.parsed.lines;
+            // Fast path: try `target_max_px` directly into the arena so if it fits (common case),
+            // we draw in a single `O(N)` measurement pass with zero extra passes!
+            let mut px = target_max_px.max(min_px);
+            let (max_w, fit_h, mut total_h) =
+                measure_doc_into_arena(atlas, parsed, px, &mut slot.arena);
+            if (max_w > avail_w || fit_h > avail_h) && px > min_px {
+                // Binary search largest font size in `[min_px, px]` that fits cleanly inside `rect`.
+                let mut lo = min_px;
+                let mut hi = px;
+                let mut best = min_px;
+                for _ in 0..6 {
+                    let mid = (lo + hi) * 0.5;
+                    let (w, h) = measure_doc_fit_dims(atlas, parsed, mid);
+                    if w <= avail_w && h <= avail_h {
+                        best = mid;
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                px = best;
+                let (_, _, rh) = measure_doc_into_arena(atlas, parsed, px, &mut slot.arena);
+                total_h = rh;
+            }
+            slot.px = px;
+            slot.total_h = total_h;
+            dst_idx
+        };
+
+        let entry = &cache.entries[idx];
+        let parsed = &entry.parsed.lines;
+        let px = entry.px;
+        let total_h = entry.total_h;
+        let arena = &entry.arena;
+
+        let mut cur_y = if rect.h >= total_h + 6.0 {
+            rect.y + (rect.h - total_h) * 0.5
+        } else {
+            rect.y + 3.0
+        };
+
+        let mut node_cursor = 0usize;
+        let mut mat_cursor = 0usize;
+        let mut prose_cursor = 0usize;
+        let mut strokes = MathStrokeBatch::new();
+
+        for (line_idx, segs) in parsed.iter().enumerate() {
+            let (lw, la, ld) = arena.line_dims[line_idx];
+            let baseline_y = cur_y + la;
+            if baseline_y - la > rect.bottom() {
+                break;
+            }
+            // Center pure math display lines in spacious boxes; left-align mixed prose
+            let pure_math = segs.len() == 1 && matches!(segs[0], ParsedSegment::Math(_));
+            let mut cx = if pure_math && rect.h >= px * 2.0 && lw < avail_w {
+                rect.x + pad_x + (avail_w - lw) * 0.5
+            } else {
+                rect.x + pad_x
+            };
+            for seg in segs {
+                match seg {
+                    ParsedSegment::Math(node) => {
+                        let m = arena.nodes[node_cursor].metrics;
+                        draw_measured_node(
+                            pixmap,
+                            atlas,
+                            node,
+                            cx,
+                            baseline_y,
+                            px,
+                            color,
+                            arena,
+                            &mut node_cursor,
+                            &mut mat_cursor,
+                            &mut strokes,
+                        );
+                        cx += m.width;
+                    }
+                    ParsedSegment::Prose(txt) => {
+                        let tw = arena.prose_widths[prose_cursor];
+                        prose_cursor += 1;
+                        let mut pm = pixmap.as_mut();
+                        draw_text_rgba(
+                            &mut pm,
+                            atlas,
+                            FontFamilyHint::Sans,
+                            txt,
+                            cx,
+                            baseline_y,
+                            px * 0.92,
+                            color,
+                        );
+                        cx += tw;
+                    }
                 }
             }
-            max_line_w = max_line_w.max(lw);
-            total_h += lh + px * 0.25;
+            cur_y += la + ld + px * 0.22;
         }
-        if (max_line_w <= avail_w && total_h <= avail_h) || px <= min_px {
-            break;
-        }
-        px = (px * 0.88).max(min_px);
-    }
-
-    // Center vertically inside tall display math boxes, or align neatly in single-line fields
-    let mut line_dims: Vec<(f32, f32, f32)> = Vec::with_capacity(parsed_lines.len());
-    let mut total_h = 0.0_f32;
-    for segs in &parsed_lines {
-        let mut lw = 0.0_f32;
-        let mut max_a = px * 0.75;
-        let mut max_d = px * 0.25;
-        for (is_m, node, txt) in segs {
-            if *is_m {
-                let m = measure_math_node(atlas, node, px);
-                lw += m.width;
-                max_a = max_a.max(m.ascent);
-                max_d = max_d.max(m.descent);
-            } else {
-                lw += measure_text_width(atlas, FontFamilyHint::Sans, txt, px * 0.92);
-            }
-        }
-        line_dims.push((lw, max_a, max_d));
-        total_h += max_a + max_d + px * 0.22;
-    }
-
-    let mut cur_y = if rect.h >= total_h + 6.0 {
-        rect.y + (rect.h - total_h) * 0.5
-    } else {
-        rect.y + 3.0
-    };
-
-    for (line_idx, segs) in parsed_lines.iter().enumerate() {
-        let (lw, la, ld) = line_dims[line_idx];
-        let baseline_y = cur_y + la;
-        if baseline_y - la > rect.bottom() {
-            break;
-        }
-        // Center pure math display lines in spacious boxes; left-align mixed prose
-        let pure_math = segs.len() == 1 && segs[0].0;
-        let mut cx = if pure_math && rect.h >= px * 2.0 && lw < avail_w {
-            rect.x + pad_x + (avail_w - lw) * 0.5
-        } else {
-            rect.x + pad_x
-        };
-        for (is_m, node, txt) in segs {
-            if *is_m {
-                let m = measure_math_node(atlas, node, px);
-                draw_math_node(pixmap, atlas, node, cx, baseline_y, px, color);
-                cx += m.width;
-            } else {
-                let tw = measure_text_width(atlas, FontFamilyHint::Sans, txt, px * 0.92);
-                let mut pm = pixmap.as_mut();
-                draw_text_rgba(
-                    &mut pm,
-                    atlas,
-                    FontFamilyHint::Sans,
-                    txt,
-                    cx,
-                    baseline_y,
-                    px * 0.92,
-                    color,
-                );
-                cx += tw;
-            }
-        }
-        cur_y += la + ld + px * 0.22;
-    }
+        strokes.flush(pixmap, color);
+    });
 }
 
 /// Converts a LaTeX math string to a readable Unicode fallback string for standard PDF text export.
@@ -1044,7 +1876,9 @@ fn write_node_unicode(node: &MathNode, out: &mut String) {
     }
 }
 
-fn draw_tall_delim(
+#[allow(clippy::too_many_arguments)]
+fn push_tall_delim(
+    strokes: &mut MathStrokeBatch,
     pixmap: &mut Pixmap,
     ch: char,
     x: f32,
@@ -1064,7 +1898,7 @@ fn draw_tall_delim(
                 (x + w * 0.25, bot_y - (bot_y - top_y) * 0.25),
                 (x + w * 0.85, bot_y),
             ];
-            draw_math_polyline(pixmap, &pts, color, sw);
+            strokes.push_polyline(pixmap, &pts, color, sw);
         }
         ')' => {
             let pts = [
@@ -1074,7 +1908,7 @@ fn draw_tall_delim(
                 (x + w * 0.75, bot_y - (bot_y - top_y) * 0.25),
                 (x + w * 0.15, bot_y),
             ];
-            draw_math_polyline(pixmap, &pts, color, sw);
+            strokes.push_polyline(pixmap, &pts, color, sw);
         }
         '[' => {
             let pts = [
@@ -1083,7 +1917,7 @@ fn draw_tall_delim(
                 (x + w * 0.2, bot_y),
                 (x + w * 0.85, bot_y),
             ];
-            draw_math_polyline(pixmap, &pts, color, sw);
+            strokes.push_polyline(pixmap, &pts, color, sw);
         }
         ']' => {
             let pts = [
@@ -1092,10 +1926,10 @@ fn draw_tall_delim(
                 (x + w * 0.8, bot_y),
                 (x + w * 0.15, bot_y),
             ];
-            draw_math_polyline(pixmap, &pts, color, sw);
+            strokes.push_polyline(pixmap, &pts, color, sw);
         }
         '|' => {
-            draw_math_line(
+            strokes.push_line(
                 pixmap,
                 Point::new(x + w * 0.5, top_y),
                 Point::new(x + w * 0.5, bot_y),
@@ -1104,47 +1938,6 @@ fn draw_tall_delim(
             );
         }
         _ => {}
-    }
-}
-
-fn draw_math_line(pixmap: &mut Pixmap, a: Point, b: Point, color: [u8; 4], width: f32) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(a.x, a.y);
-    pb.line_to(b.x, b.y);
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
-        paint.anti_alias = true;
-        let st = SkiaStroke {
-            width,
-            line_cap: LineCap::Butt,
-            line_join: LineJoin::Miter,
-            ..Default::default()
-        };
-        pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
-    }
-}
-
-fn draw_math_polyline(pixmap: &mut Pixmap, pts: &[(f32, f32)], color: [u8; 4], width: f32) {
-    if pts.len() < 2 {
-        return;
-    }
-    let mut pb = PathBuilder::new();
-    pb.move_to(pts[0].0, pts[0].1);
-    for &(x, y) in &pts[1..] {
-        pb.line_to(x, y);
-    }
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
-        paint.anti_alias = true;
-        let st = SkiaStroke {
-            width,
-            line_cap: LineCap::Butt,
-            line_join: LineJoin::Miter,
-            ..Default::default()
-        };
-        pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
     }
 }
 

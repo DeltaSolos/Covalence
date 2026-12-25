@@ -1,17 +1,49 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fontdue::{Font, FontSettings};
 use tiny_skia::PixmapMut;
 
 use crate::model::FontFamilyHint;
 
+const GLYPH_CACHE_LIMIT: usize = 4096;
+const STYLED_FAMILY_CACHE_LIMIT: usize = 128;
+const FALLBACK_FONT_ID: u32 = 255;
+const FIRST_STYLED_FONT_ID: u32 = 256;
+
+#[derive(Default)]
+struct FastGlyphHasher(u64);
+
+impl Hasher for FastGlyphHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FastGlyphBuildHasher = BuildHasherDefault<FastGlyphHasher>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
-    family: u8,
+    font_id: u32,
     ch: char,
     size_tenths: u32,
 }
@@ -26,27 +58,285 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
+struct GlyphCache {
+    map: HashMap<GlyphKey, (Arc<CachedGlyph>, u64), FastGlyphBuildHasher>,
+    tick: u64,
+}
+
+impl GlyphCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_hasher(FastGlyphBuildHasher::default()),
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&mut self, key: &GlyphKey) -> Option<Arc<CachedGlyph>> {
+        let next_tick = self.tick.wrapping_add(1);
+        let entry = self.map.get_mut(key)?;
+        self.tick = next_tick;
+        entry.1 = next_tick;
+        Some(Arc::clone(&entry.0))
+    }
+
+    #[inline]
+    fn get_ref(&mut self, key: &GlyphKey) -> Option<&CachedGlyph> {
+        let next_tick = self.tick.wrapping_add(1);
+        let entry = self.map.get_mut(key)?;
+        self.tick = next_tick;
+        entry.1 = next_tick;
+        Some(&entry.0)
+    }
+
+    fn insert(&mut self, key: GlyphKey, glyph: Arc<CachedGlyph>) {
+        if self.map.len() >= GLYPH_CACHE_LIMIT && !self.map.contains_key(&key) {
+            self.evict_half();
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.map.insert(key, (glyph, self.tick));
+    }
+
+    fn evict_half(&mut self) {
+        let len = self.map.len();
+        if len < 2 {
+            return;
+        }
+        let mut ticks: Vec<u64> = self.map.values().map(|(_, t)| *t).collect();
+        let mid = len / 2;
+        let (_, &mut cutoff, _) = ticks.select_nth_unstable(mid);
+        self.map.retain(|_, (_, t)| *t > cutoff);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StyledFontEntry {
-    pub font: Font,
+    pub font_id: u32,
+    pub font: Arc<Font>,
     pub synthetic_bold: bool,
     pub synthetic_italic: bool,
 }
 
-/// System TTF/OTF font atlas with Sans, Serif, and Monospace slots, lazy CJK/Unicode
+struct GlobalFontFileCache {
+    files: HashMap<(PathBuf, u32), (u32, Arc<Font>)>,
+    next_font_id: u32,
+}
+
+impl GlobalFontFileCache {
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+            next_font_id: FIRST_STYLED_FONT_ID,
+        }
+    }
+}
+
+fn global_font_files() -> &'static Mutex<GlobalFontFileCache> {
+    static GLOBAL_FILES: OnceLock<Mutex<GlobalFontFileCache>> = OnceLock::new();
+    GLOBAL_FILES.get_or_init(|| Mutex::new(GlobalFontFileCache::new()))
+}
+
+fn load_shared_font_file(path: &Path, collection_index: u32) -> Option<(u32, Arc<Font>)> {
+    let key = (path.to_path_buf(), collection_index);
+    if let Ok(guard) = global_font_files().lock() {
+        if let Some((id, font)) = guard.files.get(&key) {
+            return Some((*id, Arc::clone(font)));
+        }
+    }
+    let font = Arc::new(load_font_file_index(path, collection_index)?);
+    if let Ok(mut guard) = global_font_files().lock() {
+        if let Some((existing_id, existing_font)) = guard.files.get(&key) {
+            return Some((*existing_id, Arc::clone(existing_font)));
+        }
+        let id = guard.next_font_id;
+        guard.next_font_id = guard.next_font_id.saturating_add(1);
+        guard.files.insert(key, (id, Arc::clone(&font)));
+        Some((id, font))
+    } else {
+        Some((FIRST_STYLED_FONT_ID, font))
+    }
+}
+
+fn load_shared_font_path(path: &Path) -> Option<Arc<Font>> {
+    load_shared_font_file(path, 0).map(|(_, f)| f)
+}
+
+fn global_default_sans() -> Option<Arc<Font>> {
+    static DEFAULT_SANS: OnceLock<Option<Arc<Font>>> = OnceLock::new();
+    DEFAULT_SANS
+        .get_or_init(|| {
+            if let Ok(font_dir) = std::env::var("COVALENCE_FONT_DIR") {
+                if let Some(f) = load_shared_font_path(&Path::new(&font_dir).join("DejaVuSans.ttf")) {
+                    return Some(f);
+                }
+            }
+            if let Some(f) = SANS_CANDIDATES
+                .iter()
+                .find_map(|p| load_shared_font_path(Path::new(p)))
+            {
+                return Some(f);
+            }
+            if let Some(f) = scan_user_font_dirs_for(FontFamilyHint::Sans) {
+                return Some(f);
+            }
+            fc_match_font("sans").map(Arc::new)
+        })
+        .clone()
+}
+
+fn global_default_serif() -> Option<Arc<Font>> {
+    static DEFAULT_SERIF: OnceLock<Option<Arc<Font>>> = OnceLock::new();
+    DEFAULT_SERIF
+        .get_or_init(|| load_lazy_family(FontFamilyHint::Serif))
+        .clone()
+}
+
+fn global_default_mono() -> Option<Arc<Font>> {
+    static DEFAULT_MONO: OnceLock<Option<Arc<Font>>> = OnceLock::new();
+    DEFAULT_MONO
+        .get_or_init(|| load_lazy_family(FontFamilyHint::Monospace))
+        .clone()
+}
+
+struct StyledFamilySlots {
+    /// Indexed by `((bold as usize) << 1) | (italic as usize)`.
+    /// Outer `Option` = whether resolved; inner `Option` = resolved font entry.
+    slots: [Option<Option<Arc<StyledFontEntry>>>; 4],
+    last_used: u64,
+}
+
+struct StyledFontCache {
+    by_family: HashMap<String, StyledFamilySlots>,
+    last_fam: String,
+    last_style: usize,
+    last_hit: Option<Option<Arc<StyledFontEntry>>>,
+    tick: u64,
+}
+
+impl StyledFontCache {
+    fn new() -> Self {
+        Self {
+            by_family: HashMap::new(),
+            last_fam: String::new(),
+            last_style: usize::MAX,
+            last_hit: None,
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    fn get_family_slot_ref(
+        &mut self,
+        fam_name: &str,
+        style_idx: usize,
+    ) -> Option<Option<&StyledFontEntry>> {
+        if !(self.last_style == style_idx && self.last_fam == fam_name && self.last_hit.is_some()) {
+            let entry = self.by_family.get_mut(fam_name)?;
+            let hit = entry.slots[style_idx].as_ref()?.clone();
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            self.last_fam.clear();
+            self.last_fam.push_str(fam_name);
+            self.last_style = style_idx;
+            self.last_hit = Some(hit);
+        }
+        self.last_hit.as_ref().map(|h| h.as_deref())
+    }
+
+    #[inline]
+    fn get_family_slot(
+        &mut self,
+        fam_name: &str,
+        style_idx: usize,
+    ) -> Option<Option<Arc<StyledFontEntry>>> {
+        if self.last_style == style_idx && self.last_fam == fam_name {
+            if let Some(hit) = self.last_hit.as_ref() {
+                return Some(hit.clone());
+            }
+        }
+        let entry = self.by_family.get_mut(fam_name)?;
+        let hit = entry.slots[style_idx].as_ref()?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        self.last_fam.clear();
+        self.last_fam.push_str(fam_name);
+        self.last_style = style_idx;
+        self.last_hit = Some(hit.clone());
+        Some(hit.clone())
+    }
+
+    fn insert_family_slot(
+        &mut self,
+        fam_name: &str,
+        style_idx: usize,
+        resolved: Option<Arc<StyledFontEntry>>,
+    ) {
+        if self.by_family.len() >= STYLED_FAMILY_CACHE_LIMIT
+            && !self.by_family.contains_key(fam_name)
+        {
+            let mut ticks: Vec<u64> = self.by_family.values().map(|v| v.last_used).collect();
+            let mid = ticks.len() / 2;
+            let (_, &mut cutoff, _) = ticks.select_nth_unstable(mid);
+            self.by_family.retain(|_, v| v.last_used > cutoff);
+            self.last_style = usize::MAX;
+            self.last_hit = None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.last_fam.clear();
+        self.last_fam.push_str(fam_name);
+        self.last_style = style_idx;
+        self.last_hit = Some(resolved.clone());
+        if let Some(entry) = self.by_family.get_mut(fam_name) {
+            entry.slots[style_idx] = Some(resolved);
+            entry.last_used = tick;
+        } else {
+            let mut slots = [None, None, None, None];
+            slots[style_idx] = Some(resolved);
+            self.by_family.insert(
+                fam_name.to_string(),
+                StyledFamilySlots {
+                    slots,
+                    last_used: tick,
+                },
+            );
+        }
+    }
+}
+
+/// System TTF/OTF font atlas with eager Sans and lazy Serif/Monospace slots, lazy CJK/Unicode
 /// fallback font loading (zero cold-start cost for ASCII/Latin), lazy native system font
 /// family & Bold/Italic variant resolution, a glyph raster cache,
 /// and a built-in 5x7 ASCII bitmap fallback so text always renders even in fontless sandboxes.
 pub struct FontAtlas {
-    sans: Option<Font>,
-    serif: Option<Font>,
-    mono: Option<Font>,
+    sans: Option<Arc<Font>>,
+    serif: OnceLock<Option<Arc<Font>>>,
+    mono: OnceLock<Option<Arc<Font>>>,
     fallback_fonts: Mutex<Vec<Font>>,
     tried_blocks: Mutex<HashSet<u32>>,
-    styled_fonts: Mutex<HashMap<(String, bool, bool), Option<Arc<StyledFontEntry>>>>,
+    styled_fonts: Mutex<StyledFontCache>,
     installed_families: Mutex<Option<Vec<String>>>,
-    cache: Mutex<HashMap<GlyphKey, Arc<CachedGlyph>>>,
+    cache: Mutex<GlyphCache>,
 }
+
+const SANS_CANDIDATES: &[&str] = &[
+    "/run/current-system/sw/share/X11/fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+];
+const SERIF_CANDIDATES: &[&str] = &[
+    "/run/current-system/sw/share/X11/fonts/DejaVuSerif.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+    "/usr/share/fonts/TTF/DejaVuSerif.ttf",
+    "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+];
+const MONO_CANDIDATES: &[&str] = &[
+    "/run/current-system/sw/share/X11/fonts/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+];
 
 impl Default for FontAtlas {
     fn default() -> Self {
@@ -55,105 +345,51 @@ impl Default for FontAtlas {
 }
 
 impl FontAtlas {
-    /// Discovers system Sans, Serif, and Monospace fonts, preferring `user_default_font_path`
-    /// if provided. Never panics when no fonts exist.
+    /// Discovers system Sans font eagerly and lazy-loads Serif and Monospace on first use,
+    /// preferring `user_default_font_path` for Sans if provided. Never panics when no fonts exist.
     pub fn new(user_default_font_path: Option<&Path>) -> Self {
-        let mut sans = user_default_font_path.and_then(load_font_file);
-        let mut serif: Option<Font> = None;
-        let mut mono: Option<Font> = None;
-
-        // 1. O(1) direct probe via COVALENCE_FONT_DIR (set by Nix wrapper / devShell)
-        if let Ok(font_dir) = std::env::var("COVALENCE_FONT_DIR") {
-            let dir = Path::new(&font_dir);
-            if sans.is_none() {
-                sans = load_font_file(&dir.join("DejaVuSans.ttf"));
-            }
-            if serif.is_none() {
-                serif = load_font_file(&dir.join("DejaVuSerif.ttf"));
-            }
-            if mono.is_none() {
-                mono = load_font_file(&dir.join("DejaVuSansMono.ttf"));
-            }
-        }
-
-        // 2. O(1) direct probe of well-known Linux/NixOS system font files (zero directory walks)
-        const SANS_CANDIDATES: &[&str] = &[
-            "/run/current-system/sw/share/X11/fonts/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        ];
-        const SERIF_CANDIDATES: &[&str] = &[
-            "/run/current-system/sw/share/X11/fonts/DejaVuSerif.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-            "/usr/share/fonts/TTF/DejaVuSerif.ttf",
-            "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
-        ];
-        const MONO_CANDIDATES: &[&str] = &[
-            "/run/current-system/sw/share/X11/fonts/DejaVuSansMono.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-            "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
-        ];
-
-        if sans.is_none() {
-            sans = SANS_CANDIDATES.iter().find_map(|p| load_font_file(Path::new(p)));
-        }
-        if serif.is_none() {
-            serif = SERIF_CANDIDATES.iter().find_map(|p| load_font_file(Path::new(p)));
-        }
-        if mono.is_none() {
-            mono = MONO_CANDIDATES.iter().find_map(|p| load_font_file(Path::new(p)));
-        }
-
-        // 3. Tightly bounded scan of user font dirs only if still missing any family
-        if sans.is_none() || serif.is_none() || mono.is_none() {
-            let mut search_dirs: Vec<PathBuf> = Vec::new();
-            if let Some(home) = std::env::var_os("HOME") {
-                let h = PathBuf::from(home);
-                search_dirs.push(h.join(".local/share/fonts"));
-                search_dirs.push(h.join(".fonts"));
-            }
-            let mut budget = 64usize;
-            for dir in &search_dirs {
-                if (sans.is_some() && serif.is_some() && mono.is_some()) || budget == 0 {
-                    break;
-                }
-                if dir.is_dir() {
-                    scan_font_dir(dir, 0, &mut budget, &mut sans, &mut serif, &mut mono);
-                }
-            }
-        }
-
-        // 4. Last-resort fc-match ONLY if zero system fonts were discovered
-        if sans.is_none() && serif.is_none() && mono.is_none() {
-            sans = fc_match_font("sans");
-        }
+        let sans = user_default_font_path
+            .and_then(load_shared_font_path)
+            .or_else(global_default_sans);
 
         Self {
             sans,
-            serif,
-            mono,
+            serif: OnceLock::new(),
+            mono: OnceLock::new(),
             fallback_fonts: Mutex::new(Vec::new()),
             tried_blocks: Mutex::new(HashSet::new()),
-            styled_fonts: Mutex::new(HashMap::new()),
+            styled_fonts: Mutex::new(StyledFontCache::new()),
             installed_families: Mutex::new(None),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(GlyphCache::new()),
         }
     }
 
     /// Creates an atlas backed exclusively by the built-in 5x7 ASCII bitmap fallback.
     pub fn empty_fallback() -> Self {
+        let serif = OnceLock::new();
+        let _ = serif.set(None);
+        let mono = OnceLock::new();
+        let _ = mono.set(None);
         Self {
             sans: None,
-            serif: None,
-            mono: None,
+            serif,
+            mono,
             fallback_fonts: Mutex::new(Vec::new()),
             tried_blocks: Mutex::new(HashSet::new()),
-            styled_fonts: Mutex::new(HashMap::new()),
+            styled_fonts: Mutex::new(StyledFontCache::new()),
             installed_families: Mutex::new(None),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(GlyphCache::new()),
         }
+    }
+
+    #[inline]
+    fn serif_font(&self) -> Option<&Font> {
+        self.serif.get_or_init(global_default_serif).as_deref()
+    }
+
+    #[inline]
+    fn mono_font(&self) -> Option<&Font> {
+        self.mono.get_or_init(global_default_mono).as_deref()
     }
 
     /// Lazily enumerates all native installed system font families via `fc-list : family`
@@ -197,7 +433,8 @@ impl FontAtlas {
     }
 
     /// Lazily resolves a native font face for `(family, custom_family, bold, italic)`,
-    /// caching the parsed `Font` in memory. Falls back cleanly to synthetic bold/italic flags
+    /// caching the parsed `Arc<Font>` in memory (deduplicated by `(PathBuf, collection_index)`)
+    /// with zero heap allocation on cache hits. Falls back cleanly to synthetic bold/italic flags
     /// if the installed family lacks a dedicated bold or italic face.
     pub fn resolve_styled_font(
         &self,
@@ -217,25 +454,117 @@ impl FontAtlas {
         // Fast path: default upright family already loaded in `self.sans`/`serif`/`mono`
         if !bold
             && !italic
-            && matches!(fam_name, "Sans" | "Serif" | "Monospace")
+            && matches!(
+                (family, fam_name),
+                (FontFamilyHint::Sans, "Sans")
+                    | (FontFamilyHint::Serif, "Serif")
+                    | (FontFamilyHint::Monospace, "Monospace")
+            )
         {
             return None;
         }
-        let key = (fam_name.to_string(), bold, italic);
-        if let Ok(guard) = self.styled_fonts.lock() {
-            if let Some(hit) = guard.get(&key) {
-                return hit.clone();
+        let style_idx = ((bold as usize) << 1) | (italic as usize);
+        if let Ok(mut guard) = self.styled_fonts.lock() {
+            if let Some(hit) = guard.get_family_slot(fam_name, style_idx) {
+                return hit;
             }
         }
 
-        let resolved = resolve_native_styled_font_uncached(fam_name, family, bold, italic);
+        let resolved = self.resolve_native_styled_font_uncached(fam_name, family, bold, italic);
         if let Ok(mut guard) = self.styled_fonts.lock() {
-            if guard.len() > 128 {
-                guard.clear();
-            }
-            guard.insert(key, resolved.clone());
+            guard.insert_family_slot(fam_name, style_idx, resolved.clone());
         }
         resolved
+    }
+
+    /// Runs `f` with a borrowed `&StyledFontEntry` on cache hit (zero `Arc::clone`, zero heap alloc),
+    /// falling back to `resolve_styled_font` only on cache miss.
+    #[inline]
+    fn with_styled_font<R>(
+        &self,
+        family: FontFamilyHint,
+        custom_family: Option<&str>,
+        bold: bool,
+        italic: bool,
+        f: impl FnOnce(Option<&StyledFontEntry>) -> R,
+    ) -> R {
+        let fam_name = custom_family
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(match family {
+                FontFamilyHint::Sans => "Sans",
+                FontFamilyHint::Serif => "Serif",
+                FontFamilyHint::Monospace => "Monospace",
+            });
+        if !bold
+            && !italic
+            && matches!(
+                (family, fam_name),
+                (FontFamilyHint::Sans, "Sans")
+                    | (FontFamilyHint::Serif, "Serif")
+                    | (FontFamilyHint::Monospace, "Monospace")
+            )
+        {
+            return f(None);
+        }
+        let style_idx = ((bold as usize) << 1) | (italic as usize);
+        if let Ok(mut guard) = self.styled_fonts.lock() {
+            if let Some(hit) = guard.get_family_slot_ref(fam_name, style_idx) {
+                return f(hit);
+            }
+        }
+        let resolved = self.resolve_styled_font(family, custom_family, bold, italic);
+        f(resolved.as_deref())
+    }
+
+    fn resolve_native_styled_font_uncached(
+        &self,
+        fam_name: &str,
+        family: FontFamilyHint,
+        bold: bool,
+        italic: bool,
+    ) -> Option<Arc<StyledFontEntry>> {
+        // Fast path for built-in DejaVu / generic Sans/Serif/Monospace families:
+        // 1. Check COVALENCE_FONT_DIR and well-known system dirs directly (zero `fc-match`).
+        // 2. If the exact bold/italic TTF is not present locally (e.g. minimal DejaVu package),
+        //    reuse the already-loaded base `Arc<Font>` with synthetic bold/italic flags rather than
+        //    spawning `fc-match` + re-parsing a second multi-thousand-glyph TTF.
+        if let Some(target_family) = builtin_family_hint(fam_name) {
+            if let Some(path) = locate_builtin_dejavu_file(target_family, bold, italic) {
+                if let Some((font_id, shared_font)) = load_shared_font_file(&path, 0) {
+                    return Some(Arc::new(StyledFontEntry {
+                        font_id,
+                        font: shared_font,
+                        synthetic_bold: false,
+                        synthetic_italic: false,
+                    }));
+                }
+            }
+            let existing_base: Option<Arc<Font>> = match target_family {
+                FontFamilyHint::Sans => self.sans.clone(),
+                FontFamilyHint::Serif => self.serif.get_or_init(global_default_serif).clone(),
+                FontFamilyHint::Monospace => self.mono.get_or_init(global_default_mono).clone(),
+            };
+            if let Some(base_font) = existing_base {
+                return Some(Arc::new(StyledFontEntry {
+                    font_id: target_family.to_u8() as u32,
+                    font: base_font,
+                    synthetic_bold: bold,
+                    synthetic_italic: italic,
+                }));
+            }
+        }
+
+        let (path, idx, synthetic_bold, synthetic_italic) =
+            locate_native_styled_font_file_fc(fam_name, family, bold, italic)?;
+        let (font_id, shared_font) = load_shared_font_file(&path, idx)?;
+
+        Some(Arc::new(StyledFontEntry {
+            font_id,
+            font: shared_font,
+            synthetic_bold,
+            synthetic_italic,
+        }))
     }
 
     /// Returns `(ascent, descent_positive, line_height)` in pixels for a styled font face.
@@ -263,9 +592,19 @@ impl FontAtlas {
     /// the requested slot is unavailable.
     pub fn font(&self, family: FontFamilyHint) -> Option<&Font> {
         match family {
-            FontFamilyHint::Sans => self.sans.as_ref().or(self.serif.as_ref()).or(self.mono.as_ref()),
-            FontFamilyHint::Serif => self.serif.as_ref().or(self.sans.as_ref()).or(self.mono.as_ref()),
-            FontFamilyHint::Monospace => self.mono.as_ref().or(self.sans.as_ref()).or(self.serif.as_ref()),
+            FontFamilyHint::Sans => self
+                .sans
+                .as_deref()
+                .or_else(|| self.serif_font())
+                .or_else(|| self.mono_font()),
+            FontFamilyHint::Serif => self
+                .serif_font()
+                .or(self.sans.as_deref())
+                .or_else(|| self.mono_font()),
+            FontFamilyHint::Monospace => self
+                .mono_font()
+                .or(self.sans.as_deref())
+                .or_else(|| self.serif_font()),
         }
     }
 
@@ -290,22 +629,22 @@ impl FontAtlas {
         (ascent, descent, (ascent + descent + scale).ceil())
     }
 
-    fn rasterize_cached(
+    fn rasterize_font_cached(
         &self,
-        family: FontFamilyHint,
+        font_id: u32,
         font: &Font,
         ch: char,
         size_px: f32,
     ) -> Arc<CachedGlyph> {
         let size_tenths = (size_px.max(1.0) * 10.0).round() as u32;
         let key = GlyphKey {
-            family: family.to_u8(),
+            font_id,
             ch,
             size_tenths,
         };
-        if let Ok(guard) = self.cache.lock() {
+        if let Ok(mut guard) = self.cache.lock() {
             if let Some(cached) = guard.get(&key) {
-                return Arc::clone(cached);
+                return cached;
             }
         }
         let (metrics, bitmap) = font.rasterize(ch, size_tenths as f32 / 10.0);
@@ -318,12 +657,20 @@ impl FontAtlas {
             bitmap,
         });
         if let Ok(mut guard) = self.cache.lock() {
-            if guard.len() > 4096 {
-                guard.clear();
-            }
             guard.insert(key, Arc::clone(&glyph));
         }
         glyph
+    }
+
+    #[inline]
+    fn rasterize_cached(
+        &self,
+        family: FontFamilyHint,
+        font: &Font,
+        ch: char,
+        size_px: f32,
+    ) -> Arc<CachedGlyph> {
+        self.rasterize_font_cached(family.to_u8() as u32, font, ch, size_px)
     }
 
     /// Ensures a system fallback font containing `ch` (e.g., CJK / Chinese / Japanese / Korean)
@@ -352,13 +699,13 @@ impl FontAtlas {
     fn rasterize_fallback_cached(&self, ch: char, size_px: f32) -> Option<Arc<CachedGlyph>> {
         let size_tenths = (size_px.max(1.0) * 10.0).round() as u32;
         let key = GlyphKey {
-            family: 255,
+            font_id: FALLBACK_FONT_ID,
             ch,
             size_tenths,
         };
-        if let Ok(guard) = self.cache.lock() {
+        if let Ok(mut guard) = self.cache.lock() {
             if let Some(cached) = guard.get(&key) {
-                return Some(Arc::clone(cached));
+                return Some(cached);
             }
         }
         self.ensure_fallback_for(ch);
@@ -376,9 +723,6 @@ impl FontAtlas {
             })
         };
         if let Ok(mut guard) = self.cache.lock() {
-            if guard.len() > 4096 {
-                guard.clear();
-            }
             guard.insert(key, Arc::clone(&glyph));
         }
         Some(glyph)
@@ -402,18 +746,20 @@ pub fn measure_text_width(
 ) -> f32 {
     let size = size_px.max(1.0);
     match font_atlas.font(family) {
-        Some(f) => text
-            .chars()
-            .map(|ch| {
-                if f.lookup_glyph_index(ch) != 0 || ch == ' ' {
-                    f.metrics(ch, size).advance_width
+        Some(f) => {
+            let mut sum = 0.0_f32;
+            for ch in text.chars() {
+                let gidx = f.lookup_glyph_index(ch);
+                if gidx != 0 || ch == ' ' {
+                    sum += f.metrics_indexed(gidx, size).advance_width;
                 } else {
-                    font_atlas
+                    sum += font_atlas
                         .measure_fallback_char(ch, size)
-                        .unwrap_or_else(|| 6.0 * (size / 7.0).max(1.0))
+                        .unwrap_or_else(|| 6.0 * (size / 7.0).max(1.0));
                 }
-            })
-            .sum(),
+            }
+            sum
+        }
         None => {
             let scale = (size / 7.0).max(1.0);
             text.chars().count() as f32 * 6.0 * scale
@@ -474,32 +820,19 @@ pub fn wrap_lines(font: Option<&Font>, text: &str, font_size: f32, max_width: f3
             out.push(String::new());
             continue;
         }
-        // Tokenize preserving whitespace runs so typing spaces at the end of a line is always visible
-        let mut tokens: Vec<&str> = Vec::new();
+        // Stream tokens preserving whitespace runs with zero intermediate Vec allocation.
         let bytes = paragraph.as_bytes();
         let mut start = 0;
-        while start < bytes.len() {
-            let is_ws = paragraph[start..].chars().next().is_some_and(|c| c == ' ' || c == '\t');
-            let mut end = start;
-            for (rel, ch) in paragraph[start..].char_indices() {
-                let ch_ws = ch == ' ' || ch == '\t';
-                if ch_ws != is_ws {
-                    break;
-                }
-                end = start + rel + ch.len_utf8();
-            }
-            if end == start {
-                let ch_len = paragraph[start..].chars().next().map_or(1, |c| c.len_utf8());
-                end = start + ch_len;
-            }
-            tokens.push(&paragraph[start..end]);
-            start = end;
-        }
-
         let mut current = String::new();
         let mut current_w = 0.0_f32;
-        for tok in tokens {
-            let is_ws = tok.chars().all(|c| c == ' ' || c == '\t');
+        while start < bytes.len() {
+            let is_ws = bytes[start] == b' ' || bytes[start] == b'\t';
+            let mut end = start + 1;
+            while end < bytes.len() && ((bytes[end] == b' ' || bytes[end] == b'\t') == is_ws) {
+                end += 1;
+            }
+            let tok = &paragraph[start..end];
+            start = end;
             let tok_w = measure_text_width_opt(font, tok, font_size);
 
             if current_w + tok_w <= limit {
@@ -571,24 +904,54 @@ pub fn draw_text_rgba(
     let mut pen_x = x;
 
     if let Some(font) = font_atlas.font(family) {
+        let font_id = family.to_u8() as u32;
+        let size_tenths = (size * 10.0).round() as u32;
+        let baseline_iy = baseline_y.round() as i32;
+        // Acquire glyph cache lock once for the entire string; only unlock on rare cache miss.
+        let mut guard_opt = font_atlas.cache.lock().ok();
         for ch in text.chars() {
+            let key = GlyphKey {
+                font_id,
+                ch,
+                size_tenths,
+            };
+            if let Some(guard) = guard_opt.as_mut() {
+                if let Some(cached) = guard.get_ref(&key) {
+                    let gx = pen_x.round() as i32 + cached.xmin;
+                    let gy = baseline_iy - cached.height as i32 - cached.ymin;
+                    blit_coverage(
+                        pixmap,
+                        gx,
+                        gy,
+                        cached.width,
+                        cached.height,
+                        &cached.bitmap,
+                        color,
+                    );
+                    pen_x += cached.advance_width;
+                    continue;
+                }
+            }
+            // Cache miss: drop lock while rasterizing or probing fallback
+            drop(guard_opt);
             if font.lookup_glyph_index(ch) == 0 && ch != ' ' {
                 if let Some(glyph) = font_atlas.rasterize_fallback_cached(ch, size) {
                     let gx = pen_x.round() as i32 + glyph.xmin;
-                    let gy = baseline_y.round() as i32 - glyph.height as i32 - glyph.ymin;
+                    let gy = baseline_iy - glyph.height as i32 - glyph.ymin;
                     blit_coverage(pixmap, gx, gy, glyph.width, glyph.height, &glyph.bitmap, color);
                     pen_x += glyph.advance_width;
-                    continue;
+                } else {
+                    draw_bitmap_char(pixmap, ch, pen_x, baseline_y, size, color);
+                    pen_x += 6.0 * (size / 7.0).max(1.0);
                 }
-                draw_bitmap_char(pixmap, ch, pen_x, baseline_y, size, color);
-                pen_x += 6.0 * (size / 7.0).max(1.0);
-                continue;
+            } else {
+                let glyph = font_atlas.rasterize_font_cached(font_id, font, ch, size);
+                let gx = pen_x.round() as i32 + glyph.xmin;
+                let gy = baseline_iy - glyph.height as i32 - glyph.ymin;
+                blit_coverage(pixmap, gx, gy, glyph.width, glyph.height, &glyph.bitmap, color);
+                pen_x += glyph.advance_width;
             }
-            let glyph = font_atlas.rasterize_cached(family, font, ch, size);
-            let gx = pen_x.round() as i32 + glyph.xmin;
-            let gy = baseline_y.round() as i32 - glyph.height as i32 - glyph.ymin;
-            blit_coverage(pixmap, gx, gy, glyph.width, glyph.height, &glyph.bitmap, color);
-            pen_x += glyph.advance_width;
+            guard_opt = font_atlas.cache.lock().ok();
         }
     } else {
         let scale = (size / 7.0).max(1.0);
@@ -610,19 +973,38 @@ pub fn measure_styled_char_width(
     size_px: f32,
 ) -> f32 {
     let size = size_px.max(1.0);
-    if let Some(entry) = font_atlas.resolve_styled_font(family, custom_family, bold, italic) {
-        if entry.font.lookup_glyph_index(ch) != 0 || ch == ' ' {
-            let adv = entry.font.metrics(ch, size).advance_width;
-            return if entry.synthetic_bold { adv + (size * 0.045).clamp(0.4, 1.4) } else { adv };
+    if let Some(w) = font_atlas.with_styled_font(family, custom_family, bold, italic, |entry_opt| {
+        let entry = entry_opt?;
+        let gidx = entry.font.lookup_glyph_index(ch);
+        if gidx != 0 || ch == ' ' {
+            let adv = entry.font.metrics_indexed(gidx, size).advance_width;
+            Some(if entry.synthetic_bold {
+                adv + (size * 0.045).clamp(0.4, 1.4)
+            } else {
+                adv
+            })
+        } else {
+            None
         }
+    }) {
+        return w;
     }
     if let Some(f) = font_atlas.font(family) {
-        if f.lookup_glyph_index(ch) != 0 || ch == ' ' {
-            let adv = f.metrics(ch, size).advance_width;
-            return if bold { adv + (size * 0.045).clamp(0.4, 1.4) } else { adv };
+        let gidx = f.lookup_glyph_index(ch);
+        if gidx != 0 || ch == ' ' {
+            let adv = f.metrics_indexed(gidx, size).advance_width;
+            return if bold {
+                adv + (size * 0.045).clamp(0.4, 1.4)
+            } else {
+                adv
+            };
         }
         if let Some(fb_w) = font_atlas.measure_fallback_char(ch, size) {
-            return if bold { fb_w + (size * 0.045).clamp(0.4, 1.4) } else { fb_w };
+            return if bold {
+                fb_w + (size * 0.045).clamp(0.4, 1.4)
+            } else {
+                fb_w
+            };
         }
     }
     6.0 * (size / 7.0).max(1.0)
@@ -649,36 +1031,91 @@ pub fn draw_styled_char_rgba(
         return measure_styled_char_width(font_atlas, family, custom_family, bold, italic, ch, size);
     }
 
-    if let Some(entry) = font_atlas.resolve_styled_font(family, custom_family, bold, italic) {
+    let size_tenths = (size * 10.0).round() as u32;
+    let baseline_iy = baseline_y.round() as i32;
+    let x_round = x.round() as i32;
+
+    // Fast path: resolve styled font + hit glyph cache with zero Arc clones & zero allocations.
+    let styled_fast = font_atlas.with_styled_font(family, custom_family, bold, italic, |entry_opt| {
+        let entry = entry_opt?;
+        let key = GlyphKey {
+            font_id: entry.font_id,
+            ch,
+            size_tenths,
+        };
+        if let Ok(mut guard) = font_atlas.cache.lock() {
+            if let Some(glyph) = guard.get_ref(&key) {
+                let gx = x_round + glyph.xmin;
+                let gy = baseline_iy - glyph.height as i32 - glyph.ymin;
+                blit_coverage_styled(
+                    pixmap,
+                    gx,
+                    gy,
+                    glyph.width,
+                    glyph.height,
+                    &glyph.bitmap,
+                    color,
+                    entry.synthetic_bold,
+                    entry.synthetic_italic,
+                    baseline_iy,
+                );
+                let adv = if entry.synthetic_bold {
+                    glyph.advance_width + (size * 0.045).clamp(0.4, 1.4)
+                } else {
+                    glyph.advance_width
+                };
+                return Some(Ok(adv));
+            }
+        }
         if entry.font.lookup_glyph_index(ch) != 0 || ch == ' ' {
-            let (metrics, bitmap) = entry.font.rasterize(ch, size);
-            let gx = x.round() as i32 + metrics.xmin;
-            let gy = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
+            Some(Err((
+                entry.font_id,
+                Arc::clone(&entry.font),
+                entry.synthetic_bold,
+                entry.synthetic_italic,
+            )))
+        } else {
+            None
+        }
+    });
+
+    match styled_fast {
+        Some(Ok(adv)) => return adv,
+        Some(Err((font_id, font, syn_bold, syn_italic))) => {
+            let glyph = font_atlas.rasterize_font_cached(font_id, &font, ch, size);
+            let gx = x_round + glyph.xmin;
+            let gy = baseline_iy - glyph.height as i32 - glyph.ymin;
             blit_coverage_styled(
                 pixmap,
                 gx,
                 gy,
-                metrics.width,
-                metrics.height,
-                &bitmap,
+                glyph.width,
+                glyph.height,
+                &glyph.bitmap,
                 color,
-                entry.synthetic_bold,
-                entry.synthetic_italic,
-                baseline_y.round() as i32,
+                syn_bold,
+                syn_italic,
+                baseline_iy,
             );
-            return if entry.synthetic_bold {
-                metrics.advance_width + (size * 0.045).clamp(0.4, 1.4)
+            return if syn_bold {
+                glyph.advance_width + (size * 0.045).clamp(0.4, 1.4)
             } else {
-                metrics.advance_width
+                glyph.advance_width
             };
         }
+        None => {}
     }
 
     if let Some(font) = font_atlas.font(family) {
-        if font.lookup_glyph_index(ch) == 0 && ch != ' ' {
-            if let Some(glyph) = font_atlas.rasterize_fallback_cached(ch, size) {
-                let gx = x.round() as i32 + glyph.xmin;
-                let gy = baseline_y.round() as i32 - glyph.height as i32 - glyph.ymin;
+        let key = GlyphKey {
+            font_id: family.to_u8() as u32,
+            ch,
+            size_tenths,
+        };
+        if let Ok(mut guard) = font_atlas.cache.lock() {
+            if let Some(glyph) = guard.get_ref(&key) {
+                let gx = x_round + glyph.xmin;
+                let gy = baseline_iy - glyph.height as i32 - glyph.ymin;
                 blit_coverage_styled(
                     pixmap,
                     gx,
@@ -689,7 +1126,7 @@ pub fn draw_styled_char_rgba(
                     color,
                     bold,
                     italic,
-                    baseline_y.round() as i32,
+                    baseline_iy,
                 );
                 return if bold {
                     glyph.advance_width + (size * 0.045).clamp(0.4, 1.4)
@@ -697,33 +1134,61 @@ pub fn draw_styled_char_rgba(
                     glyph.advance_width
                 };
             }
-            draw_bitmap_char(pixmap, ch, x, baseline_y, size, color);
-            return 6.0 * (size / 7.0).max(1.0);
         }
-        let glyph = font_atlas.rasterize_cached(family, font, ch, size);
-        let gx = x.round() as i32 + glyph.xmin;
-        let gy = baseline_y.round() as i32 - glyph.height as i32 - glyph.ymin;
-        blit_coverage_styled(
-            pixmap,
-            gx,
-            gy,
-            glyph.width,
-            glyph.height,
-            &glyph.bitmap,
-            color,
-            bold,
-            italic,
-            baseline_y.round() as i32,
-        );
-        return if bold {
-            glyph.advance_width + (size * 0.045).clamp(0.4, 1.4)
-        } else {
-            glyph.advance_width
-        };
+        if font.lookup_glyph_index(ch) != 0 || ch == ' ' {
+            let glyph = font_atlas.rasterize_cached(family, font, ch, size);
+            let gx = x_round + glyph.xmin;
+            let gy = baseline_iy - glyph.height as i32 - glyph.ymin;
+            blit_coverage_styled(
+                pixmap,
+                gx,
+                gy,
+                glyph.width,
+                glyph.height,
+                &glyph.bitmap,
+                color,
+                bold,
+                italic,
+                baseline_iy,
+            );
+            return if bold {
+                glyph.advance_width + (size * 0.045).clamp(0.4, 1.4)
+            } else {
+                glyph.advance_width
+            };
+        }
+        if let Some(glyph) = font_atlas.rasterize_fallback_cached(ch, size) {
+            let gx = x_round + glyph.xmin;
+            let gy = baseline_iy - glyph.height as i32 - glyph.ymin;
+            blit_coverage_styled(
+                pixmap,
+                gx,
+                gy,
+                glyph.width,
+                glyph.height,
+                &glyph.bitmap,
+                color,
+                bold,
+                italic,
+                baseline_iy,
+            );
+            return if bold {
+                glyph.advance_width + (size * 0.045).clamp(0.4, 1.4)
+            } else {
+                glyph.advance_width
+            };
+        }
+        draw_bitmap_char(pixmap, ch, x, baseline_y, size, color);
+        return 6.0 * (size / 7.0).max(1.0);
     }
 
     draw_bitmap_char(pixmap, ch, x, baseline_y, size, color);
     6.0 * (size / 7.0).max(1.0)
+}
+
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    ((x + 128) * 257) >> 16
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -748,101 +1213,140 @@ fn blit_coverage_styled(
     }
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
+    let row_start = (-gy).max(0) as usize;
+    let row_end = (ph - gy).clamp(0, gh as i32) as usize;
+    if row_start >= row_end {
+        return;
+    }
+
     let data = pixmap.data_mut();
     let cr = color[0] as u32;
     let cg = color[1] as u32;
     let cb = color[2] as u32;
     let ca = color[3] as u32;
     let pw_usize = pw as usize;
+    let eff_gw = if synthetic_bold { gw + 1 } else { gw };
 
-    let passes: &[i32] = if synthetic_bold { &[0, 1] } else { &[0] };
-    for &bold_dx in passes {
-        for row in 0..gh {
-            let py = gy + row as i32;
-            if py < 0 || py >= ph {
-                continue;
-            }
-            let slant_dx = if synthetic_italic {
-                ((baseline_iy - py) as f32 * 0.22).round() as i32
+    for row in row_start..row_end {
+        let py = gy + row as i32;
+        let slant_dx = if synthetic_italic {
+            let dy = baseline_iy - py;
+            (dy * 56 + if dy >= 0 { 128 } else { -128 }) / 256
+        } else {
+            0
+        };
+        let row_x0 = gx + slant_dx;
+        let col_start = (-row_x0).max(0) as usize;
+        let col_end = (pw - row_x0).clamp(0, eff_gw as i32) as usize;
+        if col_start >= col_end {
+            continue;
+        }
+        let row_offset = row * gw;
+        let dst_row = py as usize * pw_usize;
+        let mut prev_cov = if synthetic_bold && col_start > 0 {
+            bitmap[row_offset + col_start - 1] as u32
+        } else {
+            0
+        };
+        for col in col_start..col_end {
+            let cur_cov = if col < gw {
+                bitmap[row_offset + col] as u32
             } else {
                 0
             };
-            let row_offset = row * gw;
-            let dst_row = py as usize * pw_usize;
-            for col in 0..gw {
-                let cov = bitmap[row_offset + col] as u32;
-                if cov == 0 {
-                    continue;
-                }
-                let px = gx + col as i32 + slant_dx + bold_dx;
-                if px < 0 || px >= pw {
-                    continue;
-                }
-                let src_a = if ca == 255 {
-                    cov
-                } else {
-                    (cov * ca + 127) / 255
-                };
-                if src_a == 0 {
-                    continue;
-                }
-                let idx = (dst_row + px as usize) * 4;
-                if src_a == 255 {
-                    data[idx] = cr as u8;
-                    data[idx + 1] = cg as u8;
-                    data[idx + 2] = cb as u8;
-                    data[idx + 3] = 255;
-                } else {
-                    let inv_a = 255 - src_a;
-                    let dr = data[idx] as u32;
-                    let dg = data[idx + 1] as u32;
-                    let db = data[idx + 2] as u32;
-                    let da = data[idx + 3] as u32;
-                    data[idx] = ((cr * src_a + dr * inv_a + 127) / 255) as u8;
-                    data[idx + 1] = ((cg * src_a + dg * inv_a + 127) / 255) as u8;
-                    data[idx + 2] = ((cb * src_a + db * inv_a + 127) / 255) as u8;
-                    data[idx + 3] = (src_a + (da * inv_a + 127) / 255).min(255) as u8;
-                }
+            let cov = if synthetic_bold {
+                let c = cur_cov + prev_cov - div255(cur_cov * prev_cov);
+                prev_cov = cur_cov;
+                c
+            } else {
+                cur_cov
+            };
+            if cov == 0 {
+                continue;
+            }
+            let src_a = if ca == 255 { cov } else { div255(cov * ca) };
+            if src_a == 0 {
+                continue;
+            }
+            let px = (row_x0 + col as i32) as usize;
+            let idx = (dst_row + px) * 4;
+            if src_a == 255 {
+                data[idx] = cr as u8;
+                data[idx + 1] = cg as u8;
+                data[idx + 2] = cb as u8;
+                data[idx + 3] = 255;
+            } else {
+                let inv_a = 255 - src_a;
+                let dr = data[idx] as u32;
+                let dg = data[idx + 1] as u32;
+                let db = data[idx + 2] as u32;
+                let da = data[idx + 3] as u32;
+                data[idx] = div255(cr * src_a + dr * inv_a) as u8;
+                data[idx + 1] = div255(cg * src_a + dg * inv_a) as u8;
+                data[idx + 2] = div255(cb * src_a + db * inv_a) as u8;
+                data[idx + 3] = (src_a + div255(da * inv_a)).min(255) as u8;
             }
         }
     }
 }
 
-fn resolve_native_styled_font_uncached(
+#[inline]
+fn builtin_family_hint(fam_name: &str) -> Option<FontFamilyHint> {
+    match fam_name {
+        "Sans" | "DejaVu Sans" => Some(FontFamilyHint::Sans),
+        "Serif" | "DejaVu Serif" => Some(FontFamilyHint::Serif),
+        "Monospace" | "DejaVu Sans Mono" => Some(FontFamilyHint::Monospace),
+        _ => None,
+    }
+}
+
+fn locate_builtin_dejavu_file(
+    target_family: FontFamilyHint,
+    bold: bool,
+    italic: bool,
+) -> Option<PathBuf> {
+    let fname = match (target_family, bold, italic) {
+        (FontFamilyHint::Sans, false, false) => "DejaVuSans.ttf",
+        (FontFamilyHint::Sans, true, true) => "DejaVuSans-BoldOblique.ttf",
+        (FontFamilyHint::Sans, true, false) => "DejaVuSans-Bold.ttf",
+        (FontFamilyHint::Sans, false, true) => "DejaVuSans-Oblique.ttf",
+        (FontFamilyHint::Serif, false, false) => "DejaVuSerif.ttf",
+        (FontFamilyHint::Serif, true, true) => "DejaVuSerif-BoldItalic.ttf",
+        (FontFamilyHint::Serif, true, false) => "DejaVuSerif-Bold.ttf",
+        (FontFamilyHint::Serif, false, true) => "DejaVuSerif-Italic.ttf",
+        (FontFamilyHint::Monospace, false, false) => "DejaVuSansMono.ttf",
+        (FontFamilyHint::Monospace, true, true) => "DejaVuSansMono-BoldOblique.ttf",
+        (FontFamilyHint::Monospace, true, false) => "DejaVuSansMono-Bold.ttf",
+        (FontFamilyHint::Monospace, false, true) => "DejaVuSansMono-Oblique.ttf",
+    };
+    if let Ok(font_dir) = std::env::var("COVALENCE_FONT_DIR") {
+        let p = Path::new(&font_dir).join(fname);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    const SYSTEM_DEJAVU_DIRS: &[&str] = &[
+        "/run/current-system/sw/share/X11/fonts",
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/TTF",
+    ];
+    for dir in SYSTEM_DEJAVU_DIRS {
+        let p = Path::new(dir).join(fname);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn locate_native_styled_font_file_fc(
     fam_name: &str,
     family: FontFamilyHint,
     bold: bool,
     italic: bool,
-) -> Option<Arc<StyledFontEntry>> {
-    // 1. Direct O(1) lookup in COVALENCE_FONT_DIR for standard DejaVu bold/oblique faces
-    if matches!(fam_name, "Sans" | "Serif" | "Monospace") {
-        if let Ok(font_dir) = std::env::var("COVALENCE_FONT_DIR") {
-            let dir = Path::new(&font_dir);
-            let fname = match (family, bold, italic) {
-                (FontFamilyHint::Sans, true, true) => Some("DejaVuSans-BoldOblique.ttf"),
-                (FontFamilyHint::Sans, true, false) => Some("DejaVuSans-Bold.ttf"),
-                (FontFamilyHint::Sans, false, true) => Some("DejaVuSans-Oblique.ttf"),
-                (FontFamilyHint::Serif, true, true) => Some("DejaVuSerif-BoldItalic.ttf"),
-                (FontFamilyHint::Serif, true, false) => Some("DejaVuSerif-Bold.ttf"),
-                (FontFamilyHint::Serif, false, true) => Some("DejaVuSerif-Italic.ttf"),
-                (FontFamilyHint::Monospace, true, true) => Some("DejaVuSansMono-BoldOblique.ttf"),
-                (FontFamilyHint::Monospace, true, false) => Some("DejaVuSansMono-Bold.ttf"),
-                (FontFamilyHint::Monospace, false, true) => Some("DejaVuSansMono-Oblique.ttf"),
-                _ => None,
-            };
-            if let Some(name) = fname {
-                if let Some(font) = load_font_file(&dir.join(name)) {
-                    return Some(Arc::new(StyledFontEntry {
-                        font,
-                        synthetic_bold: false,
-                        synthetic_italic: false,
-                    }));
-                }
-            }
-        }
-    }
-
-    // 2. Native fontconfig resolution (`fc-match`) for any installed system font & style
+) -> Option<(PathBuf, u32, bool, bool)> {
+    // Native fontconfig resolution (`fc-match`) for any other installed system font & style
+    let _ = family;
     let mut pattern = match fam_name {
         "Sans" => "sans-serif".to_string(),
         "Serif" => "serif".to_string(),
@@ -872,16 +1376,16 @@ fn resolve_native_styled_font_uncached(
     let idx = raw_idx & 0xFFFF;
     let weight: i32 = lines.next().and_then(|s| s.trim().parse().ok()).unwrap_or(80);
     let slant: i32 = lines.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    let font = load_font_file_index(Path::new(path_str), idx)?;
     let got_bold = weight >= 180 || path_str.to_ascii_lowercase().contains("bold");
     let got_italic = slant > 0
         || path_str.to_ascii_lowercase().contains("italic")
         || path_str.to_ascii_lowercase().contains("oblique");
-    Some(Arc::new(StyledFontEntry {
-        font,
-        synthetic_bold: bold && !got_bold,
-        synthetic_italic: italic && !got_italic,
-    }))
+    Some((
+        PathBuf::from(path_str),
+        idx,
+        bold && !got_bold,
+        italic && !got_italic,
+    ))
 }
 
 fn blit_coverage(
@@ -915,18 +1419,14 @@ fn blit_coverage(
 
     for row in row_start..row_end {
         let py = (gy + row as i32) as usize;
-        let row_offset = row * gw;
+        let row_slice = &bitmap[row * gw..row * gw + gw];
         let dst_row = py * pw_usize;
         for col in col_start..col_end {
-            let cov = bitmap[row_offset + col] as u32;
+            let cov = row_slice[col] as u32;
             if cov == 0 {
                 continue;
             }
-            let src_a = if ca == 255 {
-                cov
-            } else {
-                (cov * ca + 127) / 255
-            };
+            let src_a = if ca == 255 { cov } else { div255(cov * ca) };
             if src_a == 0 {
                 continue;
             }
@@ -943,10 +1443,10 @@ fn blit_coverage(
                 let dg = data[idx + 1] as u32;
                 let db = data[idx + 2] as u32;
                 let da = data[idx + 3] as u32;
-                data[idx] = ((cr * src_a + dr * inv_a + 127) / 255) as u8;
-                data[idx + 1] = ((cg * src_a + dg * inv_a + 127) / 255) as u8;
-                data[idx + 2] = ((cb * src_a + db * inv_a + 127) / 255) as u8;
-                data[idx + 3] = (src_a + (da * inv_a + 127) / 255).min(255) as u8;
+                data[idx] = div255(cr * src_a + dr * inv_a) as u8;
+                data[idx + 1] = div255(cg * src_a + dg * inv_a) as u8;
+                data[idx + 2] = div255(cb * src_a + db * inv_a) as u8;
+                data[idx + 3] = (src_a + div255(da * inv_a)).min(255) as u8;
             }
         }
     }
@@ -1017,11 +1517,6 @@ fn draw_bitmap_char(
     }
 }
 
-fn load_font_file(path: &Path) -> Option<Font> {
-    let bytes = fs::read(path).ok()?;
-    Font::from_bytes(bytes, FontSettings::default()).ok()
-}
-
 fn classify_font_filename(name_lower: &str) -> Option<FontFamilyHint> {
     if !(name_lower.ends_with(".ttf") || name_lower.ends_with(".otf")) {
         return None;
@@ -1060,50 +1555,88 @@ fn classify_font_filename(name_lower: &str) -> Option<FontFamilyHint> {
     }
 }
 
-fn scan_font_dir(
+#[inline]
+fn default_font_settings(collection_index: u32) -> FontSettings {
+    FontSettings {
+        collection_index,
+        scale: 20.0,
+        load_substitutions: false,
+    }
+}
+
+fn load_lazy_family(family: FontFamilyHint) -> Option<Arc<Font>> {
+    let (dejavu_name, candidates) = match family {
+        FontFamilyHint::Sans => ("DejaVuSans.ttf", SANS_CANDIDATES),
+        FontFamilyHint::Serif => ("DejaVuSerif.ttf", SERIF_CANDIDATES),
+        FontFamilyHint::Monospace => ("DejaVuSansMono.ttf", MONO_CANDIDATES),
+    };
+    if let Ok(font_dir) = std::env::var("COVALENCE_FONT_DIR") {
+        if let Some(font) = load_shared_font_path(&Path::new(&font_dir).join(dejavu_name)) {
+            return Some(font);
+        }
+    }
+    if let Some(font) = candidates
+        .iter()
+        .find_map(|p| load_shared_font_path(Path::new(p)))
+    {
+        return Some(font);
+    }
+    scan_user_font_dirs_for(family)
+}
+
+fn scan_user_font_dirs_for(target: FontFamilyHint) -> Option<Arc<Font>> {
+    let home = std::env::var_os("HOME")?;
+    let h = PathBuf::from(home);
+    let search_dirs = [h.join(".local/share/fonts"), h.join(".fonts")];
+    let mut budget = 64usize;
+    let mut found: Option<Arc<Font>> = None;
+    for dir in &search_dirs {
+        if found.is_some() || budget == 0 {
+            break;
+        }
+        if dir.is_dir() {
+            scan_font_dir_single(dir, 0, &mut budget, target, &mut found);
+        }
+    }
+    found
+}
+
+fn scan_font_dir_single(
     dir: &Path,
     depth: u8,
     budget: &mut usize,
-    sans: &mut Option<Font>,
-    serif: &mut Option<Font>,
-    mono: &mut Option<Font>,
+    target: FontFamilyHint,
+    found: &mut Option<Arc<Font>>,
 ) {
-    if depth > 2 || *budget == 0 || (sans.is_some() && serif.is_some() && mono.is_some()) {
+    if depth > 2 || *budget == 0 || found.is_some() {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if *budget == 0 || (sans.is_some() && serif.is_some() && mono.is_some()) {
+        if *budget == 0 || found.is_some() {
             return;
         }
         *budget -= 1;
         let path = entry.path();
         if path.is_dir() {
-            scan_font_dir(&path, depth + 1, budget, sans, serif, mono);
+            scan_font_dir_single(&path, depth + 1, budget, target, found);
             continue;
         }
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let low = fname.to_ascii_lowercase();
-        match classify_font_filename(&low) {
-            Some(FontFamilyHint::Sans) if sans.is_none() => *sans = load_font_file(&path),
-            Some(FontFamilyHint::Serif) if serif.is_none() => *serif = load_font_file(&path),
-            Some(FontFamilyHint::Monospace) if mono.is_none() => *mono = load_font_file(&path),
-            _ => {}
+        if classify_font_filename(&low) == Some(target) {
+            *found = load_shared_font_path(&path);
         }
     }
 }
 
 fn load_font_file_index(path: &Path, collection_index: u32) -> Option<Font> {
     let bytes = fs::read(path).ok()?;
-    let settings = FontSettings {
-        collection_index,
-        ..Default::default()
-    };
-    Font::from_bytes(bytes, settings).ok()
+    Font::from_bytes(bytes, default_font_settings(collection_index)).ok()
 }
 
 fn fc_match_font(pattern: &str) -> Option<Font> {

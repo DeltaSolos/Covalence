@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -187,9 +188,7 @@ impl Theme {
     pub fn from_gtk_css(css_layers: &[&str], prefer_dark: Option<bool>) -> Self {
         let mut defs: HashMap<String, String> = HashMap::new();
         for css in css_layers {
-            for (k, v) in parse_gtk_css_colors(css) {
-                defs.insert(k, v);
-            }
+            parse_gtk_css_colors_into(css, &mut defs);
         }
 
         let window_bg_opt = pick_color(
@@ -314,10 +313,18 @@ pub fn parse_settings_prefer_dark(ini: &str) -> Option<bool> {
 
 /// Extracts `@define-color <name> <value>;` declarations from GTK CSS, stripping comments.
 pub fn parse_gtk_css_colors(css: &str) -> HashMap<String, String> {
-    let stripped = strip_css_comments(css);
     let mut map = HashMap::new();
+    parse_gtk_css_colors_into(css, &mut map);
+    map
+}
+
+fn parse_gtk_css_colors_into(css: &str, map: &mut HashMap<String, String>) {
     let needle = "@define-color";
-    let mut rest = stripped.as_str();
+    if !css.contains(needle) {
+        return;
+    }
+    let stripped = strip_css_comments(css);
+    let mut rest = stripped.as_ref();
 
     while let Some(pos) = rest.find(needle) {
         let after = &rest[pos + needle.len()..];
@@ -335,8 +342,6 @@ pub fn parse_gtk_css_colors(css: &str) -> HashMap<String, String> {
         }
         rest = &after[semi + 1..];
     }
-
-    map
 }
 
 /// Resolves a named `@define-color` token with `@alias` indirection and cycle protection.
@@ -361,25 +366,43 @@ fn pick_color(defs: &HashMap<String, String>, names: &[&str]) -> Option<[u8; 4]>
     None
 }
 
-fn strip_css_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn strip_css_comments(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
+    let len = bytes.len();
     let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+    while i + 1 < len {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            break;
+        }
+        i += 1;
+    }
+    if i + 1 >= len {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(len);
+    out.push_str(&input[..i]);
+    while i < len {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            i = (i + 2).min(len);
             out.push(' ');
-        } else {
-            let ch = input[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
+        }
+        let chunk_start = i;
+        while i < len {
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                break;
+            }
+            i += 1;
+        }
+        if chunk_start < i {
+            out.push_str(&input[chunk_start..i]);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn parse_color_expr(expr: &str, defs: &HashMap<String, String>, depth: u8) -> Option<[u8; 4]> {
