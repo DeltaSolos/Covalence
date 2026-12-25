@@ -1,5 +1,6 @@
 /target
 /result
 /result-*
+/.worktrees
 *.cov.tmp
 *.pdf.covtmp

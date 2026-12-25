@@ -1,0 +1,106 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1400" height="172" viewBox="0 0 1400 172" xmlns="http://www.w3.org/2000/svg">
+<style type="text/css">
+  .bg { fill: #181825; }
+  .title { fill: #cdd6f4; font-family: monospace; font-size: 16px; font-weight: bold; }
+  .subtitle { fill: #a6adc8; font-family: monospace; font-size: 11px; }
+  .func_g:hover { stroke: #ffffff; stroke-width: 1; cursor: pointer; }
+  .label { fill: #11111b; font-family: monospace; font-size: 11px; pointer-events: none; }
+</style>
+<rect class="bg" x="0" y="0" width="1400" height="172"/>
+<text class="title" x="12" y="24">Covalence CPU Flamegraph (baseline)</text>
+<text class="subtitle" x="12" y="40">Total: 9784313 us | Hover any bar for exact stack &amp; percentage</text>
+<g class="func_g"><title>all (9784313 us, 100.00%)</title><rect x="12.00" y="114" width="1375.50" height="21" fill="#94e2d5" rx="1"/>
+<text class="label" x="15.00" y="130">all (100.0%)</text>
+</g>
+<g class="func_g"><title>app_vim;config_save_and_load_toml (24290 us, 0.25%)</title><rect x="12.00" y="70" width="2.92" height="21" fill="#a0e8cf" rx="1"/>
+</g>
+<g class="func_g"><title>app_vim;live_search_201_pages (30917 us, 0.32%)</title><rect x="15.42" y="70" width="3.85" height="21" fill="#a0e8cf" rx="1"/>
+</g>
+<g class="func_g"><title>app_vim (55340 us, 0.57%)</title><rect x="12.00" y="92" width="7.28" height="21" fill="#8ddfd8" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;full_frame_dark_invert (419142 us, 4.28%)</title><rect x="19.78" y="70" width="58.45" height="21" fill="#f08a65" rx="1"/>
+<text class="label" x="22.78" y="86">full_..</text>
+</g>
+<g class="func_g"><title>canvas;full_frame_dense_dotgrid_light (602784 us, 6.16%)</title><rect x="78.73" y="70" width="84.27" height="21" fill="#e7856a" rx="1"/>
+<text class="label" x="81.73" y="86">full_fram..</text>
+</g>
+<g class="func_g"><title>canvas;live_active_pen_stroke_1080p (130309 us, 1.33%)</title><rect x="163.50" y="70" width="17.83" height="21" fill="#e1826d" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;live_zoom_fast_path_1080p (37925 us, 0.39%)</title><rect x="181.83" y="70" width="4.83" height="21" fill="#fa925d" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;pan_fast_path_1080p (102770 us, 1.05%)</title><rect x="187.16" y="70" width="13.95" height="21" fill="#ef8966" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;viewport_visible_pages_201pp (10986 us, 0.11%)</title><rect x="201.61" y="70" width="1.04" height="21" fill="#fa925d" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;zoomed_3x_tiled_pan_1080p (202002 us, 2.06%)</title><rect x="203.16" y="70" width="27.91" height="21" fill="#fa925d" rx="1"/>
+</g>
+<g class="func_g"><title>canvas (1505918 us, 15.39%)</title><rect x="19.78" y="92" width="211.28" height="21" fill="#f28b64" rx="1"/>
+<text class="label" x="22.78" y="108">canvas (15.4%)</text>
+</g>
+<g class="func_g"><title>exporter;export_pdf_wysiwyg_dark_invert (240317 us, 2.46%)</title><rect x="231.56" y="70" width="33.30" height="21" fill="#fabb7f" rx="1"/>
+<text class="label" x="234.56" y="86">ex..</text>
+</g>
+<g class="func_g"><title>exporter;export_pdf_wysiwyg_light (353437 us, 3.61%)</title><rect x="265.36" y="70" width="49.21" height="21" fill="#f3b08a" rx="1"/>
+<text class="label" x="268.36" y="86">expo..</text>
+</g>
+<g class="func_g"><title>exporter (593754 us, 6.07%)</title><rect x="231.56" y="92" width="83.00" height="21" fill="#f4b08a" rx="1"/>
+<text class="label" x="234.56" y="108">exporter</text>
+</g>
+<g class="func_g"><title>ink_convert;handwriting_to_math (523544 us, 5.35%)</title><rect x="315.17" y="70" width="73.13" height="21" fill="#c1a1f5" rx="1"/>
+<text class="label" x="318.17" y="86">handwri..</text>
+</g>
+<g class="func_g"><title>ink_convert;handwriting_to_text (1184963 us, 12.11%)</title><rect x="388.80" y="70" width="166.15" height="21" fill="#cea7f5" rx="1"/>
+<text class="label" x="391.80" y="86">handwriting_to_text</text>
+</g>
+<g class="func_g"><title>ink_convert (1708507 us, 17.46%)</title><rect x="315.17" y="92" width="239.77" height="21" fill="#dcaeef" rx="1"/>
+<text class="label" x="318.17" y="108">ink_convert (17.5%)</text>
+</g>
+<g class="func_g"><title>mcp;tool_get_document_overview_41pp (5653 us, 0.06%)</title><rect x="555.45" y="70" width="0.50" height="21" fill="#e7c8d2" rx="1"/>
+</g>
+<g class="func_g"><title>mcp;tool_get_page_image_png (21489 us, 0.22%)</title><rect x="556.24" y="70" width="2.52" height="21" fill="#f7cfcb" rx="1"/>
+</g>
+<g class="func_g"><title>mcp;tool_search_document_41pp (3781 us, 0.04%)</title><rect x="559.26" y="70" width="0.50" height="21" fill="#fad4c6" rx="1"/>
+</g>
+<g class="func_g"><title>mcp (30923 us, 0.32%)</title><rect x="555.45" y="92" width="3.85" height="21" fill="#fad5c5" rx="1"/>
+</g>
+<g class="func_g"><title>model;erase_at_live_600_strokes (11478 us, 0.12%)</title><rect x="559.79" y="70" width="1.11" height="21" fill="#f2c1e8" rx="1"/>
+</g>
+<g class="func_g"><title>model (13579 us, 0.14%)</title><rect x="559.79" y="92" width="1.41" height="21" fill="#fac8e1" rx="1"/>
+</g>
+<g class="func_g"><title>ocr_detect;scan_cv_morphology_150dpi (5202571 us, 53.17%)</title><rect x="561.70" y="70" width="731.15" height="21" fill="#db679a" rx="1"/>
+<text class="label" x="564.70" y="86">scan_cv_morphology_150dpi (53.2%)</text>
+</g>
+<g class="func_g"><title>ocr_detect;scan_karopapier_grid_45x32 (32575 us, 0.33%)</title><rect x="1293.36" y="70" width="4.08" height="21" fill="#ed7091" rx="1"/>
+</g>
+<g class="func_g"><title>ocr_detect;scan_prose_page_with_raster (115671 us, 1.18%)</title><rect x="1297.94" y="70" width="15.77" height="21" fill="#df6998" rx="1"/>
+</g>
+<g class="func_g"><title>ocr_detect (5350817 us, 54.69%)</title><rect x="561.70" y="92" width="752.00" height="21" fill="#ec6f92" rx="1"/>
+<text class="label" x="564.70" y="108">ocr_detect (54.7%)</text>
+</g>
+<g class="func_g"><title>pdf_engine;extract_digital_dense (10722 us, 0.11%)</title><rect x="1314.21" y="70" width="1.01" height="21" fill="#84b2f5" rx="1"/>
+</g>
+<g class="func_g"><title>pdf_engine;render_page_144dpi (45093 us, 0.46%)</title><rect x="1315.71" y="70" width="5.84" height="21" fill="#77abf5" rx="1"/>
+</g>
+<g class="func_g"><title>pdf_engine;render_page_288dpi (275562 us, 2.82%)</title><rect x="1322.06" y="70" width="38.25" height="21" fill="#96baf4" rx="1"/>
+<text class="label" x="1325.06" y="86">re..</text>
+</g>
+<g class="func_g"><title>pdf_engine (331377 us, 3.39%)</title><rect x="1314.21" y="92" width="46.10" height="21" fill="#7faff5" rx="1"/>
+<text class="label" x="1317.21" y="108">pdf..</text>
+</g>
+<g class="func_g"><title>sidecar;load_sidecar_v5_zstd (4132 us, 0.04%)</title><rect x="1360.81" y="70" width="0.50" height="21" fill="#afe79d" rx="1"/>
+</g>
+<g class="func_g"><title>sidecar;save_sidecar_v5_zstd (11022 us, 0.11%)</title><rect x="1361.39" y="70" width="1.05" height="21" fill="#9edfa5" rx="1"/>
+</g>
+<g class="func_g"><title>sidecar (15154 us, 0.15%)</title><rect x="1360.81" y="92" width="1.63" height="21" fill="#b0e89c" rx="1"/>
+</g>
+<g class="func_g"><title>startup;cold_open_and_first_frame (114299 us, 1.17%)</title><rect x="1362.94" y="70" width="15.57" height="21" fill="#f4a46a" rx="1"/>
+</g>
+<g class="func_g"><title>startup (114299 us, 1.17%)</title><rect x="1362.94" y="92" width="15.57" height="21" fill="#e79e70" rx="1"/>
+</g>
+<g class="func_g"><title>text_math;draw_styled_chars_custom_font (58893 us, 0.60%)</title><rect x="1379.62" y="70" width="7.78" height="21" fill="#f1be64" rx="1"/>
+</g>
+<g class="func_g"><title>text_math (63891 us, 0.65%)</title><rect x="1379.01" y="92" width="8.49" height="21" fill="#f4c062" rx="1"/>
+</g>
+</svg>

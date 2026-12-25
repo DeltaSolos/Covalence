@@ -24,7 +24,7 @@
             src = ./.;
             filter = path: type:
               let base = baseNameOf (toString path);
-              in base != ".scratch" && base != "target" && base != ".git";
+              in base != ".scratch" && base != "target" && base != ".git" && base != ".worktrees" && base != ".agents";
           };
 
           cargoLock.lockFile = ./Cargo.lock;
