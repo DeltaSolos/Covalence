@@ -1,0 +1,730 @@
+#include <fpdfview.h>
+#include <fpdf_doc.h>
+#include <fpdf_edit.h>
+#include <fpdf_text.h>
+#include <fpdf_annot.h>
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    float left;
+    float top;
+    float right;
+    float bottom;
+    int segment_count;
+    int has_stroke;
+    int has_fill;
+    int is_light_fill;
+    float line_width;
+} CovPdfPathObj;
+
+typedef struct {
+    float x1;
+    float y1;
+    float x2;
+    float y2;
+} CovPdfLineSeg;
+
+typedef struct {
+    float left;
+    float top;
+    float right;
+    float bottom;
+    float font_size;
+    uint32_t unicode;
+    char font_name[64];
+} CovPdfCharObj;
+
+typedef struct {
+    float left;
+    float top;
+    float right;
+    float bottom;
+    int subtype;
+} CovPdfAnnotObj;
+
+typedef struct {
+    float left;
+    float top;
+    float right;
+    float bottom;
+    int pixel_w;
+    int pixel_h;
+} CovPdfImageObj;
+
+void cov_pdfium_init(void) {
+    FPDF_InitLibrary();
+}
+
+void cov_pdfium_destroy(void) {
+    FPDF_DestroyLibrary();
+}
+
+FPDF_DOCUMENT cov_pdfium_load_document(const char *path) {
+    return FPDF_LoadDocument(path, NULL);
+}
+
+void cov_pdfium_close_document(FPDF_DOCUMENT doc) {
+    if (doc) {
+        FPDF_CloseDocument(doc);
+    }
+}
+
+int cov_pdfium_get_page_count(FPDF_DOCUMENT doc) {
+    if (!doc) return 0;
+    return FPDF_GetPageCount(doc);
+}
+
+int cov_pdfium_get_page_size(FPDF_DOCUMENT doc, int page_index, double *width, double *height) {
+    if (!doc || !width || !height) return 0;
+    return FPDF_GetPageSizeByIndex(doc, page_index, width, height) ? 1 : 0;
+}
+
+/* Renders a full page or tile into a caller-supplied RGBA8888 buffer (unpremultiplied).
+ * scale: pixels per PDF point (e.g., dpi / 72.0).
+ * offset_x, offset_y: translation in pixels applied after scaling (negative to pan tile).
+ * out_rgba must be at least width_px * height_px * 4 bytes.
+ */
+int cov_pdfium_render_tile(
+    FPDF_DOCUMENT doc,
+    int page_index,
+    int width_px,
+    int height_px,
+    float scale,
+    float offset_x,
+    float offset_y,
+    uint8_t *out_rgba
+) {
+    if (!doc || !out_rgba || width_px <= 0 || height_px <= 0) return 0;
+    FPDF_PAGE page = FPDF_LoadPage(doc, page_index);
+    if (!page) return 0;
+
+    FPDF_BITMAP bmp = FPDFBitmap_Create(width_px, height_px, 0);
+    if (!bmp) {
+        FPDF_ClosePage(page);
+        return 0;
+    }
+
+    FPDFBitmap_FillRect(bmp, 0, 0, width_px, height_px, 0xFFFFFFFF);
+    FS_MATRIX mat = { scale, 0.0f, 0.0f, scale, offset_x, offset_y };
+    FS_RECTF clip = { 0.0f, 0.0f, (float)width_px, (float)height_px };
+    FPDF_RenderPageBitmapWithMatrix(bmp, page, &mat, &clip, FPDF_ANNOT | FPDF_LCD_TEXT);
+
+    const uint8_t *src = (const uint8_t *)FPDFBitmap_GetBuffer(bmp);
+    int stride = FPDFBitmap_GetStride(bmp);
+    for (int y = 0; y < height_px; y++) {
+        const uint32_t *srow = (const uint32_t *)(src + (size_t)y * (size_t)stride);
+        uint32_t *drow = (uint32_t *)(out_rgba + (size_t)y * (size_t)width_px * 4);
+        for (int x = 0; x < width_px; x++) {
+            /* Little-endian PDFium BGRx (0x??RRGGBB) -> RGBA (0xFFBBGGRR) */
+            uint32_t px = srow[x];
+            drow[x] = ((px & 0x00FF0000u) >> 16)
+                    | ((px & 0x000000FFu) << 16)
+                    | (px & 0x0000FF00u)
+                    | 0xFF000000u;
+        }
+    }
+
+    FPDFBitmap_Destroy(bmp);
+    FPDF_ClosePage(page);
+    return 1;
+}
+
+static FS_MATRIX mat_mul(FS_MATRIX outer, FS_MATRIX inner) {
+    FS_MATRIX m;
+    m.a = outer.a * inner.a + outer.c * inner.b;
+    m.b = outer.b * inner.a + outer.d * inner.b;
+    m.c = outer.a * inner.c + outer.c * inner.d;
+    m.d = outer.b * inner.c + outer.d * inner.d;
+    m.e = outer.a * inner.e + outer.c * inner.f + outer.e;
+    m.f = outer.b * inner.e + outer.d * inner.f + outer.f;
+    return m;
+}
+
+static void push_path(
+    CovPdfPathObj **arr,
+    int *count,
+    int *cap,
+    CovPdfPathObj item
+) {
+    if (*count >= *cap) {
+        int next_cap = (*cap == 0) ? 64 : (*cap * 2);
+        CovPdfPathObj *grown = (CovPdfPathObj *)realloc(*arr, (size_t)next_cap * sizeof(CovPdfPathObj));
+        if (!grown) return;
+        *arr = grown;
+        *cap = next_cap;
+    }
+    (*arr)[(*count)++] = item;
+}
+
+static void push_seg(
+    CovPdfLineSeg **arr,
+    int *count,
+    int *cap,
+    float x1,
+    float y1,
+    float x2,
+    float y2
+) {
+    float dx = fabsf(x2 - x1);
+    float dy = fabsf(y2 - y1);
+    /* Only keep non-trivial segments (horizontal or vertical rules/box edges) */
+    if ((dx >= 6.0f && dy <= 2.5f) || (dy >= 6.0f && dx <= 2.5f)) {
+        if (*count >= *cap) {
+            int next_cap = (*cap == 0) ? 64 : (*cap * 2);
+            CovPdfLineSeg *grown = (CovPdfLineSeg *)realloc(*arr, (size_t)next_cap * sizeof(CovPdfLineSeg));
+            if (!grown) return;
+            *arr = grown;
+            *cap = next_cap;
+        }
+        (*arr)[*count].x1 = x1;
+        (*arr)[*count].y1 = y1;
+        (*arr)[*count].x2 = x2;
+        (*arr)[*count].y2 = y2;
+        (*count)++;
+    }
+}
+
+typedef struct {
+    CovPdfPathObj *paths;
+    int p_count;
+    int p_cap;
+    CovPdfLineSeg *segs;
+    int s_count;
+    int s_cap;
+    CovPdfImageObj *images;
+    int img_count;
+    int img_cap;
+    double page_w;
+    double page_h;
+    int has_large_image;
+} DigitalCollector;
+
+static void push_image(
+    CovPdfImageObj **arr,
+    int *count,
+    int *cap,
+    CovPdfImageObj item
+) {
+    if (*count >= *cap) {
+        int next_cap = (*cap == 0) ? 16 : (*cap * 2);
+        CovPdfImageObj *grown = (CovPdfImageObj *)realloc(*arr, (size_t)next_cap * sizeof(CovPdfImageObj));
+        if (!grown) return;
+        *arr = grown;
+        *cap = next_cap;
+    }
+    (*arr)[(*count)++] = item;
+}
+
+static void flush_subpath(
+    DigitalCollector *col,
+    int has_stroke,
+    int has_fill,
+    int is_light_fill,
+    float line_width,
+    int sub_segs,
+    int closed,
+    float min_x,
+    float min_y,
+    float max_x,
+    float max_y
+) {
+    if (sub_segs < 2) return;
+    float w = max_x - min_x;
+    float h = max_y - min_y;
+
+    /* Filled thin horizontal/vertical rules (LaTeX \hline/\rule, Word/HTML/Typst tables & underlines) */
+    if (has_fill && !has_stroke) {
+        if (w >= 12.0f && h <= 3.5f) {
+            float mid_y = (min_y + max_y) * 0.5f;
+            push_seg(&col->segs, &col->s_count, &col->s_cap, min_x, mid_y, max_x, mid_y);
+            return;
+        }
+        if (h >= 10.0f && w <= 3.5f) {
+            float mid_x = (min_x + max_x) * 0.5f;
+            push_seg(&col->segs, &col->s_count, &col->s_cap, mid_x, min_y, mid_x, max_y);
+            return;
+        }
+        /* Light-shaded borderless rectangular input box inside a compound filled path */
+        if (is_light_fill && sub_segs >= 4 && sub_segs <= 6 && w >= 36.0f && h >= 14.0f) {
+            CovPdfPathObj sub;
+            sub.left = min_x;
+            sub.top = min_y;
+            sub.right = max_x;
+            sub.bottom = max_y;
+            sub.segment_count = sub_segs;
+            sub.has_stroke = 0;
+            sub.has_fill = 1;
+            sub.is_light_fill = 1;
+            sub.line_width = line_width;
+            push_path(&col->paths, &col->p_count, &col->p_cap, sub);
+        }
+        return;
+    }
+
+    /* Multi-checkbox or multi-box compound stroked path: emit individual closed rectangular subpaths */
+    if (has_stroke && !has_fill && (closed || sub_segs >= 4) && sub_segs >= 4 && sub_segs <= 6) {
+        if (w >= 7.0f && w <= 24.0f && h >= 7.0f && h <= 24.0f) {
+            CovPdfPathObj sub;
+            sub.left = min_x;
+            sub.top = min_y;
+            sub.right = max_x;
+            sub.bottom = max_y;
+            sub.segment_count = 4;
+            sub.has_stroke = 1;
+            sub.has_fill = 0;
+            sub.is_light_fill = 0;
+            sub.line_width = line_width;
+            push_path(&col->paths, &col->p_count, &col->p_cap, sub);
+        }
+    }
+}
+
+static void inspect_object(
+    DigitalCollector *col,
+    FPDF_PAGEOBJECT obj,
+    FS_MATRIX parent_mat,
+    int depth
+) {
+    if (!obj || depth > 8) return;
+    int otype = FPDFPageObj_GetType(obj);
+
+    if (otype == FPDF_PAGEOBJ_IMAGE) {
+        float l = 0, b = 0, r = 0, t = 0;
+        if (FPDFPageObj_GetBounds(obj, &l, &b, &r, &t)) {
+            float xs[4] = {
+                parent_mat.a * l + parent_mat.c * b + parent_mat.e,
+                parent_mat.a * r + parent_mat.c * b + parent_mat.e,
+                parent_mat.a * r + parent_mat.c * t + parent_mat.e,
+                parent_mat.a * l + parent_mat.c * t + parent_mat.e
+            };
+            float ys[4] = {
+                (float)(col->page_h - (double)(parent_mat.b * l + parent_mat.d * b + parent_mat.f)),
+                (float)(col->page_h - (double)(parent_mat.b * r + parent_mat.d * b + parent_mat.f)),
+                (float)(col->page_h - (double)(parent_mat.b * r + parent_mat.d * t + parent_mat.f)),
+                (float)(col->page_h - (double)(parent_mat.b * l + parent_mat.d * t + parent_mat.f))
+            };
+            float min_x = xs[0], max_x = xs[0], min_y = ys[0], max_y = ys[0];
+            for (int k = 1; k < 4; k++) {
+                if (xs[k] < min_x) min_x = xs[k];
+                if (xs[k] > max_x) max_x = xs[k];
+                if (ys[k] < min_y) min_y = ys[k];
+                if (ys[k] > max_y) max_y = ys[k];
+            }
+            float iw = max_x - min_x;
+            float ih = max_y - min_y;
+            unsigned int pw = 0, ph = 0;
+            FPDFImageObj_GetImagePixelSize(obj, &pw, &ph);
+            if (iw >= 20.0f && ih >= 20.0f) {
+                CovPdfImageObj img_item;
+                img_item.left = min_x;
+                img_item.top = min_y;
+                img_item.right = max_x;
+                img_item.bottom = max_y;
+                img_item.pixel_w = (int)pw;
+                img_item.pixel_h = (int)ph;
+                push_image(&col->images, &col->img_count, &col->img_cap, img_item);
+            }
+            double area = (double)iw * (double)ih;
+            double page_area = col->page_w * col->page_h;
+            /* Only flag full-page scan image when a single raster covers >= 70% of the page,
+             * so digital textbook figures/diagrams don't falsely trigger full-page scanned OCR. */
+            if (page_area > 1.0 && area >= page_area * 0.70) {
+                col->has_large_image = 1;
+            }
+        }
+        return;
+    }
+
+    if (otype == FPDF_PAGEOBJ_FORM) {
+        FS_MATRIX form_mat = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        FPDFPageObj_GetMatrix(obj, &form_mat);
+        FS_MATRIX child_parent = mat_mul(parent_mat, form_mat);
+        int sub_count = FPDFFormObj_CountObjects(obj);
+        for (int i = 0; i < sub_count; i++) {
+            FPDF_PAGEOBJECT child = FPDFFormObj_GetObject(obj, (unsigned long)i);
+            inspect_object(col, child, child_parent, depth + 1);
+        }
+        return;
+    }
+
+    if (otype != FPDF_PAGEOBJ_PATH) return;
+
+    float l = 0, b = 0, r = 0, t = 0;
+    if (!FPDFPageObj_GetBounds(obj, &l, &b, &r, &t)) return;
+
+    /* Transform object bounds through parent_mat into top-down page coordinates */
+    float bxs[4] = {
+        parent_mat.a * l + parent_mat.c * b + parent_mat.e,
+        parent_mat.a * r + parent_mat.c * b + parent_mat.e,
+        parent_mat.a * r + parent_mat.c * t + parent_mat.e,
+        parent_mat.a * l + parent_mat.c * t + parent_mat.e
+    };
+    float bys[4] = {
+        (float)(col->page_h - (double)(parent_mat.b * l + parent_mat.d * b + parent_mat.f)),
+        (float)(col->page_h - (double)(parent_mat.b * r + parent_mat.d * b + parent_mat.f)),
+        (float)(col->page_h - (double)(parent_mat.b * r + parent_mat.d * t + parent_mat.f)),
+        (float)(col->page_h - (double)(parent_mat.b * l + parent_mat.d * t + parent_mat.f))
+    };
+    float p_left = bxs[0], p_right = bxs[0], p_top = bys[0], p_bottom = bys[0];
+    for (int k = 1; k < 4; k++) {
+        if (bxs[k] < p_left) p_left = bxs[k];
+        if (bxs[k] > p_right) p_right = bxs[k];
+        if (bys[k] < p_top) p_top = bys[k];
+        if (bys[k] > p_bottom) p_bottom = bys[k];
+    }
+
+    int fillmode = 0;
+    FPDF_BOOL stroke = 0;
+    FPDFPath_GetDrawMode(obj, &fillmode, &stroke);
+
+    float lw = 1.0f;
+    FPDFPageObj_GetStrokeWidth(obj, &lw);
+    int n_seg = FPDFPath_CountSegments(obj);
+    int has_fill = (fillmode != 0) ? 1 : 0;
+    int has_stroke = stroke ? 1 : 0;
+
+    int is_light_fill = 0;
+    if (has_fill) {
+        unsigned int fr = 0, fg = 0, fb = 0, fa = 0;
+        if (FPDFPageObj_GetFillColor(obj, &fr, &fg, &fb, &fa)) {
+            unsigned int avg = (fr + fg + fb) / 3u;
+            /* Subtle tinted/light-gray box (neither solid dark banner nor invisible pure white) */
+            if (fa >= 40u && avg >= 190u && avg <= 248u) {
+                is_light_fill = 1;
+            }
+        }
+    }
+
+    CovPdfPathObj dst;
+    dst.left = p_left;
+    dst.top = p_top;
+    dst.right = p_right;
+    dst.bottom = p_bottom;
+    dst.segment_count = n_seg;
+    dst.has_stroke = has_stroke;
+    dst.has_fill = has_fill;
+    dst.is_light_fill = is_light_fill;
+    dst.line_width = lw;
+    push_path(&col->paths, &col->p_count, &col->p_cap, dst);
+
+    /* Decompose stroked AND filled paths into transformed H/V segments and subpaths */
+    if ((has_stroke || has_fill) && n_seg >= 2) {
+        FS_MATRIX obj_mat = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        FPDFPageObj_GetMatrix(obj, &obj_mat);
+        FS_MATRIX mat = mat_mul(parent_mat, obj_mat);
+
+        float sx = 0.0f, sy = 0.0f;
+        float cx = 0.0f, cy = 0.0f;
+        int has_cur = 0;
+
+        int sub_segs = 0;
+        int sub_closed = 0;
+        float sub_min_x = 0.0f, sub_min_y = 0.0f, sub_max_x = 0.0f, sub_max_y = 0.0f;
+
+        for (int s = 0; s < n_seg; s++) {
+            FPDF_PATHSEGMENT seg = FPDFPath_GetPathSegment(obj, s);
+            if (!seg) continue;
+            int stype = FPDFPathSegment_GetType(seg);
+            float raw_x = 0.0f, raw_y = 0.0f;
+            if (!FPDFPathSegment_GetPoint(seg, &raw_x, &raw_y)) continue;
+
+            float px = mat.a * raw_x + mat.c * raw_y + mat.e;
+            float py = (float)(col->page_h - (double)(mat.b * raw_x + mat.d * raw_y + mat.f));
+
+            if (stype == FPDF_SEGMENT_MOVETO) {
+                if (sub_segs >= 2) {
+                    flush_subpath(
+                        col, has_stroke, has_fill, is_light_fill, lw,
+                        sub_segs, sub_closed, sub_min_x, sub_min_y, sub_max_x, sub_max_y
+                    );
+                }
+                sx = px;
+                sy = py;
+                cx = px;
+                cy = py;
+                has_cur = 1;
+                sub_segs = 1;
+                sub_closed = 0;
+                sub_min_x = sub_max_x = px;
+                sub_min_y = sub_max_y = py;
+            } else if (stype == FPDF_SEGMENT_LINETO) {
+                if (has_cur && has_stroke) {
+                    push_seg(&col->segs, &col->s_count, &col->s_cap, cx, cy, px, py);
+                }
+                cx = px;
+                cy = py;
+                if (has_cur) {
+                    if (px < sub_min_x) sub_min_x = px;
+                    if (px > sub_max_x) sub_max_x = px;
+                    if (py < sub_min_y) sub_min_y = py;
+                    if (py > sub_max_y) sub_max_y = py;
+                    sub_segs++;
+                }
+                if (FPDFPathSegment_GetClose(seg) && has_cur) {
+                    if (has_stroke) {
+                        push_seg(&col->segs, &col->s_count, &col->s_cap, cx, cy, sx, sy);
+                    }
+                    cx = sx;
+                    cy = sy;
+                    sub_closed = 1;
+                }
+            } else if (stype == FPDF_SEGMENT_BEZIERTO) {
+                cx = px;
+                cy = py;
+                if (has_cur) {
+                    if (px < sub_min_x) sub_min_x = px;
+                    if (px > sub_max_x) sub_max_x = px;
+                    if (py < sub_min_y) sub_min_y = py;
+                    if (py > sub_max_y) sub_max_y = py;
+                    sub_segs++;
+                }
+                if (FPDFPathSegment_GetClose(seg) && has_cur) {
+                    if (has_stroke) {
+                        push_seg(&col->segs, &col->s_count, &col->s_cap, cx, cy, sx, sy);
+                    }
+                    cx = sx;
+                    cy = sy;
+                    sub_closed = 1;
+                }
+            }
+        }
+        if (sub_segs >= 2) {
+            flush_subpath(
+                col, has_stroke, has_fill, is_light_fill, lw,
+                sub_segs, sub_closed, sub_min_x, sub_min_y, sub_max_x, sub_max_y
+            );
+        }
+    }
+}
+
+/* Extracts vector paths (including Form XObjects & filled thin rules), decomposed H/V line
+ * segments, characters (top-down page coords in points), annotations, and large-image flag.
+ * Caller frees all out_* pointers with cov_pdfium_free().
+ */
+int cov_pdfium_extract_digital(
+    FPDF_DOCUMENT doc,
+    int page_index,
+    CovPdfPathObj **out_paths,
+    int *out_path_count,
+    CovPdfLineSeg **out_segs,
+    int *out_seg_count,
+    CovPdfCharObj **out_chars,
+    int *out_char_count,
+    CovPdfAnnotObj **out_annots,
+    int *out_annot_count,
+    CovPdfImageObj **out_images,
+    int *out_image_count,
+    int *out_has_large_image
+) {
+    *out_paths = NULL;
+    *out_path_count = 0;
+    *out_segs = NULL;
+    *out_seg_count = 0;
+    *out_chars = NULL;
+    *out_char_count = 0;
+    *out_annots = NULL;
+    *out_annot_count = 0;
+    if (out_images) *out_images = NULL;
+    if (out_image_count) *out_image_count = 0;
+    if (out_has_large_image) *out_has_large_image = 0;
+
+    if (!doc) return 0;
+    FPDF_PAGE page = FPDF_LoadPage(doc, page_index);
+    if (!page) return 0;
+
+    double page_w = FPDF_GetPageWidth(page);
+    double page_h = FPDF_GetPageHeight(page);
+
+    /* 1. Extract vector paths, Form XObjects, filled thin rules, and image regions */
+    DigitalCollector col;
+    memset(&col, 0, sizeof(col));
+    col.page_w = page_w;
+    col.page_h = page_h;
+
+    int n_obj = FPDFPage_CountObjects(page);
+    FS_MATRIX identity = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    for (int i = 0; i < n_obj; i++) {
+        FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, i);
+        inspect_object(&col, obj, identity, 0);
+    }
+    *out_paths = col.paths;
+    *out_path_count = col.p_count;
+    *out_segs = col.segs;
+    *out_seg_count = col.s_count;
+    if (out_images && out_image_count) {
+        *out_images = col.images;
+        *out_image_count = col.img_count;
+    } else {
+        free(col.images);
+    }
+    if (out_has_large_image) *out_has_large_image = col.has_large_image;
+
+    /* 2. Extract digital text characters */
+    FPDF_TEXTPAGE text_page = FPDFText_LoadPage(page);
+    if (text_page) {
+        int n_chars = FPDFText_CountChars(text_page);
+        if (n_chars > 0) {
+            CovPdfCharObj *chars = (CovPdfCharObj *)calloc((size_t)n_chars, sizeof(CovPdfCharObj));
+            int c_count = 0;
+            for (int i = 0; i < n_chars; i++) {
+                unsigned int u = FPDFText_GetUnicode(text_page, i);
+                if (u == 0) continue;
+                double l = 0, r = 0, b = 0, t = 0;
+                if (!FPDFText_GetCharBox(text_page, i, &l, &r, &b, &t)) {
+                    continue;
+                }
+                CovPdfCharObj *dst = &chars[c_count++];
+                dst->left = (float)l;
+                dst->top = (float)(page_h - t);
+                dst->right = (float)r;
+                dst->bottom = (float)(page_h - b);
+                dst->font_size = (float)FPDFText_GetFontSize(text_page, i);
+                dst->unicode = (uint32_t)u;
+                if (u > 32u) {
+                    int flags = 0;
+                    unsigned long flen = FPDFText_GetFontInfo(
+                        text_page, i, dst->font_name, sizeof(dst->font_name) - 1, &flags
+                    );
+                    if (flen == 0) {
+                        dst->font_name[0] = '\0';
+                    } else {
+                        dst->font_name[sizeof(dst->font_name) - 1] = '\0';
+                    }
+                } else {
+                    dst->font_name[0] = '\0';
+                }
+            }
+            *out_chars = chars;
+            *out_char_count = c_count;
+        }
+        FPDFText_ClosePage(text_page);
+    }
+
+    /* 3. Extract annotations (e.g., AcroForm widgets) */
+    int n_annots = FPDFPage_GetAnnotCount(page);
+    if (n_annots > 0) {
+        CovPdfAnnotObj *annots = (CovPdfAnnotObj *)calloc((size_t)n_annots, sizeof(CovPdfAnnotObj));
+        int a_count = 0;
+        for (int i = 0; i < n_annots; i++) {
+            FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page, i);
+            if (!annot) continue;
+            FS_RECTF rect;
+            if (FPDFAnnot_GetRect(annot, &rect)) {
+                CovPdfAnnotObj *dst = &annots[a_count++];
+                dst->left = rect.left;
+                dst->top = (float)(page_h - (double)rect.top);
+                dst->right = rect.right;
+                dst->bottom = (float)(page_h - (double)rect.bottom);
+                dst->subtype = (int)FPDFAnnot_GetSubtype(annot);
+            }
+            FPDFPage_CloseAnnot(annot);
+        }
+        *out_annots = annots;
+        *out_annot_count = a_count;
+    }
+
+    FPDF_ClosePage(page);
+    return 1;
+}
+
+typedef struct {
+    int page_index;
+    int depth;
+    char title[128];
+} CovPdfOutlineItem;
+
+typedef struct {
+    CovPdfOutlineItem *items;
+    int count;
+    int cap;
+} OutlineVec;
+
+static void outline_vec_push(OutlineVec *v, int page_index, int depth, const char *title) {
+    if (v->count >= 512) return;
+    if (v->count >= v->cap) {
+        int nc = v->cap == 0 ? 32 : v->cap * 2;
+        CovPdfOutlineItem *p = (CovPdfOutlineItem *)realloc(v->items, (size_t)nc * sizeof(CovPdfOutlineItem));
+        if (!p) return;
+        v->items = p;
+        v->cap = nc;
+    }
+    CovPdfOutlineItem *it = &v->items[v->count++];
+    it->page_index = page_index;
+    it->depth = depth;
+    strncpy(it->title, title, sizeof(it->title) - 1);
+    it->title[sizeof(it->title) - 1] = '\0';
+}
+
+static void collect_bookmarks(FPDF_DOCUMENT doc, FPDF_BOOKMARK bm, int depth, OutlineVec *out) {
+    if (!bm || depth > 8 || out->count >= 512) return;
+    while (bm && out->count < 512) {
+        unsigned short utf16[128];
+        unsigned long len = FPDFBookmark_GetTitle(bm, utf16, sizeof(utf16));
+        char utf8[128];
+        int oi = 0;
+        unsigned long nchars = len / 2;
+        for (unsigned long i = 0; i < nchars && oi < (int)sizeof(utf8) - 4; i++) {
+            unsigned short ch = utf16[i];
+            if (ch == 0) break;
+            if (ch < 0x80) {
+                utf8[oi++] = (char)ch;
+            } else if (ch < 0x800) {
+                utf8[oi++] = (char)(0xC0 | (ch >> 6));
+                utf8[oi++] = (char)(0x80 | (ch & 0x3F));
+            } else {
+                utf8[oi++] = (char)(0xE0 | (ch >> 12));
+                utf8[oi++] = (char)(0x80 | ((ch >> 6) & 0x3F));
+                utf8[oi++] = (char)(0x80 | (ch & 0x3F));
+            }
+        }
+        utf8[oi] = '\0';
+
+        int page_idx = -1;
+        FPDF_DEST dest = FPDFBookmark_GetDest(doc, bm);
+        if (!dest) {
+            FPDF_ACTION act = FPDFBookmark_GetAction(bm);
+            if (act) {
+                dest = FPDFAction_GetDest(doc, act);
+            }
+        }
+        if (dest) {
+            page_idx = FPDFDest_GetDestPageIndex(doc, dest);
+        }
+        if (oi > 0 && page_idx >= 0) {
+            outline_vec_push(out, page_idx, depth, utf8);
+        }
+
+        FPDF_BOOKMARK child = FPDFBookmark_GetFirstChild(doc, bm);
+        if (child) {
+            collect_bookmarks(doc, child, depth + 1, out);
+        }
+        bm = FPDFBookmark_GetNextSibling(doc, bm);
+    }
+}
+
+int cov_pdfium_extract_outline(
+    void *doc_ptr,
+    CovPdfOutlineItem **out_items,
+    int *out_count
+) {
+    *out_items = NULL;
+    *out_count = 0;
+    if (!doc_ptr) return 0;
+    FPDF_DOCUMENT doc = (FPDF_DOCUMENT)doc_ptr;
+    OutlineVec v = { NULL, 0, 0 };
+    FPDF_BOOKMARK first = FPDFBookmark_GetFirstChild(doc, NULL);
+    if (first) {
+        collect_bookmarks(doc, first, 0, &v);
+    }
+    *out_items = v.items;
+    *out_count = v.count;
+    return 1;
+}
+
+void cov_pdfium_free(void *ptr) {
+    free(ptr);
+}

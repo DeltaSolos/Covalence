@@ -1,0 +1,50 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 902 >>
+stream
+BT /F1 18 Tf 50 780 Td (Physics Worksheet - Chapter 3) Tj ET
+BT /F1 12 Tf 50 740 Td (Name:) Tj ET
+q 0.8 w 95 737 m 320 737 l S Q
+BT /F1 12 Tf 340 740 Td (Date:) Tj ET
+q 0.8 w 378 737 m 540 737 l S Q
+BT /F1 12 Tf 50 695 Td (1. Calculate the velocity of an object moving 120 m in 6 s:) Tj ET
+q 0.8 w [2 4] 0 d 50 665 m 540 665 l S Q
+q 0.8 w [2 4] 0 d 50 635 m 540 635 l S Q
+BT /F1 12 Tf 50 595 Td (2. Select all scalar quantities:) Tj ET
+q 0.9 w 50 568 12 12 re S Q
+BT /F1 12 Tf 70 570 Td (Speed) Tj ET
+q 0.9 w 160 568 12 12 re S Q
+BT /F1 12 Tf 180 570 Td (Velocity) Tj ET
+q 0.9 w 290 568 12 12 re S Q
+BT /F1 12 Tf 310 570 Td (Temperature) Tj ET
+BT /F1 12 Tf 50 525 Td (3. Show your derivation in the box below:) Tj ET
+q 1.0 w 50 320 490 190 re S Q
+BT /F1 12 Tf 50 280 Td (4. Final answer: ........................) Tj ET
+BT /F1 12 Tf 50 245 Td (5. Notes: ________________________________________) Tj ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000311 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1263
+%%EOF
