@@ -2,6 +2,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform,
 };
 
+use crate::engine::ocr::OcrCropSession;
 use crate::engine::HybridOcrBackend;
 use crate::model::{
     FieldSource, FieldType, FillableField, FontFamilyHint, FontHint, Point, Rect, Stroke,
@@ -25,6 +26,55 @@ const MATH_WHITELIST: &str =
 /// Always creates a `FieldSource::Manual` field so all text-box controls (auto-expand, move,
 /// corner resize, delete, unfocus) work immediately, and preserves original strokes in
 /// `field.handwritten_source` for in-editor preview (never exported to shareable PDFs).
+/// Short-lived lazy Tesseract crop session reused across all trial rasterizations & PSMs
+/// within a single `convert_strokes_to_field` call. Dropping it immediately frees `TessBaseAPI`
+/// so idle RSS stays < 80 MB.
+struct LazyCropSession<'a> {
+    backend: &'a HybridOcrBackend,
+    whitelist: Option<&'static str>,
+    session: Option<OcrCropSession>,
+    init_attempted: bool,
+    gray_buf: Vec<u8>,
+}
+
+impl<'a> LazyCropSession<'a> {
+    fn new(backend: &'a HybridOcrBackend, whitelist: Option<&'static str>) -> Self {
+        Self {
+            backend,
+            whitelist,
+            session: None,
+            init_attempted: false,
+            gray_buf: Vec::new(),
+        }
+    }
+
+    /// Converts a black-on-white `Pixmap` into a reusable 1-channel 8-bit grayscale buffer once
+    /// per variant (4x less RAM, zero Leptonica `PIX` allocation).
+    fn load_pixmap_gray(&mut self, pm: &Pixmap) -> (u32, u32) {
+        let w = pm.width();
+        let h = pm.height();
+        let npix = w as usize * h as usize;
+        self.gray_buf.clear();
+        self.gray_buf.reserve(npix);
+        // Strokes are rendered black (0,0,0,255) on white (255,255,255,255), so R == G == B == lum.
+        self.gray_buf
+            .extend(pm.data().chunks_exact(4).map(|px| px[0]));
+        (w, h)
+    }
+
+    fn recognize_loaded(&mut self, width: u32, height: u32, psm: i32) -> (String, f32) {
+        if !self.init_attempted {
+            self.init_attempted = true;
+            self.session = self.backend.open_crop_session(self.whitelist);
+        }
+        if let Some(sess) = self.session.as_mut() {
+            sess.recognize_gray(&self.gray_buf, width, height, psm)
+        } else {
+            (String::new(), 0.0)
+        }
+    }
+}
+
 pub fn convert_strokes_to_field(
     page_index: usize,
     strokes: &[Stroke],
@@ -40,12 +90,17 @@ pub fn convert_strokes_to_field(
     }
     let b = union_bbox(&pen_strokes).ok_or_else(|| "Selected strokes have no geometry".to_string())?;
 
+    let mut session = LazyCropSession::new(
+        ocr_backend,
+        if as_math { Some(MATH_WHITELIST) } else { None },
+    );
     let cleaned = if as_math {
-        let raw_tex = parse_math_lines(&pen_strokes, ocr_backend);
+        let raw_tex = parse_math_lines(&pen_strokes, &mut session);
         normalize_handwritten_to_latex(&raw_tex)
     } else {
-        recognize_handwritten_text_lines(&pen_strokes, ocr_backend)
+        recognize_handwritten_text_lines(&pen_strokes, &mut session)
     };
+    drop(session);
 
     let field_rect = Rect::new(
         b.x,
@@ -340,7 +395,7 @@ fn score_text_candidate(clean: &str, conf: f32) -> f32 {
 }
 
 /// Multi-pass handwritten text recognition across horizontal lines (deskewed + crisp stroke weights).
-fn recognize_handwritten_text_lines(strokes: &[&Stroke], ocr: &HybridOcrBackend) -> String {
+fn recognize_handwritten_text_lines(strokes: &[&Stroke], ocr: &mut LazyCropSession<'_>) -> String {
     let lines = group_strokes_into_lines(strokes);
     let mut out_lines: Vec<String> = Vec::new();
 
@@ -363,19 +418,27 @@ fn recognize_handwritten_text_lines(strokes: &[&Stroke], ocr: &HybridOcrBackend)
             let Some((pm, _)) = rasterize_strokes_ex(line, target_h, 40.0, sw, sk) else {
                 continue;
             };
-            for &psm in &[PSM_SINGLE_LINE, PSM_SINGLE_WORD, PSM_SINGLE_BLOCK, PSM_SPARSE_TEXT] {
-                let (txt, conf) = ocr.recognize_crop(pm.data(), pm.width(), pm.height(), psm, None);
+            let (gw, gh) = ocr.load_pixmap_gray(&pm);
+            for (pi, &psm) in [PSM_SINGLE_LINE, PSM_SINGLE_WORD, PSM_SINGLE_BLOCK, PSM_SPARSE_TEXT]
+                .iter()
+                .enumerate()
+            {
+                // Skip block/sparse fallback PSMs once single-line/single-word already scored well.
+                if pi >= 2 && !best_text.is_empty() && best_score >= 68.0 {
+                    break;
+                }
+                let (txt, conf) = ocr.recognize_loaded(gw, gh, psm);
                 let clean: String = txt.split_whitespace().collect::<Vec<_>>().join(" ");
                 let score = score_text_candidate(&clean, conf);
                 if score > best_score {
                     best_score = score;
                     best_text = clean;
                 }
-                if conf >= 78.0 && !best_text.is_empty() {
+                if conf >= 75.0 && !best_text.is_empty() {
                     break;
                 }
             }
-            if best_score >= 88.0 {
+            if best_score >= 82.0 {
                 break;
             }
         }
@@ -387,8 +450,8 @@ fn recognize_handwritten_text_lines(strokes: &[&Stroke], ocr: &HybridOcrBackend)
     if out_lines.is_empty() {
         let slant = estimate_slant_tan(strokes);
         if let Some((pm, _)) = rasterize_strokes_ex(strokes, 64.0, 44.0, 3.0, slant) {
-            let (txt, _) =
-                ocr.recognize_crop(pm.data(), pm.width(), pm.height(), PSM_SINGLE_BLOCK, None);
+            let (gw, gh) = ocr.load_pixmap_gray(&pm);
+            let (txt, _) = ocr.recognize_loaded(gw, gh, PSM_SINGLE_BLOCK);
             let clean: String = txt.split_whitespace().collect::<Vec<_>>().join(" ");
             if !clean.is_empty() {
                 return clean;
@@ -402,10 +465,10 @@ fn recognize_handwritten_text_lines(strokes: &[&Stroke], ocr: &HybridOcrBackend)
 
 /// Top-level 2D math entry point: parses multi-line math blocks when distinct equations are stacked
 /// vertically with wide empty gaps, while keeping fractions intact on their own line!
-fn parse_math_lines(strokes: &[&Stroke], ocr: &HybridOcrBackend) -> String {
-    // If there is a fraction bar spanning the region, keep the whole region together!
-    if detect_fraction_bar(strokes).is_some() {
-        return parse_math_region(strokes, ocr, 0);
+fn parse_math_lines(strokes: &[&Stroke], ocr: &mut LazyCropSession<'_>) -> String {
+    // Detect fraction bar ONCE and forward the split directly (no duplicate detect_fraction_bar call!).
+    if let Some(split) = detect_fraction_bar(strokes) {
+        return parse_math_fraction_split(split, ocr, 0);
     }
     let b = match union_bbox(strokes) {
         Some(r) => r,
@@ -428,7 +491,30 @@ fn parse_math_lines(strokes: &[&Stroke], ocr: &HybridOcrBackend) -> String {
             }
         }
     }
-    parse_math_region(strokes, ocr, 0)
+    parse_math_region_no_frac(strokes, ocr, 0)
+}
+
+fn parse_math_fraction_split(
+    split: FractionSplit<'_>,
+    ocr: &mut LazyCropSession<'_>,
+    depth: usize,
+) -> String {
+    let (_bar_idx, num, den, left, right) = split;
+    let mut parts = Vec::new();
+    if !left.is_empty() {
+        parts.push(parse_math_region(&left, ocr, depth + 1));
+    }
+    let num_tex = parse_math_region(&num, ocr, depth + 1);
+    let den_tex = parse_math_region(&den, ocr, depth + 1);
+    parts.push(format!(r"\frac{{{}}}{{{}}}", num_tex.trim(), den_tex.trim()));
+    if !right.is_empty() {
+        parts.push(parse_math_region(&right, ocr, depth + 1));
+    }
+    parts
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Recursively parses a 2D handwritten math region into LaTeX:
@@ -437,28 +523,26 @@ fn parse_math_lines(strokes: &[&Stroke], ocr: &HybridOcrBackend) -> String {
 /// 3. Groups strokes into spatial clusters, classifies unambiguous geometric operators (`+`, `-`, `=`, `\cdot`),
 ///    and groups contiguous baseline runs TOGETHER so Tesseract 5 LSTM gets full horizontal context
 ///    (`3x`, `125`, `sin(x)`) instead of failing on isolated single glyphs!
-fn parse_math_region(strokes: &[&Stroke], ocr: &HybridOcrBackend, depth: usize) -> String {
+fn parse_math_region(strokes: &[&Stroke], ocr: &mut LazyCropSession<'_>, depth: usize) -> String {
     if strokes.is_empty() || depth > 4 {
         return String::new();
     }
 
     // 1. Detect horizontal fraction bar with strokes BOTH above (numerator) AND below (denominator)
-    if let Some((_bar_idx, num, den, left, right)) = detect_fraction_bar(strokes) {
-        let mut parts = Vec::new();
-        if !left.is_empty() {
-            parts.push(parse_math_region(&left, ocr, depth + 1));
-        }
-        let num_tex = parse_math_region(&num, ocr, depth + 1);
-        let den_tex = parse_math_region(&den, ocr, depth + 1);
-        parts.push(format!(r"\frac{{{}}}{{{}}}", num_tex.trim(), den_tex.trim()));
-        if !right.is_empty() {
-            parts.push(parse_math_region(&right, ocr, depth + 1));
-        }
-        return parts
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+    if let Some(split) = detect_fraction_bar(strokes) {
+        return parse_math_fraction_split(split, ocr, depth);
+    }
+
+    parse_math_region_no_frac(strokes, ocr, depth)
+}
+
+fn parse_math_region_no_frac(
+    strokes: &[&Stroke],
+    ocr: &mut LazyCropSession<'_>,
+    depth: usize,
+) -> String {
+    if strokes.is_empty() || depth > 4 {
+        return String::new();
     }
 
     // 2. Detect square root radical stroke enclosing inner strokes
@@ -585,7 +669,7 @@ fn parse_math_region(strokes: &[&Stroke], ocr: &HybridOcrBackend, depth: usize) 
 
 /// Recognizes a contiguous horizontal math run (1+ characters on the same baseline) using
 /// multi-pass dictionary-free whitelisted LSTM OCR + geometric single-glyph tie-breaker.
-fn recognize_math_run(strokes: &[&Stroke], ocr: &HybridOcrBackend) -> String {
+fn recognize_math_run(strokes: &[&Stroke], ocr: &mut LazyCropSession<'_>) -> String {
     if strokes.is_empty() {
         return String::new();
     }
@@ -615,14 +699,9 @@ fn recognize_math_run(strokes: &[&Stroke], ocr: &HybridOcrBackend) -> String {
         let Some((pm, _)) = rasterize_strokes_ex(strokes, target_h, 42.0, sw, sk) else {
             continue;
         };
+        let (gw, gh) = ocr.load_pixmap_gray(&pm);
         for psm in psms {
-            let (txt, conf) = ocr.recognize_crop(
-                pm.data(),
-                pm.width(),
-                pm.height(),
-                psm,
-                Some(MATH_WHITELIST),
-            );
+            let (txt, conf) = ocr.recognize_loaded(gw, gh, psm);
             let clean = txt.trim().replace(' ', "");
             if !clean.is_empty() {
                 let alnum = clean.chars().filter(|c| c.is_alphanumeric()).count() as f32;
@@ -631,12 +710,12 @@ fn recognize_math_run(strokes: &[&Stroke], ocr: &HybridOcrBackend) -> String {
                     best_score = score;
                     best_txt = clean;
                 }
-                if conf >= 76.0 {
+                if conf >= 72.0 {
                     break;
                 }
             }
         }
-        if best_score >= 86.0 {
+        if best_score >= 82.0 {
             break;
         }
     }
@@ -884,12 +963,22 @@ fn segment_math_clusters<'a>(strokes: &[&'a Stroke]) -> Vec<(Rect, Vec<&'a Strok
         }
     };
 
+    // Precompute per-stroke horizontal-bar and tiny-dot flags once in O(n) before the O(n^2) pair loop.
+    let is_hbar: Vec<bool> = (0..n)
+        .map(|i| is_horizontal_bar(strokes[i], boxes[i]))
+        .collect();
+    let is_dot: Vec<bool> = (0..n)
+        .map(|i| boxes[i].w < 8.0 && boxes[i].h < 8.0)
+        .collect();
+
     for i in 0..n {
+        let a = boxes[i];
+        let a_hbar = is_hbar[i];
+        let a_dot = is_dot[i];
+        let a_inf = a.inflate(3.0);
         for j in (i + 1)..n {
-            let a = boxes[i];
             let b = boxes[j];
-            let tol = 3.0_f32;
-            if a.inflate(tol).intersects(&b) {
+            if a_inf.intersects(&b) {
                 union(&mut parent, i, j);
                 continue;
             }
@@ -897,9 +986,7 @@ fn segment_math_clusters<'a>(strokes: &[&'a Stroke]) -> Vec<(Rect, Vec<&'a Strok
             let min_w = a.w.min(b.w).max(1.0);
             let vert_gap = (a.y.max(b.y) - a.bottom().min(b.bottom())).max(0.0);
             if horiz_overlap > min_w * 0.55 && vert_gap < 14.0 {
-                if is_horizontal_bar(strokes[i], a) && is_horizontal_bar(strokes[j], b) {
-                    union(&mut parent, i, j);
-                } else if (a.w < 8.0 && a.h < 8.0) || (b.w < 8.0 && b.h < 8.0) {
+                if (a_hbar && is_hbar[j]) || a_dot || is_dot[j] {
                     union(&mut parent, i, j);
                 }
             }
