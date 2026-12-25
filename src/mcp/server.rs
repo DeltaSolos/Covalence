@@ -1,6 +1,9 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::engine::{HybridOcrBackend, PdfEngine, PdfiumEngine};
@@ -10,6 +13,80 @@ use crate::model::{Document, McpPolicy, PageState};
 use crate::storage::{ensure_original_backup, load_sidecar, save_sidecar, DocumentPaths};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        ino: meta.ino(),
+    })
+}
+
+/// Caches the loaded headless `Document` + `PdfiumEngine` across stdio JSON-RPC calls,
+/// reloading only when the sidecar file's `(mtime, len, inode)` changes on disk.
+#[derive(Default)]
+struct HeadlessDocCache {
+    pdf_path: Option<PathBuf>,
+    paths: Option<DocumentPaths>,
+    doc: Option<Document>,
+    pdf_engine: Option<PdfiumEngine>,
+    ocr_backend: Option<HybridOcrBackend>,
+    sidecar_stamp: Option<FileStamp>,
+    backup_verified: bool,
+}
+
+impl HeadlessDocCache {
+    fn reset_for_path(&mut self, pdf_path: &Path) {
+        self.pdf_path = Some(pdf_path.to_path_buf());
+        self.paths = None;
+        self.doc = None;
+        self.pdf_engine = None;
+        self.sidecar_stamp = None;
+        self.backup_verified = false;
+    }
+}
+
+#[derive(Serialize)]
+struct JsonRpcResult<'a, T: Serialize> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: T,
+}
+
+#[derive(Serialize)]
+struct JsonRpcErrorBody<'a> {
+    code: i64,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct JsonRpcError<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    error: JsonRpcErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+struct ToolContentText<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct ToolCallResult<'a> {
+    content: [ToolContentText<'a>; 1],
+    #[serde(rename = "isError")]
+    is_error: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum McpTransportMode {
@@ -35,20 +112,28 @@ pub fn run_stdio_server<R: BufRead, W: Write>(
     writer: W,
     mode: McpTransportMode,
 ) -> io::Result<()> {
+    let mut cache = HeadlessDocCache::default();
     run_stdio_server_with_handler(reader, writer, |tool, args| {
-        dispatch_tool(&mode, tool, args)
+        dispatch_tool(&mode, &mut cache, tool, args)
     })
 }
 
 /// Runs the MCP JSON-RPC 2.0 server over generic `BufRead`/`Write` streams with a custom tool
 /// callback (100% unit-testable in-memory).
 pub fn run_stdio_server_with_handler<R: BufRead, W: Write>(
-    reader: R,
-    mut writer: W,
+    mut reader: R,
+    writer: W,
     mut call_tool: impl FnMut(&str, Value) -> Result<Value, String>,
 ) -> io::Result<()> {
-    for line in reader.lines() {
-        let line = line?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, writer);
+    let mut line = String::new();
+    let mut payload_buf: Vec<u8> = Vec::new();
+
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -57,12 +142,17 @@ pub fn run_stdio_server_with_handler<R: BufRead, W: Write>(
         let msg: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                write_jsonrpc_error(&mut writer, Value::Null, -32700, format!("Parse error: {e}"))?;
+                write_jsonrpc_error(
+                    &mut writer,
+                    &Value::Null,
+                    -32700,
+                    &format!("Parse error: {e}"),
+                )?;
                 continue;
             }
         };
 
-        let id = msg.get("id").cloned();
+        let id = msg.get("id");
         let method = match msg.get("method").and_then(|v| v.as_str()) {
             Some(m) => m,
             None => {
@@ -86,7 +176,7 @@ pub fn run_stdio_server_with_handler<R: BufRead, W: Write>(
                             "version": env!("CARGO_PKG_VERSION")
                         }
                     });
-                    write_jsonrpc_result(&mut writer, id, result)?;
+                    write_jsonrpc_result(&mut writer, id, &result)?;
                 }
             }
             "notifications/initialized" | "initialized" => {
@@ -94,7 +184,7 @@ pub fn run_stdio_server_with_handler<R: BufRead, W: Write>(
             }
             "ping" => {
                 if let Some(id) = id {
-                    write_jsonrpc_result(&mut writer, id, json!({}))?;
+                    write_jsonrpc_result(&mut writer, id, &json!({}))?;
                 }
             }
             "tools/list" => {
@@ -102,7 +192,7 @@ pub fn run_stdio_server_with_handler<R: BufRead, W: Write>(
                     let result = json!({
                         "tools": tool_definitions_json()
                     });
-                    write_jsonrpc_result(&mut writer, id, result)?;
+                    write_jsonrpc_result(&mut writer, id, &result)?;
                 }
             }
             "tools/call" => {
@@ -122,22 +212,36 @@ pub fn run_stdio_server_with_handler<R: BufRead, W: Write>(
                 let arguments = params
                     .get("arguments")
                     .cloned()
-                    .unwrap_or_else(|| json!({}));
+                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 
-                let result = match call_tool(name, arguments) {
+                match call_tool(name, arguments) {
                     Ok(val) => {
-                        let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
-                        json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": false
-                        })
+                        payload_buf.clear();
+                        let text = if serde_json::to_writer(&mut payload_buf, &val).is_ok() {
+                            std::str::from_utf8(&payload_buf).unwrap_or("{}")
+                        } else {
+                            "{}"
+                        };
+                        let result = ToolCallResult {
+                            content: [ToolContentText {
+                                kind: "text",
+                                text,
+                            }],
+                            is_error: false,
+                        };
+                        write_jsonrpc_result(&mut writer, id, &result)?;
                     }
-                    Err(err) => json!({
-                        "content": [{ "type": "text", "text": err }],
-                        "isError": true
-                    }),
-                };
-                write_jsonrpc_result(&mut writer, id, result)?;
+                    Err(err) => {
+                        let result = ToolCallResult {
+                            content: [ToolContentText {
+                                kind: "text",
+                                text: &err,
+                            }],
+                            is_error: true,
+                        };
+                        write_jsonrpc_result(&mut writer, id, &result)?;
+                    }
+                }
             }
             other => {
                 if let Some(id) = id {
@@ -145,7 +249,7 @@ pub fn run_stdio_server_with_handler<R: BufRead, W: Write>(
                         &mut writer,
                         id,
                         -32601,
-                        format!("Method not found: {other}"),
+                        &format!("Method not found: {other}"),
                     )?;
                 }
             }
@@ -155,7 +259,12 @@ pub fn run_stdio_server_with_handler<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn dispatch_tool(mode: &McpTransportMode, tool: &str, args: Value) -> Result<Value, String> {
+fn dispatch_tool(
+    mode: &McpTransportMode,
+    cache: &mut HeadlessDocCache,
+    tool: &str,
+    args: Value,
+) -> Result<Value, String> {
     match mode {
         McpTransportMode::LiveSocket { socket_path } => {
             let req = IpcRequest {
@@ -167,7 +276,7 @@ fn dispatch_tool(mode: &McpTransportMode, tool: &str, args: Value) -> Result<Val
         McpTransportMode::Headless {
             pdf_path,
             allow_headless_policy,
-        } => dispatch_headless(pdf_path, *allow_headless_policy, tool, &args),
+        } => dispatch_headless(cache, pdf_path, *allow_headless_policy, tool, &args),
         McpTransportMode::Auto {
             socket_path,
             pdf_path,
@@ -183,7 +292,7 @@ fn dispatch_tool(mode: &McpTransportMode, tool: &str, args: Value) -> Result<Val
                 // Never bypass a live GUI's McpPolicy::Never denial or tool error.
                 Err(IpcCallError::Unavailable(reason)) => {
                     if let Some(pdf_path) = pdf_path {
-                        dispatch_headless(pdf_path, *allow_headless_policy, tool, &args)
+                        dispatch_headless(cache, pdf_path, *allow_headless_policy, tool, &args)
                     } else {
                         Err(format!(
                             "{reason}. Start Covalence with the document open, or pass a PDF path for headless Sidecar Overlay mode."
@@ -209,80 +318,115 @@ fn call_live_socket(socket_path: &Path, req: &IpcRequest) -> Result<Value, IpcCa
 }
 
 /// Executes a tool directly against Original Backup + Sidecar Overlay.
+/// Caches the loaded `(Document, Option<PdfiumEngine>, sidecar_stamp)` across calls, reloading
+/// only when the sidecar file changes on disk.
 /// Persists Sidecar Overlay ONLY when modified — NEVER bakes/exports the live PDF.
 fn dispatch_headless(
+    cache: &mut HeadlessDocCache,
     pdf_path: &Path,
     allow_headless_policy: Option<McpPolicy>,
     tool: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let paths = DocumentPaths::for_pdf(pdf_path)
-        .map_err(|e| format!("invalid PDF path {}: {e}", pdf_path.display()))?;
-    let orig_sha = ensure_original_backup(&paths)
-        .map_err(|e| format!("failed to prepare Original Backup: {e}"))?;
+    if cache.pdf_path.as_deref() != Some(pdf_path) {
+        cache.reset_for_path(pdf_path);
+    }
 
-    // Lazily initialize PDFium only when needed (no sidecar yet or trigger_scan).
-    let need_pdf_engine = !paths.sidecar.exists() || tool == "trigger_scan";
-    let pdf_engine = if need_pdf_engine {
-        PdfiumEngine::open(&paths.orig_backup).ok()
-    } else {
-        None
-    };
+    if cache.paths.is_none() {
+        let paths = DocumentPaths::for_pdf(pdf_path)
+            .map_err(|e| format!("invalid PDF path {}: {e}", pdf_path.display()))?;
+        cache.paths = Some(paths);
+    }
+    let paths = cache.paths.as_ref().expect("paths initialized").clone();
 
-    let mut doc = if paths.sidecar.exists() {
-        let sc = load_sidecar(&paths.sidecar)
-            .map_err(|e| format!("failed to load Sidecar Overlay: {e}"))?;
-        let mut d = Document::new(
-            paths.live_pdf,
-            paths.orig_backup,
-            paths.sidecar,
-            sc.pages,
-            sc.orig_sha256,
-        );
-        d.last_export_sha256 = sc.last_export_sha256;
-        d.export_guides = sc.export_guides;
-        d.auto_expand = sc.auto_expand;
-        d.side_canvas = sc.side_canvas;
-        d.mcp_policy = sc.mcp_policy;
-        d.language = sc.language;
-        d.proposals = sc.proposals;
-        d.bookmarks = sc.bookmarks;
-        d.sync_id_counter();
-        d
-    } else {
-        let eng = pdf_engine
-            .as_ref()
-            .ok_or_else(|| "failed to open PDF and no existing Sidecar Overlay found".to_string())?;
-        let pages: Vec<PageState> = (0..eng.page_count())
-            .map(|i| {
-                let (w, h) = eng.page_size(i).unwrap_or((595.0, 842.0));
-                PageState::new_original(i, w, h)
-            })
-            .collect();
-        Document::new(
-            paths.live_pdf,
-            paths.orig_backup,
-            paths.sidecar,
-            pages,
-            orig_sha,
-        )
-    };
+    let current_stamp = file_stamp(&paths.sidecar);
+    let sidecar_exists = current_stamp.is_some();
 
+    // Lazily initialize PDFium only when needed (no sidecar yet, trigger_scan, or get_page_image).
+    let need_pdf_engine = !sidecar_exists || matches!(tool, "trigger_scan" | "get_page_image");
+
+    let need_reload = cache.doc.is_none() || cache.sidecar_stamp != current_stamp;
+    let mut orig_sha = None;
+    if !cache.backup_verified || (need_reload && !sidecar_exists) {
+        let sha = ensure_original_backup(&paths)
+            .map_err(|e| format!("failed to prepare Original Backup: {e}"))?;
+        cache.backup_verified = true;
+        orig_sha = Some(sha);
+    }
+
+    if need_pdf_engine && cache.pdf_engine.is_none() {
+        cache.pdf_engine = PdfiumEngine::open(&paths.orig_backup).ok();
+    }
+
+    if need_reload {
+        let loaded_doc = if sidecar_exists {
+            let sc = load_sidecar(&paths.sidecar)
+                .map_err(|e| format!("failed to load Sidecar Overlay: {e}"))?;
+            let mut d = Document::new(
+                paths.live_pdf,
+                paths.orig_backup,
+                paths.sidecar,
+                sc.pages,
+                sc.orig_sha256,
+            );
+            d.last_export_sha256 = sc.last_export_sha256;
+            d.export_guides = sc.export_guides;
+            d.auto_expand = sc.auto_expand;
+            d.side_canvas = sc.side_canvas;
+            d.mcp_policy = sc.mcp_policy;
+            d.language = sc.language;
+            d.proposals = sc.proposals;
+            d.bookmarks = sc.bookmarks;
+            d.sync_id_counter();
+            d
+        } else {
+            let eng = cache.pdf_engine.as_ref().ok_or_else(|| {
+                "failed to open PDF and no existing Sidecar Overlay found".to_string()
+            })?;
+            let pages: Vec<PageState> = (0..eng.page_count())
+                .map(|i| {
+                    let (w, h) = eng.page_size(i).unwrap_or((595.0, 842.0));
+                    PageState::new_original(i, w, h)
+                })
+                .collect();
+            let sha = match orig_sha {
+                Some(s) => s,
+                None => ensure_original_backup(&paths)
+                    .map_err(|e| format!("failed to prepare Original Backup: {e}"))?,
+            };
+            Document::new(
+                paths.live_pdf,
+                paths.orig_backup,
+                paths.sidecar,
+                pages,
+                sha,
+            )
+        };
+        cache.doc = Some(loaded_doc);
+        cache.sidecar_stamp = current_stamp;
+    }
+
+    if tool == "trigger_scan" && cache.ocr_backend.is_none() {
+        cache.ocr_backend = Some(HybridOcrBackend::default());
+    }
+
+    let doc = cache.doc.as_mut().expect("doc loaded");
     let saved_policy = doc.mcp_policy;
     if let Some(override_policy) = allow_headless_policy {
         doc.mcp_policy = override_policy;
     }
 
-    let ocr_backend = if tool == "trigger_scan" {
-        Some(HybridOcrBackend::default())
-    } else {
-        None
-    };
-
     let result = execute_tool_on_doc(
-        &mut doc,
-        pdf_engine.as_ref().map(|e| e as &dyn PdfEngine),
-        ocr_backend.as_ref().map(|o| o as &dyn crate::engine::OcrBackend),
+        doc,
+        cache.pdf_engine.as_ref().map(|e| e as &dyn PdfEngine),
+        if tool == "trigger_scan" {
+            cache
+                .ocr_backend
+                .as_ref()
+                .map(|o| o as &dyn crate::engine::OcrBackend)
+        } else {
+            None
+        },
         tool,
         args,
     );
@@ -291,43 +435,53 @@ fn dispatch_headless(
     doc.mcp_policy = saved_policy;
 
     if result.is_ok() && doc.dirty {
-        save_sidecar(&doc, true).map_err(|e| format!("failed to save Sidecar Overlay: {e}"))?;
+        if let Err(e) = save_sidecar(doc, true) {
+            cache.doc = None;
+            cache.sidecar_stamp = None;
+            return Err(format!("failed to save Sidecar Overlay: {e}"));
+        }
+        doc.dirty = false;
+        cache.sidecar_stamp = file_stamp(&doc.sidecar_path);
+    } else if result.is_err() && doc.dirty {
+        // Guard against any partial mutation on error by forcing reload on next call.
+        cache.doc = None;
+        cache.sidecar_stamp = None;
     }
 
     result
 }
 
-fn write_jsonrpc_result<W: Write>(writer: &mut W, id: Value, result: Value) -> io::Result<()> {
-    let msg = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result
-    });
+fn write_jsonrpc_result<W: Write, T: Serialize>(
+    writer: &mut W,
+    id: &Value,
+    result: T,
+) -> io::Result<()> {
+    let msg = JsonRpcResult {
+        jsonrpc: "2.0",
+        id,
+        result,
+    };
     write_line_json(writer, &msg)
 }
 
 fn write_jsonrpc_error<W: Write>(
     writer: &mut W,
-    id: Value,
+    id: &Value,
     code: i64,
-    message: impl Into<String>,
+    message: &str,
 ) -> io::Result<()> {
-    let msg = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message.into()
-        }
-    });
+    let msg = JsonRpcError {
+        jsonrpc: "2.0",
+        id,
+        error: JsonRpcErrorBody { code, message },
+    };
     write_line_json(writer, &msg)
 }
 
-fn write_line_json<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(value)
+fn write_line_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
+    serde_json::to_writer(&mut *writer, value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    bytes.push(b'\n');
-    writer.write_all(&bytes)?;
+    writer.write_all(b"\n")?;
     writer.flush()
 }
 
@@ -581,5 +735,61 @@ mod tests {
                 .unwrap();
         assert_eq!(payload["page_count"], 1);
         assert_eq!(payload["file_name"], "doc.pdf");
+    }
+
+    #[test]
+    fn headless_cache_reuses_doc_and_reloads_on_external_sidecar_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("cached.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4 dummy").unwrap();
+        let paths = DocumentPaths::for_pdf(&pdf_path).unwrap();
+        let orig_sha = ensure_original_backup(&paths).unwrap();
+
+        let mut doc = Document::new(
+            paths.live_pdf.clone(),
+            paths.orig_backup.clone(),
+            paths.sidecar.clone(),
+            vec![PageState::new_original(0, 612.0, 792.0)],
+            orig_sha,
+        );
+        doc.mcp_policy = McpPolicy::ThisDocument;
+        save_sidecar(&doc, true).unwrap();
+
+        let mut cache = HeadlessDocCache::default();
+        let r1 = dispatch_headless(
+            &mut cache,
+            &pdf_path,
+            None,
+            "get_document_overview",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(r1["page_count"], 1);
+        assert!(cache.doc.is_some());
+
+        // Second call hits cache directly.
+        let r2 = dispatch_headless(
+            &mut cache,
+            &pdf_path,
+            None,
+            "get_document_overview",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(r2["page_count"], 1);
+
+        // External sidecar update (adding a page) invalidates cache via mtime/len/inode.
+        doc.insert_blank_page(1, None, None, crate::model::PageGuide::Blank);
+        save_sidecar(&doc, true).unwrap();
+
+        let r3 = dispatch_headless(
+            &mut cache,
+            &pdf_path,
+            None,
+            "get_document_overview",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(r3["page_count"], 2);
     }
 }

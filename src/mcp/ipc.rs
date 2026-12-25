@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -179,7 +179,7 @@ impl Drop for IpcServer {
 }
 
 fn handle_stream(
-    mut stream: UnixStream,
+    stream: UnixStream,
     handler: &mut impl FnMut(IpcRequest) -> IpcResponse,
 ) -> io::Result<usize> {
     stream.set_nonblocking(false)?;
@@ -187,6 +187,7 @@ fn handle_stream(
     stream.set_write_timeout(Some(SERVER_IO_TIMEOUT))?;
 
     let mut reader = BufReader::new(stream.try_clone()?);
+    let mut writer = BufWriter::with_capacity(64 * 1024, stream);
     let mut line = String::new();
     let mut count = 0_usize;
 
@@ -209,11 +210,10 @@ fn handle_stream(
             Err(e) => IpcResponse::err(format!("invalid IPC request JSON: {e}")),
         };
 
-        let mut encoded = serde_json::to_vec(&resp)
+        serde_json::to_writer(&mut writer, &resp)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        encoded.push(b'\n');
-        stream.write_all(&encoded)?;
-        stream.flush()?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
     }
 
     Ok(count)
@@ -232,7 +232,7 @@ impl IpcClient {
         req: &IpcRequest,
     ) -> Result<IpcResponse, IpcCallError> {
         let path = socket_path.as_ref();
-        let mut stream = UnixStream::connect(path).map_err(|e| {
+        let stream = UnixStream::connect(path).map_err(|e| {
             IpcCallError::Unavailable(format!(
                 "cannot connect to Covalence IPC socket {}: {e}",
                 path.display()
@@ -245,15 +245,18 @@ impl IpcClient {
             .set_read_timeout(Some(CLIENT_READ_TIMEOUT))
             .map_err(|e| IpcCallError::Failed(format!("failed to set read timeout: {e}")))?;
 
-        let mut payload = serde_json::to_vec(req)
-            .map_err(|e| IpcCallError::Failed(format!("failed to serialize IPC request: {e}")))?;
-        payload.push(b'\n');
-        stream
-            .write_all(&payload)
-            .map_err(|e| IpcCallError::Failed(format!("failed to write IPC request: {e}")))?;
-        stream
-            .flush()
-            .map_err(|e| IpcCallError::Failed(format!("failed to flush IPC request: {e}")))?;
+        {
+            let mut writer = BufWriter::new(&stream);
+            serde_json::to_writer(&mut writer, req).map_err(|e| {
+                IpcCallError::Failed(format!("failed to serialize IPC request: {e}"))
+            })?;
+            writer
+                .write_all(b"\n")
+                .map_err(|e| IpcCallError::Failed(format!("failed to write IPC request: {e}")))?;
+            writer
+                .flush()
+                .map_err(|e| IpcCallError::Failed(format!("failed to flush IPC request: {e}")))?;
+        }
 
         let mut reader = BufReader::new(stream).take(MAX_IPC_LINE_BYTES);
         let mut line = String::new();
