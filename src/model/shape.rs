@@ -145,24 +145,49 @@ impl Shape {
         match &self.kind {
             ShapeKind::Line { x1, y1, x2, y2 }
             | ShapeKind::Arrow { x1, y1, x2, y2, .. } => {
-                let a = Point::new(*x1, *y1);
-                let b = Point::new(*x2, *y2);
-                if a.dist(b) < 1e-4 {
-                    return if sel.contains_point(a) { 1.0 } else { 0.0 };
+                let min_x = x1.min(*x2);
+                let max_x = x1.max(*x2);
+                let min_y = y1.min(*y2);
+                let max_y = y1.max(*y2);
+                let sel_r = sel.right();
+                let sel_b = sel.bottom();
+                if max_x < sel.x || min_x > sel_r || max_y < sel.y || min_y > sel_b {
+                    return 0.0;
+                }
+                if min_x >= sel.x && max_x <= sel_r && min_y >= sel.y && max_y <= sel_b {
+                    return 1.0;
+                }
+                let dx = *x2 - *x1;
+                let dy = *y2 - *y1;
+                if dx * dx + dy * dy < 1e-8 {
+                    return if sel.contains_point(Point::new(*x1, *y1)) {
+                        1.0
+                    } else {
+                        0.0
+                    };
                 }
                 const SAMPLES: u32 = 20;
                 let mut hits = 0_u32;
                 for i in 0..SAMPLES {
-                    let t = (i as f32 + 0.5) / (SAMPLES as f32);
-                    let p = Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
-                    if sel.contains_point(p) {
+                    let t = (i as f32 + 0.5) * (1.0 / SAMPLES as f32);
+                    let px = *x1 + dx * t;
+                    let py = *y1 + dy * t;
+                    if px >= sel.x && px <= sel_r && py >= sel.y && py <= sel_b {
                         hits += 1;
                     }
                 }
-                hits as f32 / SAMPLES as f32
+                hits as f32 * (1.0 / SAMPLES as f32)
             }
             _ => self.bounding_box().containment_in(sel),
         }
+    }
+
+    /// Returns `[min_x, min_y, max_x, max_y]` inflated by `stroke_width * 0.5` for fast O(1) eraser culling.
+    #[inline]
+    pub(crate) fn eraser_cull_ltrb(&self) -> [f32; 4] {
+        let bbox = self.bounding_box();
+        let hw = self.stroke_width * 0.5;
+        [bbox.x - hw, bbox.y - hw, bbox.right() + hw, bbox.bottom() + hw]
     }
 
     /// Returns `true` if an eraser circle `(center, radius)` touches/intersects this shape.
@@ -179,9 +204,10 @@ impl Shape {
         if !bbox.intersects(&eraser_bbox) {
             return false;
         }
+        let pad_r2 = pad_r * pad_r;
         match &self.kind {
             ShapeKind::Line { x1, y1, x2, y2 } | ShapeKind::Arrow { x1, y1, x2, y2, .. } => {
-                point_seg_dist(center, Point::new(*x1, *y1), Point::new(*x2, *y2)) <= pad_r
+                point_seg_dist_sq(center, Point::new(*x1, *y1), Point::new(*x2, *y2)) <= pad_r2
             }
             ShapeKind::Rectangle { rect, fill, .. } => {
                 if fill.is_some() && rect.contains_point(center) {
@@ -191,10 +217,10 @@ impl Shape {
                 let tr = Point::new(rect.right(), rect.y);
                 let br = Point::new(rect.right(), rect.bottom());
                 let bl = Point::new(rect.x, rect.bottom());
-                point_seg_dist(center, tl, tr) <= pad_r
-                    || point_seg_dist(center, tr, br) <= pad_r
-                    || point_seg_dist(center, br, bl) <= pad_r
-                    || point_seg_dist(center, bl, tl) <= pad_r
+                point_seg_dist_sq(center, tl, tr) <= pad_r2
+                    || point_seg_dist_sq(center, tr, br) <= pad_r2
+                    || point_seg_dist_sq(center, br, bl) <= pad_r2
+                    || point_seg_dist_sq(center, bl, tl) <= pad_r2
             }
             ShapeKind::Ellipse { rect, fill, .. } => {
                 let cx = rect.x + rect.w * 0.5;
@@ -227,15 +253,17 @@ impl Shape {
                     return false;
                 }
                 if points.len() == 1 {
-                    return center.dist(points[0]) <= pad_r;
+                    let dx = center.x - points[0].x;
+                    let dy = center.y - points[0].y;
+                    return dx * dx + dy * dy <= pad_r2;
                 }
                 for win in points.windows(2) {
-                    if point_seg_dist(center, win[0], win[1]) <= pad_r {
+                    if point_seg_dist_sq(center, win[0], win[1]) <= pad_r2 {
                         return true;
                     }
                 }
                 if *closed && points.len() >= 3 {
-                    if point_seg_dist(center, *points.last().unwrap(), points[0]) <= pad_r {
+                    if point_seg_dist_sq(center, *points.last().unwrap(), points[0]) <= pad_r2 {
                         return true;
                     }
                     if fill.is_some() && point_in_polygon(center, points) {
@@ -527,15 +555,20 @@ impl QuickShapeTool {
     }
 }
 
-fn point_seg_dist(p: Point, a: Point, b: Point) -> f32 {
+#[inline]
+fn point_seg_dist_sq(p: Point, a: Point, b: Point) -> f32 {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let l2 = dx * dx + dy * dy;
     if l2 < 1e-6 {
-        return p.dist(a);
+        let px = p.x - a.x;
+        let py = p.y - a.y;
+        return px * px + py * py;
     }
     let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / l2).clamp(0.0, 1.0);
-    p.dist(Point::new(a.x + t * dx, a.y + t * dy))
+    let px = p.x - (a.x + t * dx);
+    let py = p.y - (a.y + t * dy);
+    px * px + py * py
 }
 
 fn point_in_polygon(p: Point, poly: &[Point]) -> bool {

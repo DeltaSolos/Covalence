@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::field::{cmp_reading_order, FieldId, FieldSource, FillableField};
@@ -191,8 +193,18 @@ impl PageState {
 
     /// Active (non-deleted) fields sorted in reading order.
     pub fn active_fields(&self) -> Vec<&FillableField> {
-        let mut v: Vec<&FillableField> = self.fields.iter().filter(|f| !f.deleted).collect();
-        v.sort_by(|a, b| cmp_reading_order(a, b));
+        let mut v: Vec<&FillableField> = Vec::with_capacity(self.fields.len());
+        for f in &self.fields {
+            if !f.deleted {
+                v.push(f);
+            }
+        }
+        let already_sorted = v
+            .windows(2)
+            .all(|w| cmp_reading_order(w[0], w[1]) != std::cmp::Ordering::Greater);
+        if !already_sorted {
+            v.sort_by(|a, b| cmp_reading_order(a, b));
+        }
         v
     }
 
@@ -227,26 +239,102 @@ impl PageState {
         self.scanned = true;
         self.needs_invisible_ocr_layer = is_scanned_image_page;
 
-        // Keep manual, user-modified, and soft-deleted fields
-        let preserved: Vec<FillableField> = self
-            .fields
-            .iter()
+        // Move preserved (manual, user-modified, and soft-deleted) fields without cloning.
+        let mut merged: Vec<FillableField> = std::mem::take(&mut self.fields)
+            .into_iter()
             .filter(|f| f.source == FieldSource::Manual || f.user_modified || f.deleted)
-            .cloned()
             .collect();
 
-        let mut merged = preserved;
-        for cand in detected_fields {
-            let collides = merged.iter().any(|existing| {
-                existing.id == cand.id
-                    || (existing.rect.containment_in(&cand.rect) > 0.65
-                        && cand.rect.containment_in(&existing.rect) > 0.65)
-            });
-            if !collides {
-                merged.push(cand);
+        if detected_fields.is_empty() {
+            if !merged
+                .windows(2)
+                .all(|w| cmp_reading_order(&w[0], &w[1]) != std::cmp::Ordering::Greater)
+            {
+                merged.sort_by(cmp_reading_order);
+            }
+            self.fields = merged;
+            return;
+        }
+
+        let total_est = merged.len() + detected_fields.len();
+        merged.reserve(detected_fields.len());
+
+        if total_est <= 24 {
+            for cand in detected_fields {
+                let collides = merged.iter().any(|existing| {
+                    existing.id == cand.id
+                        || (existing.rect.intersects(&cand.rect)
+                            && existing.rect.containment_in(&cand.rect) > 0.65
+                            && cand.rect.containment_in(&existing.rect) > 0.65)
+                });
+                if !collides {
+                    merged.push(cand);
+                }
+            }
+        } else {
+            // Fast Y-band spatial index + O(1) ID lookup for dense tables/forms.
+            const NUM_BUCKETS: usize = 64;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for f in merged.iter().chain(detected_fields.iter()) {
+                min_y = min_y.min(f.rect.y);
+                max_y = max_y.max(f.rect.bottom());
+            }
+            let span = (max_y - min_y).max(1.0);
+            let inv_band = (NUM_BUCKETS as f32) / span;
+            let bucket_range = |r: &Rect| -> (usize, usize) {
+                let b0 = (((r.y - min_y) * inv_band).floor() as isize)
+                    .clamp(0, (NUM_BUCKETS - 1) as isize) as usize;
+                let b1 = (((r.bottom() - min_y) * inv_band).floor() as isize)
+                    .clamp(0, (NUM_BUCKETS - 1) as isize) as usize;
+                (b0, b1)
+            };
+
+            let mut seen_ids: HashSet<FieldId> = HashSet::with_capacity(total_est);
+            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); NUM_BUCKETS];
+            for (idx, f) in merged.iter().enumerate() {
+                seen_ids.insert(f.id.clone());
+                let (b0, b1) = bucket_range(&f.rect);
+                for b in &mut buckets[b0..=b1] {
+                    b.push(idx);
+                }
+            }
+
+            for cand in detected_fields {
+                if seen_ids.contains(&cand.id) {
+                    continue;
+                }
+                let (b0, b1) = bucket_range(&cand.rect);
+                let mut collides = false;
+                'search: for b in &buckets[b0..=b1] {
+                    for &existing_idx in b {
+                        let er = &merged[existing_idx].rect;
+                        if er.intersects(&cand.rect)
+                            && er.containment_in(&cand.rect) > 0.65
+                            && cand.rect.containment_in(er) > 0.65
+                        {
+                            collides = true;
+                            break 'search;
+                        }
+                    }
+                }
+                if !collides {
+                    let new_idx = merged.len();
+                    seen_ids.insert(cand.id.clone());
+                    for b in &mut buckets[b0..=b1] {
+                        b.push(new_idx);
+                    }
+                    merged.push(cand);
+                }
             }
         }
-        merged.sort_by(cmp_reading_order);
+
+        if !merged
+            .windows(2)
+            .all(|w| cmp_reading_order(&w[0], &w[1]) != std::cmp::Ordering::Greater)
+        {
+            merged.sort_by(cmp_reading_order);
+        }
         self.fields = merged;
     }
 

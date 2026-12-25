@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::model::field::{FieldId, FieldType, FillableField, FontHint, TextStyleSpan};
 use crate::model::geometry::{MarginExpansion, Rect};
 use crate::model::page::{PageState, PlacedImage};
@@ -139,7 +141,7 @@ pub enum UndoAction {
 
 #[derive(Debug, Default)]
 pub struct UndoStack {
-    undo: Vec<UndoAction>,
+    undo: VecDeque<UndoAction>,
     redo: Vec<UndoAction>,
     max_depth: usize,
 }
@@ -147,7 +149,7 @@ pub struct UndoStack {
 impl UndoStack {
     pub fn new(max_depth: usize) -> Self {
         Self {
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             max_depth: max_depth.max(16),
         }
@@ -156,13 +158,13 @@ impl UndoStack {
     pub fn push(&mut self, action: UndoAction) {
         self.redo.clear();
         if self.undo.len() >= self.max_depth {
-            self.undo.remove(0);
+            self.undo.pop_front();
         }
-        self.undo.push(action);
+        self.undo.push_back(action);
     }
 
     pub fn pop_undo(&mut self) -> Option<UndoAction> {
-        self.undo.pop()
+        self.undo.pop_back()
     }
 
     pub fn push_redo(&mut self, action: UndoAction) {
@@ -174,7 +176,7 @@ impl UndoStack {
     }
 
     pub fn push_undo_without_clearing_redo(&mut self, action: UndoAction) {
-        self.undo.push(action);
+        self.undo.push_back(action);
     }
 
     pub fn undo_len(&self) -> usize {
