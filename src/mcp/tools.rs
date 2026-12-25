@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{json, Value};
 
 use crate::engine::{OcrBackend, PdfEngine};
@@ -294,51 +296,63 @@ fn tool_get_document_overview(doc: &Document) -> Result<Value, String> {
     let mut total_fields = 0_usize;
     let mut filled_fields = 0_usize;
     let mut pages_summary = Vec::with_capacity(doc.pages.len());
+    let mut top_words_scratch: Vec<&OcrWord> = Vec::new();
 
     for (idx, page) in doc.pages.iter().enumerate() {
         if page.scanned {
             scanned_pages += 1;
         }
-        let active = page.active_fields();
-        let page_total = active.len();
-        let page_filled = active.iter().filter(|f| !f.is_empty()).count();
+        let mut page_total = 0_usize;
+        let mut page_filled = 0_usize;
+        for f in &page.fields {
+            if !f.deleted {
+                page_total += 1;
+                if !f.is_empty() {
+                    page_filled += 1;
+                }
+            }
+        }
         total_fields += page_total;
         filled_fields += page_filled;
 
-        let first_heading = reconstruct_ocr_lines(&page.ocr_words)
-            .into_iter()
-            .map(|l| l.text)
-            .find(|t| !t.trim().is_empty())
-            .map(|t| truncate_chars(&t, 120));
+        let first_heading = extract_first_heading(&page.ocr_words, &mut top_words_scratch);
 
-        let mut entry = json!({
-            "page": idx + 1,
-            "kind": page_kind_str(page.kind),
-            "width": page.base_width,
-            "height": page.base_height,
-            "scanned": page.scanned,
-            "field_count": page_total,
-            "filled_count": page_filled,
-            "image_count": page.detected_images.len(),
-            "first_heading": first_heading,
-        });
+        let mut entry = serde_json::Map::new();
+        entry.insert("page".to_string(), Value::from(idx + 1));
+        entry.insert("kind".to_string(), Value::from(page_kind_str(page.kind)));
+        entry.insert("width".to_string(), f32_val(page.base_width));
+        entry.insert("height".to_string(), f32_val(page.base_height));
+        entry.insert("scanned".to_string(), Value::Bool(page.scanned));
+        entry.insert("field_count".to_string(), Value::from(page_total));
+        entry.insert("filled_count".to_string(), Value::from(page_filled));
+        entry.insert(
+            "image_count".to_string(),
+            Value::from(page.detected_images.len()),
+        );
+        entry.insert("first_heading".to_string(), opt_str_val(first_heading));
         if let PageKind::BlankInserted { guide } = page.kind {
-            entry["guide"] = json!(guide_name(guide));
+            entry.insert("guide".to_string(), Value::from(guide_name(guide)));
         }
-        pages_summary.push(entry);
+        pages_summary.push(Value::Object(entry));
     }
 
-    Ok(json!({
-        "file_name": file_name,
-        "page_count": doc.pages.len(),
-        "scanned_pages": scanned_pages,
-        "total_fields": total_fields,
-        "filled_fields": filled_fields,
-        "empty_fields": total_fields.saturating_sub(filled_fields),
-        "pending_proposals": doc.pending_proposal_count(),
-        "mcp_policy": doc.mcp_policy.as_str(),
-        "pages": pages_summary,
-    }))
+    let mut out = serde_json::Map::new();
+    out.insert("file_name".to_string(), Value::String(file_name));
+    out.insert("page_count".to_string(), Value::from(doc.pages.len()));
+    out.insert("scanned_pages".to_string(), Value::from(scanned_pages));
+    out.insert("total_fields".to_string(), Value::from(total_fields));
+    out.insert("filled_fields".to_string(), Value::from(filled_fields));
+    out.insert(
+        "empty_fields".to_string(),
+        Value::from(total_fields.saturating_sub(filled_fields)),
+    );
+    out.insert(
+        "pending_proposals".to_string(),
+        Value::from(doc.pending_proposal_count()),
+    );
+    out.insert("mcp_policy".to_string(), Value::from(doc.mcp_policy.as_str()));
+    out.insert("pages".to_string(), Value::Array(pages_summary));
+    Ok(Value::Object(out))
 }
 
 fn tool_get_page_context(doc: &Document, args: &Value) -> Result<Value, String> {
@@ -346,38 +360,56 @@ fn tool_get_page_context(doc: &Document, args: &Value) -> Result<Value, String> 
     let page_idx = checked_page_index(page_num, doc.pages.len())?;
     let page = &doc.pages[page_idx];
 
-    let ocr_lines: Vec<String> = reconstruct_ocr_lines(&page.ocr_words)
+    let ocr_lines: Vec<Value> = reconstruct_ocr_lines(&page.ocr_words)
         .into_iter()
-        .map(|l| l.text)
+        .map(|l| Value::String(l.text))
         .collect();
+
+    let proposals_by_field: HashMap<&str, &ProposedFill> = if doc.proposals.is_empty() {
+        HashMap::new()
+    } else {
+        let mut map = HashMap::with_capacity(doc.proposals.len());
+        for p in &doc.proposals {
+            map.entry(p.field_id.0.as_str()).or_insert(p);
+        }
+        map
+    };
 
     let fields: Vec<Value> = page
         .active_fields()
         .into_iter()
         .map(|f| {
-            let proposal = doc.proposal_for_field(&f.id).map(|p| {
-                json!({
-                    "id": p.id,
-                    "value": p.value,
-                    "checked": p.checked,
-                    "rationale": p.rationale,
-                })
-            });
-            let mut obj = json!({
-                "id": f.id.0,
-                "type": f.field_type,
-                "rect": rect_json(f.rect),
-                "label": f.label,
-                "prompt": f.prompt,
-                "is_empty": f.is_empty(),
-                "proposal": proposal,
-            });
+            let proposal = match proposals_by_field.get(f.id.0.as_str()) {
+                Some(p) => {
+                    let mut pm = serde_json::Map::new();
+                    pm.insert("id".to_string(), Value::String(p.id.clone()));
+                    pm.insert("value".to_string(), Value::String(p.value.clone()));
+                    pm.insert(
+                        "checked".to_string(),
+                        p.checked.map(Value::Bool).unwrap_or(Value::Null),
+                    );
+                    pm.insert("rationale".to_string(), opt_str_val(p.rationale.clone()));
+                    Value::Object(pm)
+                }
+                None => Value::Null,
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".to_string(), Value::String(f.id.0.clone()));
+            obj.insert(
+                "type".to_string(),
+                serde_json::to_value(f.field_type).unwrap_or(Value::Null),
+            );
+            obj.insert("rect".to_string(), rect_json(f.rect));
+            obj.insert("label".to_string(), opt_str_val(f.label.clone()));
+            obj.insert("prompt".to_string(), opt_str_val(f.prompt.clone()));
+            obj.insert("is_empty".to_string(), Value::Bool(f.is_empty()));
+            obj.insert("proposal".to_string(), proposal);
             if f.field_type == FieldType::Checkbox {
-                obj["checked"] = json!(f.checked);
+                obj.insert("checked".to_string(), Value::Bool(f.checked));
             } else {
-                obj["value"] = json!(f.value);
+                obj.insert("value".to_string(), Value::String(f.value.clone()));
             }
-            obj
+            Value::Object(obj)
         })
         .collect();
 
@@ -386,40 +418,43 @@ fn tool_get_page_context(doc: &Document, args: &Value) -> Result<Value, String> 
         .detected_images
         .iter()
         .map(|img| {
-            json!({
-                "id": img.id,
-                "rect": rect_json(img.rect),
-                "pixel_width": img.pixel_width,
-                "pixel_height": img.pixel_height,
-                "caption": img.caption,
-                "is_full_page_scan": img.is_full_page_scan,
-            })
+            let mut im = serde_json::Map::new();
+            im.insert("id".to_string(), Value::String(img.id.clone()));
+            im.insert("rect".to_string(), rect_json(img.rect));
+            im.insert("pixel_width".to_string(), Value::from(img.pixel_width));
+            im.insert("pixel_height".to_string(), Value::from(img.pixel_height));
+            im.insert("caption".to_string(), opt_str_val(img.caption.clone()));
+            im.insert(
+                "is_full_page_scan".to_string(),
+                Value::Bool(img.is_full_page_scan),
+            );
+            Value::Object(im)
         })
         .collect();
 
-    let mut result = json!({
-        "page": page_num,
-        "kind": page_kind_str(page.kind),
-        "width": page.base_width,
-        "height": page.base_height,
-        "total_width": page.total_width(),
-        "total_height": page.total_height(),
-        "margins": {
-            "top": page.margins.top,
-            "right": page.margins.right,
-            "bottom": page.margins.bottom,
-            "left": page.margins.left,
-        },
-        "scanned": page.scanned,
-        "ocr_lines": ocr_lines,
-        "fields": fields,
-        "images": images,
-        "shapes": shapes,
-    });
+    let mut margins = serde_json::Map::new();
+    margins.insert("top".to_string(), f32_val(page.margins.top));
+    margins.insert("right".to_string(), f32_val(page.margins.right));
+    margins.insert("bottom".to_string(), f32_val(page.margins.bottom));
+    margins.insert("left".to_string(), f32_val(page.margins.left));
+
+    let mut result = serde_json::Map::new();
+    result.insert("page".to_string(), Value::from(page_num));
+    result.insert("kind".to_string(), Value::from(page_kind_str(page.kind)));
+    result.insert("width".to_string(), f32_val(page.base_width));
+    result.insert("height".to_string(), f32_val(page.base_height));
+    result.insert("total_width".to_string(), f32_val(page.total_width()));
+    result.insert("total_height".to_string(), f32_val(page.total_height()));
+    result.insert("margins".to_string(), Value::Object(margins));
+    result.insert("scanned".to_string(), Value::Bool(page.scanned));
+    result.insert("ocr_lines".to_string(), Value::Array(ocr_lines));
+    result.insert("fields".to_string(), Value::Array(fields));
+    result.insert("images".to_string(), Value::Array(images));
+    result.insert("shapes".to_string(), Value::Array(shapes));
     if let PageKind::BlankInserted { guide } = page.kind {
-        result["guide"] = json!(guide_name(guide));
+        result.insert("guide".to_string(), Value::from(guide_name(guide)));
     }
-    Ok(result)
+    Ok(Value::Object(result))
 }
 
 fn tool_search_document(doc: &Document, args: &Value) -> Result<Value, String> {
@@ -432,6 +467,14 @@ fn tool_search_document(doc: &Document, args: &Value) -> Result<Value, String> {
         return Err("query must not be empty".to_string());
     }
     let query_low = query_trimmed.to_ascii_lowercase();
+    let needle = query_low.as_bytes();
+    let query_chars = query_low.chars().count();
+    let first_space = needle.iter().position(|&b| b == b' ');
+    let has_space = first_space.is_some();
+    let first_token = match first_space {
+        Some(sp) => &needle[..sp],
+        None => needle,
+    };
 
     let max_results = match args.get("max_results") {
         None | Some(Value::Null) => DEFAULT_MAX_SEARCH_RESULTS,
@@ -441,80 +484,141 @@ fn tool_search_document(doc: &Document, args: &Value) -> Result<Value, String> {
             .clamp(1, HARD_MAX_SEARCH_RESULTS as u64) as usize,
     };
 
-    let mut matches: Vec<Value> = Vec::new();
+    let mut matches: Vec<Value> = Vec::with_capacity(max_results.min(32));
     let mut total_matches = 0_usize;
+    let mut ocr_scratch: Vec<(i32, usize)> = Vec::new();
+    let mut line_buf = String::new();
 
     for (page_idx, page) in doc.pages.iter().enumerate() {
         let page_num = page_idx + 1;
 
-        for line in reconstruct_ocr_lines(&page.ocr_words) {
-            if line.text.to_ascii_lowercase().contains(&query_low) {
-                total_matches += 1;
-                if matches.len() < max_results {
-                    matches.push(json!({
-                        "page": page_num,
-                        "kind": "ocr",
-                        "snippet": snippet_around(&line.text, &query_low, 120),
-                        "rect": rect_json(line.rect),
-                    }));
+        search_page_ocr(
+            &page.ocr_words,
+            page_num,
+            needle,
+            first_token,
+            has_space,
+            query_chars,
+            max_results,
+            &mut matches,
+            &mut total_matches,
+            &mut ocr_scratch,
+            &mut line_buf,
+        );
+
+        if page.fields.is_empty() {
+            continue;
+        }
+
+        if matches.len() >= max_results {
+            // Only need exact total_matches count; reading-order sort is unnecessary.
+            for field in &page.fields {
+                if field.deleted {
+                    continue;
+                }
+                if let Some(ref label) = field.label {
+                    if find_ascii_case_insensitive(label, needle).is_some() {
+                        total_matches += 1;
+                    }
+                }
+                if let Some(ref prompt) = field.prompt {
+                    if find_ascii_case_insensitive(prompt, needle).is_some() {
+                        total_matches += 1;
+                    }
+                }
+                if !field.value.is_empty()
+                    && find_ascii_case_insensitive(&field.value, needle).is_some()
+                {
+                    total_matches += 1;
                 }
             }
+            continue;
+        }
+
+        // Quick pre-check before allocating/sorting active fields in reading order.
+        let any_field_match = page.fields.iter().any(|field| {
+            !field.deleted
+                && (field
+                    .label
+                    .as_deref()
+                    .is_some_and(|s| find_ascii_case_insensitive(s, needle).is_some())
+                    || field
+                        .prompt
+                        .as_deref()
+                        .is_some_and(|s| find_ascii_case_insensitive(s, needle).is_some())
+                    || (!field.value.is_empty()
+                        && find_ascii_case_insensitive(&field.value, needle).is_some()))
+        });
+        if !any_field_match {
+            continue;
         }
 
         for field in page.active_fields() {
             if let Some(ref label) = field.label {
-                if label.to_ascii_lowercase().contains(&query_low) {
+                if let Some(pos) = find_ascii_case_insensitive(label, needle) {
                     total_matches += 1;
                     if matches.len() < max_results {
-                        matches.push(json!({
-                            "page": page_num,
-                            "kind": "field",
-                            "matched_in": "label",
-                            "field_id": field.id.0,
-                            "snippet": snippet_around(label, &query_low, 120),
-                            "rect": rect_json(field.rect),
-                        }));
+                        let mut m = serde_json::Map::new();
+                        m.insert("page".to_string(), Value::from(page_num));
+                        m.insert("kind".to_string(), Value::from("field"));
+                        m.insert("matched_in".to_string(), Value::from("label"));
+                        m.insert("field_id".to_string(), Value::String(field.id.0.clone()));
+                        m.insert(
+                            "snippet".to_string(),
+                            Value::String(snippet_around_at(label, pos, query_chars, 120)),
+                        );
+                        m.insert("rect".to_string(), rect_json(field.rect));
+                        matches.push(Value::Object(m));
                     }
                 }
             }
             if let Some(ref prompt) = field.prompt {
-                if prompt.to_ascii_lowercase().contains(&query_low) {
+                if let Some(pos) = find_ascii_case_insensitive(prompt, needle) {
                     total_matches += 1;
                     if matches.len() < max_results {
-                        matches.push(json!({
-                            "page": page_num,
-                            "kind": "field",
-                            "matched_in": "prompt",
-                            "field_id": field.id.0,
-                            "snippet": snippet_around(prompt, &query_low, 120),
-                            "rect": rect_json(field.rect),
-                        }));
+                        let mut m = serde_json::Map::new();
+                        m.insert("page".to_string(), Value::from(page_num));
+                        m.insert("kind".to_string(), Value::from("field"));
+                        m.insert("matched_in".to_string(), Value::from("prompt"));
+                        m.insert("field_id".to_string(), Value::String(field.id.0.clone()));
+                        m.insert(
+                            "snippet".to_string(),
+                            Value::String(snippet_around_at(prompt, pos, query_chars, 120)),
+                        );
+                        m.insert("rect".to_string(), rect_json(field.rect));
+                        matches.push(Value::Object(m));
                     }
                 }
             }
-            if !field.value.is_empty() && field.value.to_ascii_lowercase().contains(&query_low) {
-                total_matches += 1;
-                if matches.len() < max_results {
-                    matches.push(json!({
-                        "page": page_num,
-                        "kind": "field",
-                        "matched_in": "value",
-                        "field_id": field.id.0,
-                        "label": field.label,
-                        "snippet": snippet_around(&field.value, &query_low, 120),
-                        "rect": rect_json(field.rect),
-                    }));
+            if !field.value.is_empty() {
+                if let Some(pos) = find_ascii_case_insensitive(&field.value, needle) {
+                    total_matches += 1;
+                    if matches.len() < max_results {
+                        let mut m = serde_json::Map::new();
+                        m.insert("page".to_string(), Value::from(page_num));
+                        m.insert("kind".to_string(), Value::from("field"));
+                        m.insert("matched_in".to_string(), Value::from("value"));
+                        m.insert("field_id".to_string(), Value::String(field.id.0.clone()));
+                        m.insert("label".to_string(), opt_str_val(field.label.clone()));
+                        m.insert(
+                            "snippet".to_string(),
+                            Value::String(snippet_around_at(&field.value, pos, query_chars, 120)),
+                        );
+                        m.insert("rect".to_string(), rect_json(field.rect));
+                        matches.push(Value::Object(m));
+                    }
                 }
             }
         }
     }
 
-    Ok(json!({
-        "query": query_trimmed,
-        "total_matches": total_matches,
-        "truncated": total_matches > matches.len(),
-        "matches": matches,
-    }))
+    let truncated = total_matches > matches.len();
+    let mut out = serde_json::Map::new();
+    out.insert("query".to_string(), Value::from(query_trimmed));
+    out.insert("total_matches".to_string(), Value::from(total_matches));
+    out.insert("truncated".to_string(), Value::Bool(truncated));
+    out.insert("matches".to_string(), Value::Array(matches));
+    Ok(Value::Object(out))
 }
 
 fn tool_propose_fills(doc: &mut Document, args: &Value) -> Result<Value, String> {
@@ -522,6 +626,29 @@ fn tool_propose_fills(doc: &mut Document, args: &Value) -> Result<Value, String>
         .get("fills")
         .and_then(|v| v.as_array())
         .ok_or_else(|| "missing required array argument: fills".to_string())?;
+
+    // Resolve all field_id -> page_index in a single O(F + fills) HashMap pass (zero String clones).
+    let resolved_pages: Vec<Option<usize>> = if fills.is_empty() {
+        Vec::new()
+    } else {
+        let mut field_to_page: HashMap<&str, usize> = HashMap::new();
+        for (pidx, pg) in doc.pages.iter().enumerate() {
+            for f in &pg.fields {
+                if !f.deleted {
+                    field_to_page.entry(f.id.0.as_str()).or_insert(pidx);
+                }
+            }
+        }
+        fills
+            .iter()
+            .map(|item| {
+                item.as_object()
+                    .and_then(|obj| obj.get("field_id"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|id| field_to_page.get(id).copied())
+            })
+            .collect()
+    };
 
     let mut proposed = 0_usize;
     let mut unknown_field_ids: Vec<String> = Vec::new();
@@ -535,17 +662,12 @@ fn tool_propose_fills(doc: &mut Document, args: &Value) -> Result<Value, String>
             .get("field_id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("fills[{idx}] missing required string field_id"))?;
-        let field_id = FieldId(field_id_str.to_string());
 
-        let page_index = doc
-            .pages
-            .iter()
-            .position(|pg| pg.find_field(&field_id).is_some());
-
-        let Some(page_index) = page_index else {
+        let Some(page_index) = resolved_pages[idx] else {
             unknown_field_ids.push(field_id_str.to_string());
             continue;
         };
+        let field_id = FieldId(field_id_str.to_string());
 
         let value = match obj.get("value") {
             None | Some(Value::Null) => String::new(),
@@ -602,12 +724,10 @@ fn tool_propose_shapes(doc: &mut Document, args: &Value) -> Result<Value, String
         .ok_or_else(|| "missing required array argument: shapes".to_string())?;
 
     // Parse & validate the entire batch before mutating `doc` so invalid calls are atomic.
+    // Lazily populate existing shape IDs ONLY on targeted pages that validate connectors.
     let mut parsed: Vec<Shape> = Vec::with_capacity(items.len());
-    let mut known_ids_per_page: Vec<Vec<String>> = doc
-        .pages
-        .iter()
-        .map(|pg| pg.shapes.iter().map(|s| s.id.clone()).collect())
-        .collect();
+    let mut existing_ids_per_page: HashMap<usize, HashSet<String>> = HashMap::new();
+    let mut batch_ids_per_page: HashMap<usize, HashSet<String>> = HashMap::new();
 
     for (idx, item) in items.iter().enumerate() {
         let obj = item
@@ -694,16 +814,27 @@ fn tool_propose_shapes(doc: &mut Document, args: &Value) -> Result<Value, String
                     && obj.contains_key("y2");
 
                 let (x1, y1, x2, y2) = if let (Some(ref fid), Some(ref tid)) = (&from_id, &to_id) {
-                    let page_ids = &known_ids_per_page[page_idx];
-                    if !page_ids.iter().any(|k| k == fid) {
-                        if !has_explicit_coords {
+                    if !has_explicit_coords {
+                        let known_existing = existing_ids_per_page
+                            .entry(page_idx)
+                            .or_insert_with(|| {
+                                doc.pages[page_idx]
+                                    .shapes
+                                    .iter()
+                                    .map(|s| s.id.clone())
+                                    .collect()
+                            });
+                        let batch_ids = batch_ids_per_page.get(&page_idx);
+                        let has_fid = known_existing.contains(fid.as_str())
+                            || batch_ids.is_some_and(|b| b.contains(fid.as_str()));
+                        if !has_fid {
                             return Err(format!(
                                 "shapes[{idx}]: arrow from_id '{fid}' not found on page {page_num}"
                             ));
                         }
-                    }
-                    if !page_ids.iter().any(|k| k == tid) {
-                        if !has_explicit_coords {
+                        let has_tid = known_existing.contains(tid.as_str())
+                            || batch_ids.is_some_and(|b| b.contains(tid.as_str()));
+                        if !has_tid {
                             return Err(format!(
                                 "shapes[{idx}]: arrow to_id '{tid}' not found on page {page_num}"
                             ));
@@ -802,7 +933,10 @@ fn tool_propose_shapes(doc: &mut Document, args: &Value) -> Result<Value, String
             }
         };
 
-        known_ids_per_page[page_idx].push(id.clone());
+        batch_ids_per_page
+            .entry(page_idx)
+            .or_default()
+            .insert(id.clone());
         parsed.push(Shape {
             id,
             page_index: page_idx,
@@ -959,14 +1093,15 @@ fn scan_single_page(
     let has_digital_text = digital.as_ref().map_or(false, |d| d.chars.len() >= 8);
     let has_large_image = digital.as_ref().map_or(false, |d| d.has_large_image);
 
-    // Fast path: skip rendering when digital PDF already has text; fall back to raster CV if needed.
+    // Fast path: skip 144 DPI raster rendering when digital PDF already has text and no large
+    // full-page scan image, even if `scan.fields.is_empty()` (pure digital prose pages).
     let rendered = if !has_digital_text || has_large_image {
         pdf_engine.render_page(orig_idx, 144.0).ok()
     } else {
         None
     };
 
-    let mut scan = ocr_backend.scan_page(
+    let scan = ocr_backend.scan_page(
         page_idx,
         page.base_width,
         page.base_height,
@@ -974,25 +1109,13 @@ fn scan_single_page(
         rendered.as_ref(),
     );
 
-    if has_digital_text && scan.fields.is_empty() && rendered.is_none() {
-        if let Ok(img) = pdf_engine.render_page(orig_idx, 144.0) {
-            scan = ocr_backend.scan_page(
-                page_idx,
-                page.base_width,
-                page.base_height,
-                digital.as_ref(),
-                Some(&img),
-            );
-        }
-    }
-
     let word_count = scan.ocr_words.len();
     let is_scanned = scan.is_scanned_image_page;
     page.merge_scan_results_full(scan.ocr_words, scan.fields, scan.detected_images, is_scanned);
 
     ScanSummary {
         words: word_count,
-        fields: page.active_fields().len(),
+        fields: page.fields.iter().filter(|f| !f.deleted).count(),
         is_scanned_image_page: is_scanned,
     }
 }
@@ -1074,52 +1197,439 @@ fn tool_get_page_image(
         -clamped.y * scale,
     )?;
 
-    let mut pixmap = tiny_skia::Pixmap::new(rendered.width, rendered.height)
-        .ok_or_else(|| "failed to allocate image pixmap".to_string())?;
-    // RenderedImage is opaque RGBA (alpha=255), so premultiplied == unpremultiplied
-    let needed = (rendered.width as usize) * (rendered.height as usize) * 4;
-    if rendered.rgba.len() < needed {
+    // Zero-copy wrap: RenderedImage is opaque RGBA (alpha=255), so premultiplied == unpremultiplied.
+    let needed = (rendered.width as usize)
+        .checked_mul(rendered.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "image dimensions overflow".to_string())?;
+    let mut rgba = rendered.rgba;
+    if rgba.len() < needed {
         return Err("rendered tile buffer smaller than expected".to_string());
     }
-    pixmap.data_mut().copy_from_slice(&rendered.rgba[..needed]);
+    rgba.truncate(needed);
+    let size = tiny_skia::IntSize::from_wh(rendered.width, rendered.height)
+        .ok_or_else(|| "failed to allocate image pixmap".to_string())?;
+    let pixmap = tiny_skia::Pixmap::from_vec(rgba, size)
+        .ok_or_else(|| "failed to wrap rendered image pixmap".to_string())?;
     let png_bytes = pixmap
         .encode_png()
         .map_err(|e| format!("PNG encode failed: {e}"))?;
+    drop(pixmap);
+    let data_base64 = encode_base64(&png_bytes);
 
-    Ok(json!({
-        "page": page_num,
-        "image_id": matched_id,
-        "caption": matched_caption,
-        "rect": rect_json(clamped),
-        "width_px": rendered.width,
-        "height_px": rendered.height,
-        "mime_type": "image/png",
-        "data_base64": encode_base64(&png_bytes),
-    }))
+    let mut out = serde_json::Map::new();
+    out.insert("page".to_string(), Value::from(page_num));
+    out.insert("image_id".to_string(), opt_str_val(matched_id));
+    out.insert("caption".to_string(), opt_str_val(matched_caption));
+    out.insert("rect".to_string(), rect_json(clamped));
+    out.insert("width_px".to_string(), Value::from(rendered.width));
+    out.insert("height_px".to_string(), Value::from(rendered.height));
+    out.insert("mime_type".to_string(), Value::from("image/png"));
+    out.insert("data_base64".to_string(), Value::String(data_base64));
+    Ok(Value::Object(out))
 }
 
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let triple = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.extend_from_slice(&[
+            TABLE[((triple >> 18) & 0x3F) as usize],
+            TABLE[((triple >> 12) & 0x3F) as usize],
+            TABLE[((triple >> 6) & 0x3F) as usize],
+            TABLE[(triple & 0x3F) as usize],
+        ]);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        1 => {
+            let triple = (rem[0] as u32) << 16;
+            out.extend_from_slice(&[
+                TABLE[((triple >> 18) & 0x3F) as usize],
+                TABLE[((triple >> 12) & 0x3F) as usize],
+                b'=',
+                b'=',
+            ]);
         }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
+        2 => {
+            let triple = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            out.extend_from_slice(&[
+                TABLE[((triple >> 18) & 0x3F) as usize],
+                TABLE[((triple >> 12) & 0x3F) as usize],
+                TABLE[((triple >> 6) & 0x3F) as usize],
+                b'=',
+            ]);
+        }
+        _ => {}
+    }
+    // SAFETY: every byte pushed is from ASCII `TABLE` or `b'='`.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+#[inline]
+fn ocr_row_bucket(rect: Rect) -> i32 {
+    (rect.center().y / 6.0).round() as i32
+}
+
+#[inline]
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n_len = needle_lower.len();
+    if n_len == 0 {
+        return Some(0);
+    }
+    if n_len > h.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    if n_len == 1 {
+        return h.iter().position(|&b| b.to_ascii_lowercase() == first);
+    }
+    let last = needle_lower[n_len - 1];
+    let last_start = h.len() - n_len;
+    let mut i = 0;
+    while i <= last_start {
+        if h[i].to_ascii_lowercase() == first
+            && h[i + n_len - 1].to_ascii_lowercase() == last
+            && h[i + 1..i + n_len - 1]
+                .iter()
+                .zip(&needle_lower[1..n_len - 1])
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn push_capped(out: &mut String, count: &mut usize, s: &str, max_chars: usize) -> bool {
+    for ch in s.chars() {
+        if *count >= max_chars {
+            out.push('…');
+            return true;
+        }
+        out.push(ch);
+        *count += 1;
+    }
+    false
+}
+
+/// Extracts only the first non-empty OCR line (up to 120 chars) without sorting or reconstructing
+/// the entire page. Reuses `scratch` across pages for near-zero heap allocations.
+fn extract_first_heading<'a>(
+    words: &'a [OcrWord],
+    scratch: &mut Vec<&'a OcrWord>,
+) -> Option<String> {
+    if words.is_empty() {
+        return None;
+    }
+
+    // Pass 1: find the earliest non-empty word under the exact `reconstruct_ocr_lines` sort key.
+    let mut first: Option<(i32, &'a OcrWord)> = None;
+    for w in words {
+        if w.text.trim().is_empty() {
+            continue;
+        }
+        let ra = ocr_row_bucket(w.rect);
+        match first {
+            None => first = Some((ra, w)),
+            Some((best_ra, best_w)) => {
+                if ra < best_ra
+                    || (ra == best_ra
+                        && w.rect
+                            .x
+                            .total_cmp(&best_w.rect.x)
+                            .then_with(|| w.rect.y.total_cmp(&best_w.rect.y))
+                            == std::cmp::Ordering::Less)
+                {
+                    first = Some((ra, w));
+                }
+            }
         }
     }
-    out
+    let (_min_ra, first_w) = first?;
+    let first_cy = first_w.rect.center().y;
+
+    // Pass 2: collect only top-line candidate words within Y tolerance into reused scratch.
+    scratch.clear();
+    let mut cap_est = 0usize;
+    for w in words {
+        if w.text.trim().is_empty() {
+            continue;
+        }
+        let dy = (w.rect.center().y - first_cy).abs();
+        if dy <= 14.0 {
+            scratch.push(w);
+            if dy <= 7.0 {
+                cap_est += w.text.len() + 2;
+            }
+        }
+    }
+
+    if scratch.len() > 1 {
+        scratch.sort_by(|a, b| {
+            ocr_row_bucket(a.rect)
+                .cmp(&ocr_row_bucket(b.rect))
+                .then_with(|| a.rect.x.total_cmp(&b.rect.x))
+                .then_with(|| a.rect.y.total_cmp(&b.rect.y))
+        });
+    }
+
+    let mut out = String::with_capacity(cap_est.min(128));
+    let mut char_count = 0usize;
+    let head = scratch[0];
+    let mut line_rect = head.rect;
+    if push_capped(&mut out, &mut char_count, head.text.trim(), 120) {
+        return Some(out);
+    }
+    for &w in &scratch[1..] {
+        if (w.rect.center().y - line_rect.center().y).abs() > 7.0 {
+            break;
+        }
+        let gap = w.rect.x - line_rect.right();
+        let sep = if gap > 36.0 { "  " } else { " " };
+        if push_capped(&mut out, &mut char_count, sep, 120) {
+            break;
+        }
+        if push_capped(&mut out, &mut char_count, w.text.trim(), 120) {
+            break;
+        }
+        line_rect = line_rect.union(&w.rect);
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_page_ocr(
+    words: &[OcrWord],
+    page_num: usize,
+    needle: &[u8],
+    first_token: &[u8],
+    has_space: bool,
+    query_chars: usize,
+    max_results: usize,
+    matches: &mut Vec<Value>,
+    total_matches: &mut usize,
+    scratch: &mut Vec<(i32, usize)>,
+    line_buf: &mut String,
+) {
+    if words.is_empty() {
+        return;
+    }
+
+    // Fast path: single-pass streaming scan when `words` is already in `(row_bucket, x, y)` order
+    // (true for virtually all PDFium/Tesseract outputs). Zero Vec allocs and zero String allocs
+    // for non-matching lines or after `matches.len() >= max_results`.
+    let saved_total = *total_matches;
+    let saved_matches_len = matches.len();
+    let mut prev_key: Option<(i32, f32, f32)> = None;
+    let mut in_line = false;
+    let mut line_start = 0usize;
+    let mut line_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut line_has_candidate = false;
+    let mut out_of_order = false;
+
+    for (idx, w) in words.iter().enumerate() {
+        let t = w.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let ra = ocr_row_bucket(w.rect);
+        if let Some((pra, px, py)) = prev_key {
+            let ord = ra
+                .cmp(&pra)
+                .then_with(|| w.rect.x.total_cmp(&px))
+                .then_with(|| w.rect.y.total_cmp(&py));
+            if ord == std::cmp::Ordering::Less {
+                out_of_order = true;
+                break;
+            }
+        }
+        prev_key = Some((ra, w.rect.x, w.rect.y));
+
+        if in_line {
+            if (w.rect.center().y - line_rect.center().y).abs() <= 7.0 {
+                line_rect = line_rect.union(&w.rect);
+                if !line_has_candidate && find_ascii_case_insensitive(t, first_token).is_some() {
+                    line_has_candidate = true;
+                }
+                continue;
+            }
+            if line_has_candidate {
+                finalize_ocr_line(
+                    words[line_start..idx].iter(),
+                    line_rect,
+                    page_num,
+                    needle,
+                    has_space,
+                    query_chars,
+                    max_results,
+                    matches,
+                    total_matches,
+                    line_buf,
+                );
+            }
+        }
+
+        in_line = true;
+        line_start = idx;
+        line_rect = w.rect;
+        line_has_candidate = find_ascii_case_insensitive(t, first_token).is_some();
+    }
+
+    if !out_of_order {
+        if in_line && line_has_candidate {
+            finalize_ocr_line(
+                words[line_start..].iter(),
+                line_rect,
+                page_num,
+                needle,
+                has_space,
+                query_chars,
+                max_results,
+                matches,
+                total_matches,
+                line_buf,
+            );
+        }
+        return;
+    }
+
+    // Fallback for unsorted words: roll back partial fast-pass results, pre-check if any word on
+    // this page contains `first_token`, and only then sort in the reused `scratch` buffer.
+    *total_matches = saved_total;
+    matches.truncate(saved_matches_len);
+
+    if !words.iter().any(|w| {
+        let t = w.text.trim();
+        !t.is_empty() && find_ascii_case_insensitive(t, first_token).is_some()
+    }) {
+        return;
+    }
+
+    scratch.clear();
+    for (idx, w) in words.iter().enumerate() {
+        if !w.text.trim().is_empty() {
+            scratch.push((ocr_row_bucket(w.rect), idx));
+        }
+    }
+    scratch.sort_by(|&(ra, ia), &(rb, ib)| {
+        let a = &words[ia];
+        let b = &words[ib];
+        ra.cmp(&rb)
+            .then_with(|| a.rect.x.total_cmp(&b.rect.x))
+            .then_with(|| a.rect.y.total_cmp(&b.rect.y))
+    });
+
+    let mut line_start_pos = 0usize;
+    let first_w = &words[scratch[0].1];
+    let mut cur_rect = first_w.rect;
+    let mut cur_candidate =
+        find_ascii_case_insensitive(first_w.text.trim(), first_token).is_some();
+
+    for pos in 1..scratch.len() {
+        let w = &words[scratch[pos].1];
+        if (w.rect.center().y - cur_rect.center().y).abs() <= 7.0 {
+            cur_rect = cur_rect.union(&w.rect);
+            if !cur_candidate
+                && find_ascii_case_insensitive(w.text.trim(), first_token).is_some()
+            {
+                cur_candidate = true;
+            }
+            continue;
+        }
+        if cur_candidate {
+            finalize_ocr_line(
+                scratch[line_start_pos..pos].iter().map(|&(_, i)| &words[i]),
+                cur_rect,
+                page_num,
+                needle,
+                has_space,
+                query_chars,
+                max_results,
+                matches,
+                total_matches,
+                line_buf,
+            );
+        }
+        line_start_pos = pos;
+        cur_rect = w.rect;
+        cur_candidate = find_ascii_case_insensitive(w.text.trim(), first_token).is_some();
+    }
+
+    if cur_candidate {
+        finalize_ocr_line(
+            scratch[line_start_pos..].iter().map(|&(_, i)| &words[i]),
+            cur_rect,
+            page_num,
+            needle,
+            has_space,
+            query_chars,
+            max_results,
+            matches,
+            total_matches,
+            line_buf,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_ocr_line<'a>(
+    line_words: impl Iterator<Item = &'a OcrWord>,
+    line_rect: Rect,
+    page_num: usize,
+    needle: &[u8],
+    has_space: bool,
+    query_chars: usize,
+    max_results: usize,
+    matches: &mut Vec<Value>,
+    total_matches: &mut usize,
+    line_buf: &mut String,
+) {
+    if !has_space && matches.len() >= max_results {
+        *total_matches += 1;
+        return;
+    }
+
+    line_buf.clear();
+    let mut running_rect: Option<Rect> = None;
+    for w in line_words {
+        let t = w.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(prev) = running_rect {
+            let gap = w.rect.x - prev.right();
+            if gap > 36.0 {
+                line_buf.push_str("  ");
+            } else {
+                line_buf.push(' ');
+            }
+            running_rect = Some(prev.union(&w.rect));
+        } else {
+            running_rect = Some(w.rect);
+        }
+        line_buf.push_str(t);
+    }
+
+    if let Some(match_pos) = find_ascii_case_insensitive(line_buf, needle) {
+        *total_matches += 1;
+        if matches.len() < max_results {
+            let mut m = serde_json::Map::new();
+            m.insert("page".to_string(), Value::from(page_num));
+            m.insert("kind".to_string(), Value::from("ocr"));
+            m.insert(
+                "snippet".to_string(),
+                Value::String(snippet_around_at(line_buf, match_pos, query_chars, 120)),
+            );
+            m.insert("rect".to_string(), rect_json(line_rect));
+            matches.push(Value::Object(m));
+        }
+    }
 }
 
 struct ReconstructedLine {
@@ -1132,20 +1642,20 @@ fn reconstruct_ocr_lines(words: &[OcrWord]) -> Vec<ReconstructedLine> {
         return Vec::new();
     }
 
-    let mut sorted: Vec<&OcrWord> = words.iter().collect();
-    sorted.sort_by(|a, b| {
-        let ra = (a.rect.center().y / 6.0).round() as i32;
-        let rb = (b.rect.center().y / 6.0).round() as i32;
+    let mut sorted: Vec<(i32, &OcrWord)> = words
+        .iter()
+        .filter(|w| !w.text.trim().is_empty())
+        .map(|w| (ocr_row_bucket(w.rect), w))
+        .collect();
+    sorted.sort_by(|&(ra, a), &(rb, b)| {
         ra.cmp(&rb)
             .then_with(|| a.rect.x.total_cmp(&b.rect.x))
             .then_with(|| a.rect.y.total_cmp(&b.rect.y))
     });
 
     let mut lines: Vec<ReconstructedLine> = Vec::new();
-    for w in sorted {
-        if w.text.trim().is_empty() {
-            continue;
-        }
+    for (_, w) in sorted {
+        let trimmed = w.text.trim();
         if let Some(last) = lines.last_mut() {
             let same_row = (w.rect.center().y - last.rect.center().y).abs() <= 7.0;
             if same_row {
@@ -1155,50 +1665,51 @@ fn reconstruct_ocr_lines(words: &[OcrWord]) -> Vec<ReconstructedLine> {
                 } else {
                     last.text.push(' ');
                 }
-                last.text.push_str(w.text.trim());
+                last.text.push_str(trimmed);
                 last.rect = last.rect.union(&w.rect);
                 continue;
             }
         }
         lines.push(ReconstructedLine {
-            text: w.text.trim().to_string(),
+            text: trimmed.to_string(),
             rect: w.rect,
         });
     }
     lines
 }
 
-fn snippet_around(text: &str, query_low: &str, max_chars: usize) -> String {
+fn snippet_around_at(text: &str, byte_pos: usize, q_chars: usize, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text.to_string();
+    }
     let char_count = text.chars().count();
     if char_count <= max_chars {
         return text.to_string();
     }
-    let text_low = text.to_ascii_lowercase();
-    let byte_pos = text_low.find(query_low).unwrap_or(0);
-    let char_pos = text_low[..byte_pos].chars().count();
-    let q_chars = query_low.chars().count();
+    let char_pos = text[..byte_pos].chars().count();
     let half = max_chars.saturating_sub(q_chars) / 2;
     let start = char_pos.saturating_sub(half);
     let end = (start + max_chars).min(char_count);
     let start = end.saturating_sub(max_chars);
 
-    let mut out = String::new();
+    let mut start_byte = 0usize;
+    let mut end_byte = text.len();
+    for (ci, (bi, _)) in text.char_indices().enumerate() {
+        if ci == start {
+            start_byte = bi;
+        }
+        if ci == end {
+            end_byte = bi;
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity((end_byte - start_byte) + 6);
     if start > 0 {
         out.push('…');
     }
-    for ch in text.chars().skip(start).take(end - start) {
-        out.push(ch);
-    }
+    out.push_str(&text[start_byte..end_byte]);
     if end < char_count {
-        out.push('…');
-    }
-    out
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let mut out: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
         out.push('…');
     }
     out
@@ -1295,13 +1806,28 @@ fn parse_color(v: &Value) -> Result<[u8; 4], String> {
     }
 }
 
+#[inline]
+fn opt_str_val(s: Option<String>) -> Value {
+    match s {
+        Some(v) => Value::String(v),
+        None => Value::Null,
+    }
+}
+
+#[inline]
+fn f32_val(v: f32) -> Value {
+    serde_json::Number::from_f64(v as f64)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
 fn rect_json(r: Rect) -> Value {
-    json!({
-        "x": r.x,
-        "y": r.y,
-        "w": r.w,
-        "h": r.h,
-    })
+    let mut m = serde_json::Map::new();
+    m.insert("x".to_string(), f32_val(r.x));
+    m.insert("y".to_string(), f32_val(r.y));
+    m.insert("w".to_string(), f32_val(r.w));
+    m.insert("h".to_string(), f32_val(r.h));
+    Value::Object(m)
 }
 
 fn page_kind_str(kind: PageKind) -> &'static str {
@@ -1878,5 +2404,40 @@ mod tests {
         .unwrap();
         assert_eq!(res_blank["scanned_count"], 0);
         assert_eq!(res_blank["skipped_blank_pages"], json!([3]));
+    }
+
+    #[test]
+    fn extract_first_heading_and_search_match_unsorted_and_multiword_queries() {
+        let mut doc = make_test_doc(McpPolicy::Always);
+        // Reverse word order on page 1 to exercise unsorted fallback paths.
+        doc.pages[0].ocr_words.reverse();
+
+        let ov = execute_tool_on_doc(&mut doc, None, None, "get_document_overview", &json!({}))
+            .unwrap();
+        assert_eq!(ov["pages"][0]["first_heading"], "Tax Return");
+
+        let multi = execute_tool_on_doc(
+            &mut doc,
+            None,
+            None,
+            "search_document",
+            &json!({ "query": "tax return" }),
+        )
+        .unwrap();
+        assert_eq!(multi["total_matches"], 1);
+        assert_eq!(multi["matches"][0]["snippet"], "Tax Return");
+
+        // Test page_image zero-copy PNG + base64 round-trip.
+        let pdf = MockPdfEngine;
+        let img = execute_tool_on_doc(
+            &mut doc,
+            Some(&pdf),
+            None,
+            "get_page_image",
+            &json!({ "page": 1 }),
+        )
+        .unwrap();
+        assert_eq!(img["mime_type"], "image/png");
+        assert!(!img["data_base64"].as_str().unwrap().is_empty());
     }
 }

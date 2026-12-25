@@ -53,7 +53,8 @@ static CovCvBox *boxa_to_cov(BOXA *boxa, int *out_count) {
     return arr;
 }
 
-/* Counts fraction of foreground (1) pixels in a rectangular window of a 1-bit PIX. */
+/* Counts fraction of foreground (1) pixels in a rectangular window of a 1-bit PIX
+ * using direct 32-bit word popcount (32x faster than pixel-by-pixel pixGetPixel). */
 static float bin_rect_density(PIX *bin, int x0, int y0, int x1, int y1) {
     int pw = pixGetWidth(bin);
     int ph = pixGetHeight(bin);
@@ -62,16 +63,53 @@ static float bin_rect_density(PIX *bin, int x0, int y0, int x1, int y1) {
     if (x1 > pw) x1 = pw;
     if (y1 > ph) y1 = ph;
     if (x1 <= x0 || y1 <= y0) return 0.0f;
+
+    l_uint32 *data = pixGetData(bin);
+    l_int32 wpl = pixGetWpl(bin);
+    int w0 = x0 >> 5;
+    int b0 = x0 & 31;
+    int w1 = (x1 - 1) >> 5;
+    int b1 = (x1 - 1) & 31;
+    l_uint32 left_mask = 0xFFFFFFFFu >> b0;
+    l_uint32 right_mask = 0xFFFFFFFFu << (31 - b1);
+
     int fg = 0;
     int total = (x1 - x0) * (y1 - y0);
-    for (int py = y0; py < y1; py++) {
-        for (int px = x0; px < x1; px++) {
-            l_uint32 val = 0;
-            pixGetPixel(bin, px, py, &val);
-            if (val) fg++;
+    if (w0 == w1) {
+        l_uint32 mask = left_mask & right_mask;
+        for (int py = y0; py < y1; py++) {
+            fg += __builtin_popcount(data[py * wpl + w0] & mask);
+        }
+    } else {
+        for (int py = y0; py < y1; py++) {
+            const l_uint32 *row = data + py * wpl;
+            fg += __builtin_popcount(row[w0] & left_mask);
+            for (int w = w0 + 1; w < w1; w++) {
+                fg += __builtin_popcount(row[w]);
+            }
+            fg += __builtin_popcount(row[w1] & right_mask);
         }
     }
     return (float)fg / (float)total;
+}
+
+/* Helper to push a box onto a dynamically grown CovCvBox array (avoids over-allocating
+ * calloc(nc, ...) for every connected component on dense pages). */
+static int push_cov_box(CovCvBox **arr, int *count, int *cap, int x, int y, int w, int h) {
+    if (*count >= *cap) {
+        int new_cap = (*cap == 0) ? 16 : (*cap * 2);
+        CovCvBox *next = (CovCvBox *)realloc(*arr, (size_t)new_cap * sizeof(CovCvBox));
+        if (!next) return 0;
+        *arr = next;
+        *cap = new_cap;
+    }
+    CovCvBox *slot = &(*arr)[*count];
+    slot->x = x;
+    slot->y = y;
+    slot->w = w;
+    slot->h = h;
+    (*count)++;
+    return 1;
 }
 
 /* Runs deterministic Leptonica CV (horizontal/vertical lines, dotted lines, small checkboxes)
@@ -91,7 +129,8 @@ int cov_ocr_scan_rgba(
     if (!rgba || width <= 0 || height <= 0 || !out) return 0;
     memset(out, 0, sizeof(*out));
 
-    /* Convert RGBA to 8-bit grayscale Leptonica PIX & sample background luminance */
+    /* Convert RGBA to 8-bit grayscale Leptonica PIX packing 4 pixels per 32-bit word
+     * & sampling background luminance every 4x4 pixels with zero inner-loop branches. */
     PIX *gray = pixCreate(width, height, 8);
     if (!gray) return 0;
     l_int32 wpl = pixGetWpl(gray);
@@ -100,19 +139,43 @@ int cov_ocr_scan_rgba(
     memset(hist, 0, sizeof(hist));
     unsigned int hist_total = 0;
 
+    int width4 = width & ~3;
     for (int y = 0; y < height; y++) {
         const uint8_t *row = rgba + (size_t)y * (size_t)width * 4;
         l_uint32 *dst = gdata + y * wpl;
-        int sample_row = ((y & 3) == 0);
-        for (int x = 0; x < width; x++) {
-            uint8_t r = row[x * 4 + 0];
-            uint8_t g = row[x * 4 + 1];
-            uint8_t b = row[x * 4 + 2];
-            uint8_t lum = (uint8_t)((77 * r + 150 * g + 29 * b) >> 8);
-            SET_DATA_BYTE(dst, x, lum);
-            if (sample_row && ((x & 3) == 0)) {
-                hist[lum]++;
+        if ((y & 3) == 0) {
+            for (int x = 0; x < width4; x += 4) {
+                const uint8_t *p = row + (size_t)x * 4;
+                l_uint32 l0 = (l_uint32)((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 8);
+                l_uint32 l1 = (l_uint32)((77u * p[4] + 150u * p[5] + 29u * p[6]) >> 8);
+                l_uint32 l2 = (l_uint32)((77u * p[8] + 150u * p[9] + 29u * p[10]) >> 8);
+                l_uint32 l3 = (l_uint32)((77u * p[12] + 150u * p[13] + 29u * p[14]) >> 8);
+                dst[x >> 2] = (l0 << 24) | (l1 << 16) | (l2 << 8) | l3;
+                hist[l0]++;
                 hist_total++;
+            }
+            for (int x = width4; x < width; x++) {
+                const uint8_t *p = row + (size_t)x * 4;
+                uint8_t lum = (uint8_t)((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 8);
+                SET_DATA_BYTE(dst, x, lum);
+                if ((x & 3) == 0) {
+                    hist[lum]++;
+                    hist_total++;
+                }
+            }
+        } else {
+            for (int x = 0; x < width4; x += 4) {
+                const uint8_t *p = row + (size_t)x * 4;
+                l_uint32 l0 = (l_uint32)((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 8);
+                l_uint32 l1 = (l_uint32)((77u * p[4] + 150u * p[5] + 29u * p[6]) >> 8);
+                l_uint32 l2 = (l_uint32)((77u * p[8] + 150u * p[9] + 29u * p[10]) >> 8);
+                l_uint32 l3 = (l_uint32)((77u * p[12] + 150u * p[13] + 29u * p[14]) >> 8);
+                dst[x >> 2] = (l0 << 24) | (l1 << 16) | (l2 << 8) | l3;
+            }
+            for (int x = width4; x < width; x++) {
+                const uint8_t *p = row + (size_t)x * 4;
+                uint8_t lum = (uint8_t)((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 8);
+                SET_DATA_BYTE(dst, x, lum);
             }
         }
     }
@@ -144,8 +207,9 @@ int cov_ocr_scan_rgba(
     if (!bin) {
         bin = pixThresholdToBinary(gray, 222);
     }
+    /* Free 8-bit grayscale buffer immediately after binarization to lower peak RSS. */
+    pixDestroy(&gray);
     if (!bin) {
-        pixDestroy(&gray);
         return 0;
     }
 
@@ -156,12 +220,20 @@ int cov_ocr_scan_rgba(
     int v_len = (int)(32.0f * scale);
     if (v_len < 12) v_len = 12;
 
-    /* 1. Solid horizontal & vertical lines with mild 1px skew tolerance */
-    PIX *bin_h_tol = pixDilateBrick(NULL, bin, 1, 2);
-    PIX *bin_v_tol = pixDilateBrick(NULL, bin, 2, 1);
-    PIX *hlines = pixOpenBrick(NULL, bin_h_tol ? bin_h_tol : bin, h_len, 1);
-    PIX *vlines = pixOpenBrick(NULL, bin_v_tol ? bin_v_tol : bin, 1, v_len);
+    /* 1. Solid horizontal & vertical lines with mild 1px skew tolerance using
+     * composite DWA morphology (O(sqrt(N)) word ops instead of O(N) rasterops). */
+    PIX *bin_h_tol = pixDilateBrickDwa(NULL, bin, 1, 2);
+    PIX *hlines = pixOpenCompBrickDwa(NULL, bin_h_tol ? bin_h_tol : bin, h_len, 1);
+    if (!hlines) {
+        hlines = pixOpenCompBrick(NULL, bin_h_tol ? bin_h_tol : bin, h_len, 1);
+    }
     if (bin_h_tol) pixDestroy(&bin_h_tol);
+
+    PIX *bin_v_tol = pixDilateBrickDwa(NULL, bin, 2, 1);
+    PIX *vlines = pixOpenCompBrickDwa(NULL, bin_v_tol ? bin_v_tol : bin, 1, v_len);
+    if (!vlines) {
+        vlines = pixOpenCompBrick(NULL, bin_v_tol ? bin_v_tol : bin, 1, v_len);
+    }
     if (bin_v_tol) pixDestroy(&bin_v_tol);
 
     BOXA *hbox = pixConnCompBB(hlines, 8);
@@ -172,38 +244,44 @@ int cov_ocr_scan_rgba(
     boxaDestroy(&vbox);
 
     /* 2. Dotted / dashed horizontal lines:
-     * Close small horizontal gaps, open to keep long thin runs, then subtract solid lines. */
+     * Close small horizontal gaps, open to keep long thin runs, then subtract solid lines in-place. */
     int dot_gap = (int)(16.0f * scale);
     if (dot_gap < 6) dot_gap = 6;
-    PIX *h_closed = pixCloseBrick(NULL, bin, dot_gap, 1);
-    PIX *h_all = pixOpenBrick(NULL, h_closed, h_len, 1);
-    PIX *h_dotted = pixSubtract(NULL, h_all, hlines);
-    /* Filter out tall blobs (text merged horizontally) by keeping thin components only */
-    BOXA *dbox_raw = pixConnCompBB(h_dotted, 8);
-    if (dbox_raw) {
-        int nd = boxaGetCount(dbox_raw);
-        CovCvBox *darr = (CovCvBox *)calloc((size_t)(nd > 0 ? nd : 1), sizeof(CovCvBox));
-        int kept = 0;
-        int max_thick = (int)(9.0f * scale);
-        if (max_thick < 4) max_thick = 4;
-        for (int i = 0; i < nd; i++) {
-            l_int32 x = 0, y = 0, w = 0, h = 0;
-            boxaGetBoxGeometry(dbox_raw, i, &x, &y, &w, &h);
-            if (h <= max_thick && w >= h_len) {
-                darr[kept].x = (int)x;
-                darr[kept].y = (int)y;
-                darr[kept].w = (int)w;
-                darr[kept].h = (int)h;
-                kept++;
-            }
-        }
-        out->dotted_lines = darr;
-        out->dotted_line_count = kept;
-        boxaDestroy(&dbox_raw);
+    PIX *h_closed = pixCloseCompBrickDwa(NULL, bin, dot_gap, 1);
+    if (!h_closed) {
+        h_closed = pixCloseCompBrick(NULL, bin, dot_gap, 1);
     }
-    pixDestroy(&h_closed);
-    pixDestroy(&h_all);
-    pixDestroy(&h_dotted);
+    PIX *h_all = h_closed ? pixOpenCompBrickDwa(NULL, h_closed, h_len, 1) : NULL;
+    if (h_closed && !h_all) {
+        h_all = pixOpenCompBrick(NULL, h_closed, h_len, 1);
+    }
+    if (h_closed) pixDestroy(&h_closed);
+    if (h_all) {
+        if (hlines) {
+            pixSubtract(h_all, h_all, hlines);
+        }
+        /* Filter out tall blobs (text merged horizontally) by keeping thin components only */
+        BOXA *dbox_raw = pixConnCompBB(h_all, 8);
+        if (dbox_raw) {
+            int nd = boxaGetCount(dbox_raw);
+            CovCvBox *darr = NULL;
+            int kept = 0;
+            int cap = 0;
+            int max_thick = (int)(9.0f * scale);
+            if (max_thick < 4) max_thick = 4;
+            for (int i = 0; i < nd; i++) {
+                l_int32 x = 0, y = 0, w = 0, h = 0;
+                boxaGetBoxGeometry(dbox_raw, i, &x, &y, &w, &h);
+                if (h <= max_thick && w >= h_len) {
+                    push_cov_box(&darr, &kept, &cap, (int)x, (int)y, (int)w, (int)h);
+                }
+            }
+            out->dotted_lines = darr;
+            out->dotted_line_count = kept;
+            boxaDestroy(&dbox_raw);
+        }
+        pixDestroy(&h_all);
+    }
 
     /* 3. Small square checkbox candidates (~9.5..24pt -> ~26..66px at 200 DPI)
      * Verify BOTH hollow interior AND strong 4-edge rectangular border density so letters
@@ -214,8 +292,9 @@ int cov_ocr_scan_rgba(
     BOXA *cc_all = pixConnCompBB(bin, 8);
     if (cc_all) {
         int nc = boxaGetCount(cc_all);
-        CovCvBox *cbs = (CovCvBox *)calloc((size_t)(nc > 0 ? nc : 1), sizeof(CovCvBox));
+        CovCvBox *cbs = NULL;
         int kept = 0;
+        int cap = 0;
         for (int i = 0; i < nc; i++) {
             l_int32 x = 0, y = 0, w = 0, h = 0;
             boxaGetBoxGeometry(cc_all, i, &x, &y, &w, &h);
@@ -234,11 +313,7 @@ int cov_ocr_scan_rgba(
                         float lft_d = bin_rect_density(bin, x, y + 1, x + band, y + h - 1);
                         float rgt_d = bin_rect_density(bin, x + w - band, y + 1, x + w, y + h - 1);
                         if (top_d >= 0.55f && bot_d >= 0.55f && lft_d >= 0.55f && rgt_d >= 0.55f) {
-                            cbs[kept].x = (int)x;
-                            cbs[kept].y = (int)y;
-                            cbs[kept].w = (int)w;
-                            cbs[kept].h = (int)h;
-                            kept++;
+                            push_cov_box(&cbs, &kept, &cap, (int)x, (int)y, (int)w, (int)h);
                         }
                     }
                 }
@@ -249,24 +324,34 @@ int cov_ocr_scan_rgba(
         boxaDestroy(&cc_all);
     }
 
-    /* 4. Line subtraction before Tesseract OCR so rules/underlines don't corrupt words */
-    PIX *lines_mask = pixOr(NULL, hlines, vlines);
-    PIX *clean_bin = pixSubtract(NULL, bin, lines_mask);
-    PIX *clean_gray = pixConvert1To8(NULL, clean_bin, 255, 0);
+    /* 4. Skip line subtraction & OCR completely when run_tesseract == 0.
+     * When run_tesseract != 0, subtract lines in-place and pass 1-bit clean_bin directly
+     * to TessBaseAPISetImage2 (skips 8x pixConvert1To8 RAM bloat + Otsu re-binarization). */
+    if (run_tesseract) {
+        if (hlines && vlines) {
+            pixOr(hlines, hlines, vlines);
+            pixDestroy(&vlines);
+            pixSubtract(bin, bin, hlines);
+            pixDestroy(&hlines);
+        } else if (hlines) {
+            pixSubtract(bin, bin, hlines);
+            pixDestroy(&hlines);
+        } else if (vlines) {
+            pixSubtract(bin, bin, vlines);
+            pixDestroy(&vlines);
+        }
 
-    pixDestroy(&lines_mask);
-    pixDestroy(&clean_bin);
-    pixDestroy(&hlines);
-    pixDestroy(&vlines);
-    pixDestroy(&bin);
-    pixDestroy(&gray);
-
-    if (run_tesseract && clean_gray) {
         TessBaseAPI *api = TessBaseAPICreate();
         if (api) {
             const char *use_lang = (lang && lang[0]) ? lang : "eng";
-            if (TessBaseAPIInit3(api, tessdata_dir, use_lang) == 0) {
-                TessBaseAPISetImage2(api, clean_gray);
+            /* bin is already normalized to dark ink (1) on white background (0), so skip
+             * Tesseract's costly second inverted-image LSTM pass on noisy lines. */
+            char *scan_vars[1] = { (char *)"tessedit_do_invert" };
+            char *scan_vals[1] = { (char *)"0" };
+            if (TessBaseAPIInit4(
+                    api, tessdata_dir, use_lang, OEM_DEFAULT, NULL, 0, scan_vars, scan_vals, 1, 0
+                ) == 0) {
+                TessBaseAPISetImage2(api, bin);
                 TessBaseAPISetSourceResolution(api, (int)(dpi > 10.0f ? dpi : 200.0f));
                 if (TessBaseAPIRecognize(api, NULL) == 0) {
                     TessResultIterator *ri = TessBaseAPIGetIterator(api);
@@ -312,10 +397,11 @@ int cov_ocr_scan_rgba(
             }
             TessBaseAPIDelete(api);
         }
-    }
-
-    if (clean_gray) {
-        pixDestroy(&clean_gray);
+        pixDestroy(&bin);
+    } else {
+        if (hlines) pixDestroy(&hlines);
+        if (vlines) pixDestroy(&vlines);
+        pixDestroy(&bin);
     }
     return 1;
 }
@@ -333,6 +419,100 @@ void cov_ocr_free_output(CovOcrScanOutput *out) {
         free(out->words);
     }
     memset(out, 0, sizeof(*out));
+}
+
+/* Short-lived reusable crop OCR session (kept alive only for one convert_strokes_to_field
+ * invocation and destroyed via Rust Drop so idle RSS remains < 80 MB). */
+typedef struct {
+    TessBaseAPI *api;
+} CovOcrCropSession;
+
+CovOcrCropSession *cov_ocr_crop_session_new(
+    const char *lang,
+    const char *tessdata_dir,
+    const char *whitelist
+) {
+    TessBaseAPI *api = TessBaseAPICreate();
+    if (!api) return NULL;
+    const char *use_lang = (lang && lang[0]) ? lang : "eng";
+    int rc;
+    if (whitelist && whitelist[0]) {
+        /* Disable English word dictionaries at init time in Math mode so variables like
+         * 3x+2y aren't mangled into words AND Tesseract skips loading DAWG dictionaries.
+         * Also disable tessedit_do_invert since crops are always black ink on white paper. */
+        char *vars_vec[3] = {
+            (char *)"load_system_dawg",
+            (char *)"load_freq_dawg",
+            (char *)"tessedit_do_invert"
+        };
+        char *vars_vals[3] = { (char *)"0", (char *)"0", (char *)"0" };
+        rc = TessBaseAPIInit4(
+            api, tessdata_dir, use_lang, OEM_DEFAULT, NULL, 0, vars_vec, vars_vals, 3, 0
+        );
+    } else {
+        char *vars_vec[1] = { (char *)"tessedit_do_invert" };
+        char *vars_vals[1] = { (char *)"0" };
+        rc = TessBaseAPIInit4(
+            api, tessdata_dir, use_lang, OEM_DEFAULT, NULL, 0, vars_vec, vars_vals, 1, 0
+        );
+    }
+    if (rc != 0) {
+        TessBaseAPIDelete(api);
+        return NULL;
+    }
+    TessBaseAPISetVariable(api, "user_defined_dpi", "300");
+    if (whitelist && whitelist[0]) {
+        TessBaseAPISetVariable(api, "tessedit_char_whitelist", whitelist);
+    }
+    CovOcrCropSession *session = (CovOcrCropSession *)malloc(sizeof(CovOcrCropSession));
+    if (!session) {
+        TessBaseAPIDelete(api);
+        return NULL;
+    }
+    session->api = api;
+    return session;
+}
+
+char *cov_ocr_crop_session_recognize_gray(
+    CovOcrCropSession *session,
+    const uint8_t *gray,
+    int width,
+    int height,
+    int psm,
+    float *out_confidence
+) {
+    if (out_confidence) *out_confidence = 0.0f;
+    if (!session || !session->api || !gray || width <= 0 || height <= 0) return NULL;
+
+    TessBaseAPISetPageSegMode(session->api, (TessPageSegMode)psm);
+    TessBaseAPISetImage(session->api, gray, width, height, 1, width);
+    TessBaseAPISetSourceResolution(session->api, 300);
+
+    char *result = NULL;
+    if (TessBaseAPIRecognize(session->api, NULL) == 0) {
+        char *txt = TessBaseAPIGetUTF8Text(session->api);
+        if (txt) {
+            size_t len = strlen(txt);
+            result = (char *)malloc(len + 1);
+            if (result) {
+                memcpy(result, txt, len + 1);
+            }
+            TessDeleteText(txt);
+        }
+        if (out_confidence) {
+            *out_confidence = (float)TessBaseAPIMeanTextConf(session->api);
+        }
+    }
+    return result;
+}
+
+void cov_ocr_crop_session_destroy(CovOcrCropSession *session) {
+    if (!session) return;
+    if (session->api) {
+        TessBaseAPIDelete(session->api);
+        session->api = NULL;
+    }
+    free(session);
 }
 
 /* Dedicated handwriting / snippet crop OCR bridge:
@@ -355,56 +535,21 @@ char *cov_ocr_recognize_crop(
     if (out_confidence) *out_confidence = 0.0f;
     if (!rgba || width <= 0 || height <= 0) return NULL;
 
-    PIX *gray = pixCreate(width, height, 8);
+    size_t npix = (size_t)width * (size_t)height;
+    uint8_t *gray = (uint8_t *)malloc(npix);
     if (!gray) return NULL;
-    l_int32 wpl = pixGetWpl(gray);
-    l_uint32 *gdata = pixGetData(gray);
-    for (int y = 0; y < height; y++) {
-        const uint8_t *row = rgba + (size_t)y * (size_t)width * 4;
-        l_uint32 *dst = gdata + y * wpl;
-        for (int x = 0; x < width; x++) {
-            uint8_t r = row[x * 4 + 0];
-            uint8_t g = row[x * 4 + 1];
-            uint8_t b = row[x * 4 + 2];
-            uint8_t lum = (uint8_t)((77 * r + 150 * g + 29 * b) >> 8);
-            SET_DATA_BYTE(dst, x, lum);
-        }
+    for (size_t i = 0; i < npix; i++) {
+        const uint8_t *p = rgba + i * 4;
+        gray[i] = (uint8_t)((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 8);
     }
 
+    CovOcrCropSession *session = cov_ocr_crop_session_new(lang, tessdata_dir, whitelist);
     char *result = NULL;
-    TessBaseAPI *api = TessBaseAPICreate();
-    if (api) {
-        const char *use_lang = (lang && lang[0]) ? lang : "eng";
-        if (TessBaseAPIInit3(api, tessdata_dir, use_lang) == 0) {
-            TessBaseAPISetPageSegMode(api, (TessPageSegMode)psm);
-            TessBaseAPISetVariable(api, "user_defined_dpi", "300");
-            if (whitelist && whitelist[0]) {
-                TessBaseAPISetVariable(api, "tessedit_char_whitelist", whitelist);
-                /* Disable English word dictionaries in Math mode so variables like 3x+2y aren't mangled into words! */
-                TessBaseAPISetVariable(api, "load_system_dawg", "0");
-                TessBaseAPISetVariable(api, "load_freq_dawg", "0");
-            }
-            TessBaseAPISetImage2(api, gray);
-            TessBaseAPISetSourceResolution(api, 300);
-            if (TessBaseAPIRecognize(api, NULL) == 0) {
-                char *txt = TessBaseAPIGetUTF8Text(api);
-                if (txt) {
-                    size_t len = strlen(txt);
-                    result = (char *)malloc(len + 1);
-                    if (result) {
-                        memcpy(result, txt, len + 1);
-                    }
-                    TessDeleteText(txt);
-                }
-                if (out_confidence) {
-                    *out_confidence = (float)TessBaseAPIMeanTextConf(api);
-                }
-            }
-        }
-        TessBaseAPIDelete(api);
+    if (session) {
+        result = cov_ocr_crop_session_recognize_gray(session, gray, width, height, psm, out_confidence);
+        cov_ocr_crop_session_destroy(session);
     }
-
-    pixDestroy(&gray);
+    free(gray);
     return result;
 }
 

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -50,8 +50,20 @@ pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 pub fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
-    let bytes = fs::read(path)?;
-    Ok(sha256_bytes(&bytes))
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let out = hasher.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    Ok(arr)
 }
 
 /// Ensures `.covalence/<filename>.orig.pdf` exists by copying `live_pdf` on first open.
@@ -61,7 +73,30 @@ pub fn ensure_original_backup(paths: &DocumentPaths) -> io::Result<[u8; 32]> {
         fs::create_dir_all(&paths.covalence_dir)?;
     }
     if !paths.orig_backup.exists() {
-        fs::copy(&paths.live_pdf, &paths.orig_backup)?;
+        let mut src = fs::File::open(&paths.live_pdf)?;
+        let mut dst = fs::File::create(&paths.orig_backup)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        let copy_res: io::Result<()> = (|| {
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n])?;
+                hasher.update(&buf[..n]);
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            drop(dst);
+            let _ = fs::remove_file(&paths.orig_backup);
+            return Err(e);
+        }
+        let out = hasher.finalize();
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&out);
+        return Ok(arr);
     }
     sha256_file(&paths.orig_backup)
 }

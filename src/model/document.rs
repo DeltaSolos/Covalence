@@ -1,3 +1,4 @@
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -67,8 +68,19 @@ impl Default for SideCanvasConfig {
 #[derive(Debug, Clone)]
 struct EraseSession {
     page_index: usize,
-    orig_strokes: Vec<Stroke>,
-    orig_shapes: Vec<Shape>,
+    /// Every fragment generated during this session strictly has `id >= first_new_id`;
+    /// every original stroke present at session start strictly has `id < first_new_id`.
+    first_new_id: u64,
+    /// Cached tight `[min_x, min_y, max_x, max_y]` per stroke for O(1) L1-cache culling.
+    stroke_bboxes: Vec<[f32; 4]>,
+    /// Cached `[min_x, min_y, max_x, max_y]` (inflated by half stroke width) per shape.
+    shape_bboxes: Vec<[f32; 4]>,
+    /// Original strokes lazily moved here on first modification (zero clone on pen-down).
+    removed_orig_strokes: Vec<Stroke>,
+    /// Original shapes lazily moved here when erased.
+    removed_orig_shapes: Vec<Shape>,
+    /// Reusable fragment buffer for `Stroke::erase_circle_into_unchecked`.
+    scratch_fragments: Vec<Stroke>,
     modified: bool,
 }
 
@@ -105,7 +117,7 @@ pub struct Document {
     pub ink_revision: u64,
     /// Bounded log of recent ink-only localized mutations `(ink_revision, page_index, dirty_page_rect)`
     /// enabling sub-millisecond localized eraser & stroke-commit repaints.
-    ink_dirty_log: Vec<(u64, usize, Rect)>,
+    ink_dirty_log: VecDeque<(u64, usize, Rect)>,
     erase_session: Option<EraseSession>,
     next_id_counter: u64,
 }
@@ -138,7 +150,7 @@ impl Document {
             undo_stack: UndoStack::new(512),
             revision: 1,
             ink_revision: 1,
-            ink_dirty_log: Vec::new(),
+            ink_dirty_log: VecDeque::with_capacity(24),
             erase_session: None,
             next_id_counter: 1,
         }
@@ -157,10 +169,10 @@ impl Document {
     pub fn bump_ink_only(&mut self, page_index: usize, dirty_rect: Rect) {
         self.ink_revision = self.ink_revision.wrapping_add(1);
         if self.ink_dirty_log.len() >= 24 {
-            self.ink_dirty_log.remove(0);
+            self.ink_dirty_log.pop_front();
         }
         self.ink_dirty_log
-            .push((self.ink_revision, page_index, dirty_rect));
+            .push_back((self.ink_revision, page_index, dirty_rect));
     }
 
     /// If every ink mutation strictly after `since_ink_rev` up to `self.ink_revision` is present
@@ -170,19 +182,18 @@ impl Document {
         if self.ink_revision == since_ink_rev || self.ink_dirty_log.is_empty() {
             return None;
         }
+        if self.ink_dirty_log.back()?.0 != self.ink_revision {
+            return None;
+        }
         let expected_first = since_ink_rev.wrapping_add(1);
         let first_idx = self
             .ink_dirty_log
             .iter()
             .position(|(rev, _, _)| *rev == expected_first)?;
-        let slice = &self.ink_dirty_log[first_idx..];
-        if slice.last()?.0 != self.ink_revision {
-            return None;
-        }
-        let target_page = slice[0].1;
-        let mut union = slice[0].2;
-        let mut expect = expected_first;
-        for &(rev, pidx, r) in slice {
+        let mut iter = self.ink_dirty_log.iter().skip(first_idx);
+        let &(_, target_page, mut union) = iter.next()?;
+        let mut expect = expected_first.wrapping_add(1);
+        for &(rev, pidx, r) in iter {
             if rev != expect || pidx != target_page {
                 return None;
             }
@@ -460,17 +471,32 @@ impl Document {
     }
 
     /// Starts a batched interactive eraser drag session on `page_index`.
-    /// Mutates strokes & shapes in-place during 200 Hz drag motion with sub-ms localized ink
-    /// dirty-rect tracking, and commits ONE unified `UndoAction` on `commit_erase_session()`.
+    /// Precomputes compact L1-friendly bounding boxes without cloning any strokes or shapes,
+    /// lazily snapshots only touched originals during 200 Hz drag motion, and commits ONE
+    /// unified `UndoAction` on `commit_erase_session()`.
     pub fn begin_erase_session(&mut self, page_index: usize) {
         if self.erase_session.is_some() {
             self.commit_erase_session();
         }
         if let Some(page) = self.pages.get(page_index) {
+            let mut max_id = 0_u64;
+            let mut stroke_bboxes = Vec::with_capacity(page.strokes.len());
+            for s in &page.strokes {
+                max_id = max_id.max(s.id);
+                stroke_bboxes.push(s.bounding_ltrb());
+            }
+            if self.next_id_counter <= max_id {
+                self.next_id_counter = max_id.saturating_add(1);
+            }
+            let shape_bboxes = page.shapes.iter().map(Shape::eraser_cull_ltrb).collect();
             self.erase_session = Some(EraseSession {
                 page_index,
-                orig_strokes: page.strokes.clone(),
-                orig_shapes: page.shapes.clone(),
+                first_new_id: self.next_id_counter,
+                stroke_bboxes,
+                shape_bboxes,
+                removed_orig_strokes: Vec::new(),
+                removed_orig_shapes: Vec::new(),
+                scratch_fragments: Vec::new(),
                 modified: false,
             });
         }
@@ -488,20 +514,11 @@ impl Document {
             return;
         };
         let mut actions = Vec::new();
-        // Record stroke diff
-        let cur_stroke_ids: std::collections::HashSet<u64> =
-            page.strokes.iter().map(|s| s.id).collect();
-        let orig_stroke_ids: std::collections::HashSet<u64> =
-            sess.orig_strokes.iter().map(|s| s.id).collect();
-        let removed_strokes: Vec<Stroke> = sess
-            .orig_strokes
-            .into_iter()
-            .filter(|s| !cur_stroke_ids.contains(&s.id))
-            .collect();
+        let removed_strokes = sess.removed_orig_strokes;
         let added_strokes: Vec<Stroke> = page
             .strokes
             .iter()
-            .filter(|s| !orig_stroke_ids.contains(&s.id))
+            .filter(|s| s.id >= sess.first_new_id)
             .cloned()
             .collect();
         if !removed_strokes.is_empty() || !added_strokes.is_empty() {
@@ -511,14 +528,7 @@ impl Document {
                 added: added_strokes,
             });
         }
-        // Record shape diff
-        let cur_shape_ids: std::collections::HashSet<&str> =
-            page.shapes.iter().map(|s| s.id.as_str()).collect();
-        let removed_shapes: Vec<Shape> = sess
-            .orig_shapes
-            .into_iter()
-            .filter(|sh| !cur_shape_ids.contains(sh.id.as_str()))
-            .collect();
+        let removed_shapes = sess.removed_orig_shapes;
         if !removed_shapes.is_empty() {
             actions.push(UndoAction::RemoveShapes {
                 page_index: sess.page_index,
@@ -532,9 +542,9 @@ impl Document {
         }
     }
 
-    /// Fast interactive eraser step: if an erase session is active on `page_index`, mutates
-    /// strokes & shapes in-place without cloning untouched objects and emits a tight localized
-    /// `bump_ink_only` dirty rect for < 0.5 ms canvas updates.
+    /// Fast interactive eraser step: if an erase session is active on `page_index`, uses cached
+    /// per-stroke/shape bboxes for O(1) culling, mutates strokes & shapes in-place with ZERO
+    /// cloning of untouched objects, and emits a tight localized `bump_ink_only` dirty rect.
     pub fn erase_at_live(&mut self, page_index: usize, center: Point, radius: f32) -> bool {
         let has_matching_session = self
             .erase_session
@@ -547,6 +557,19 @@ impl Document {
         let Some(page) = self.pages.get_mut(page_index) else {
             return false;
         };
+        let sess = self.erase_session.as_mut().unwrap();
+
+        // Resync cached bboxes only if an external mutation changed lengths mid-session.
+        if sess.stroke_bboxes.len() != page.strokes.len() {
+            sess.stroke_bboxes.clear();
+            sess.stroke_bboxes
+                .extend(page.strokes.iter().map(Stroke::bounding_ltrb));
+        }
+        if sess.shape_bboxes.len() != page.shapes.len() {
+            sess.shape_bboxes.clear();
+            sess.shape_bboxes
+                .extend(page.shapes.iter().map(Shape::eraser_cull_ltrb));
+        }
 
         let mut next_counter = self.next_id_counter;
         let mut id_gen = || {
@@ -554,6 +577,11 @@ impl Document {
             next_counter += 1;
             id
         };
+
+        let ex0 = center.x - radius;
+        let ey0 = center.y - radius;
+        let ex1 = center.x + radius;
+        let ey1 = center.y + radius;
 
         let mut any_changed = false;
         let mut max_stroke_pad = 4.0_f32;
@@ -564,24 +592,137 @@ impl Document {
             (radius + 4.0) * 2.0,
         );
 
-        let mut new_strokes: Option<Vec<Stroke>> = None;
-        for (idx, stroke) in page.strokes.iter().enumerate() {
-            if let Some(fragments) = stroke.erase_circle(center, radius, &mut id_gen) {
+        let first_new_id = sess.first_new_id;
+        let mut i = 0usize;
+        let mut structural_ops = 0usize;
+        let mut need_linear_rebuild_from: Option<usize> = None;
+
+        while i < page.strokes.len() {
+            let b = sess.stroke_bboxes[i];
+            if !(b[0] < ex1 && b[2] > ex0 && b[1] < ey1 && b[3] > ey0) {
+                i += 1;
+                continue;
+            }
+            sess.scratch_fragments.clear();
+            if page.strokes[i].erase_circle_into_unchecked(
+                center,
+                radius,
+                &mut id_gen,
+                &mut sess.scratch_fragments,
+            ) {
                 any_changed = true;
-                max_stroke_pad = max_stroke_pad.max(stroke.base_width * 1.5 + 4.0);
-                let vec = new_strokes.get_or_insert_with(|| {
-                    let mut v = Vec::with_capacity(page.strokes.len() + 2);
-                    v.extend_from_slice(&page.strokes[..idx]);
-                    v
-                });
-                vec.extend(fragments);
-            } else if let Some(vec) = &mut new_strokes {
-                vec.push(stroke.clone());
+                max_stroke_pad = max_stroke_pad.max(page.strokes[i].base_width * 1.5 + 4.0);
+                match sess.scratch_fragments.len() {
+                    0 => {
+                        if structural_ops < 16 {
+                            let old = page.strokes.remove(i);
+                            sess.stroke_bboxes.remove(i);
+                            if old.id < first_new_id {
+                                sess.removed_orig_strokes.push(old);
+                            }
+                            structural_ops += 1;
+                        } else {
+                            need_linear_rebuild_from = Some(i);
+                            break;
+                        }
+                    }
+                    1 => {
+                        let frag = sess.scratch_fragments.pop().unwrap();
+                        let fb = frag.bounding_ltrb();
+                        let old = std::mem::replace(&mut page.strokes[i], frag);
+                        sess.stroke_bboxes[i] = fb;
+                        if old.id < first_new_id {
+                            sess.removed_orig_strokes.push(old);
+                        }
+                        i += 1;
+                    }
+                    _ => {
+                        if structural_ops < 16 {
+                            let mut iter = sess.scratch_fragments.drain(..);
+                            let first = iter.next().unwrap();
+                            let first_b = first.bounding_ltrb();
+                            let old = std::mem::replace(&mut page.strokes[i], first);
+                            sess.stroke_bboxes[i] = first_b;
+                            if old.id < first_new_id {
+                                sess.removed_orig_strokes.push(old);
+                            }
+                            let mut ins = i + 1;
+                            for frag in iter {
+                                let fb = frag.bounding_ltrb();
+                                page.strokes.insert(ins, frag);
+                                sess.stroke_bboxes.insert(ins, fb);
+                                ins += 1;
+                            }
+                            i = ins;
+                            structural_ops += 1;
+                        } else {
+                            need_linear_rebuild_from = Some(i);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                i += 1;
             }
         }
-        if let Some(updated) = new_strokes {
-            page.strokes = updated;
+
+        // O(N) zero-clone move fallback when a single tick structurally modifies >= 4 strokes.
+        if let Some(split_idx) = need_linear_rebuild_from {
+            let old_strokes = std::mem::take(&mut page.strokes);
+            let old_bboxes = std::mem::take(&mut sess.stroke_bboxes);
+            let mut new_strokes = Vec::with_capacity(old_strokes.len() + 8);
+            let mut new_bboxes = Vec::with_capacity(old_bboxes.len() + 8);
+
+            let mut s_iter = old_strokes.into_iter();
+            let mut b_iter = old_bboxes.into_iter();
+            for _ in 0..split_idx {
+                new_strokes.push(s_iter.next().unwrap());
+                new_bboxes.push(b_iter.next().unwrap());
+            }
+
+            // Apply already-computed fragments for `split_idx`.
+            if let Some(old) = s_iter.next() {
+                let _ = b_iter.next();
+                if old.id < first_new_id {
+                    sess.removed_orig_strokes.push(old);
+                }
+                for frag in sess.scratch_fragments.drain(..) {
+                    new_bboxes.push(frag.bounding_ltrb());
+                    new_strokes.push(frag);
+                }
+            }
+
+            for (stroke, b) in s_iter.zip(b_iter) {
+                if !(b[0] < ex1 && b[2] > ex0 && b[1] < ey1 && b[3] > ey0) {
+                    new_strokes.push(stroke);
+                    new_bboxes.push(b);
+                    continue;
+                }
+                sess.scratch_fragments.clear();
+                if stroke.erase_circle_into_unchecked(
+                    center,
+                    radius,
+                    &mut id_gen,
+                    &mut sess.scratch_fragments,
+                ) {
+                    max_stroke_pad = max_stroke_pad.max(stroke.base_width * 1.5 + 4.0);
+                    if stroke.id < first_new_id {
+                        sess.removed_orig_strokes.push(stroke);
+                    }
+                    for frag in sess.scratch_fragments.drain(..) {
+                        new_bboxes.push(frag.bounding_ltrb());
+                        new_strokes.push(frag);
+                    }
+                } else {
+                    new_strokes.push(stroke);
+                    new_bboxes.push(b);
+                }
+            }
+
+            page.strokes = new_strokes;
+            sess.stroke_bboxes = new_bboxes;
         }
+
         if any_changed {
             let pad = radius + max_stroke_pad;
             dirty_rect = dirty_rect.union(&Rect::new(
@@ -592,18 +733,25 @@ impl Document {
             ));
         }
 
-        let mut i = 0;
-        while i < page.shapes.len() {
-            if page.shapes[i].intersects_circle(center, radius) {
-                let removed = page.shapes.remove(i);
+        let mut si = 0;
+        while si < page.shapes.len() {
+            let sb = sess.shape_bboxes[si];
+            if !(sb[0] < ex1 && sb[2] > ex0 && sb[1] < ey1 && sb[3] > ey0) {
+                si += 1;
+                continue;
+            }
+            if page.shapes[si].intersects_circle(center, radius) {
+                let removed = page.shapes.remove(si);
+                sess.shape_bboxes.remove(si);
                 dirty_rect = dirty_rect.union(
                     &removed
                         .bounding_box()
                         .inflate(removed.stroke_width + 8.0),
                 );
+                sess.removed_orig_shapes.push(removed);
                 any_changed = true;
             } else {
-                i += 1;
+                si += 1;
             }
         }
 
@@ -612,9 +760,7 @@ impl Document {
         }
 
         self.next_id_counter = next_counter;
-        if let Some(sess) = &mut self.erase_session {
-            sess.modified = true;
-        }
+        sess.modified = true;
         self.dirty = true;
         self.bump_ink_only(page_index, dirty_rect);
         true
@@ -994,8 +1140,12 @@ impl Document {
                 strokes,
             } => {
                 if let Some(p) = self.pages.get_mut(*page_index) {
-                    p.strokes
-                        .retain(|s| !strokes.iter().any(|r| r.id == s.id));
+                    if strokes.len() > 8 {
+                        let ids: HashSet<u64> = strokes.iter().map(|r| r.id).collect();
+                        p.strokes.retain(|s| !ids.contains(&s.id));
+                    } else {
+                        p.strokes.retain(|s| !strokes.iter().any(|r| r.id == s.id));
+                    }
                 }
             }
             UndoAction::EraseStrokeSplit {
@@ -1004,8 +1154,12 @@ impl Document {
                 added,
             } => {
                 if let Some(p) = self.pages.get_mut(*page_index) {
-                    p.strokes
-                        .retain(|s| !removed.iter().any(|r| r.id == s.id));
+                    if removed.len() > 8 {
+                        let ids: HashSet<u64> = removed.iter().map(|r| r.id).collect();
+                        p.strokes.retain(|s| !ids.contains(&s.id));
+                    } else if !removed.is_empty() {
+                        p.strokes.retain(|s| !removed.iter().any(|r| r.id == s.id));
+                    }
                     p.strokes.extend(added.iter().cloned());
                 }
             }
@@ -1018,20 +1172,48 @@ impl Document {
                 dy,
             } => {
                 if let Some(p) = self.pages.get_mut(*page_index) {
-                    for s in &mut p.strokes {
-                        if stroke_ids.contains(&s.id) {
-                            s.translate(*dx, *dy);
+                    if stroke_ids.len() > 8 {
+                        let set: HashSet<u64> = stroke_ids.iter().copied().collect();
+                        for s in &mut p.strokes {
+                            if set.contains(&s.id) {
+                                s.translate(*dx, *dy);
+                            }
+                        }
+                    } else if !stroke_ids.is_empty() {
+                        for s in &mut p.strokes {
+                            if stroke_ids.contains(&s.id) {
+                                s.translate(*dx, *dy);
+                            }
                         }
                     }
-                    for sh in &mut p.shapes {
-                        if shape_ids.contains(&sh.id) {
-                            sh.translate(*dx, *dy);
+                    if shape_ids.len() > 8 {
+                        let set: HashSet<&str> = shape_ids.iter().map(String::as_str).collect();
+                        for sh in &mut p.shapes {
+                            if set.contains(sh.id.as_str()) {
+                                sh.translate(*dx, *dy);
+                            }
+                        }
+                    } else if !shape_ids.is_empty() {
+                        for sh in &mut p.shapes {
+                            if shape_ids.contains(&sh.id) {
+                                sh.translate(*dx, *dy);
+                            }
                         }
                     }
-                    for f in &mut p.fields {
-                        if field_ids.contains(&f.id) {
-                            f.rect = f.rect.translate(*dx, *dy);
-                            f.user_modified = true;
+                    if field_ids.len() > 8 {
+                        let set: HashSet<&FieldId> = field_ids.iter().collect();
+                        for f in &mut p.fields {
+                            if set.contains(&f.id) {
+                                f.rect = f.rect.translate(*dx, *dy);
+                                f.user_modified = true;
+                            }
+                        }
+                    } else if !field_ids.is_empty() {
+                        for f in &mut p.fields {
+                            if field_ids.contains(&f.id) {
+                                f.rect = f.rect.translate(*dx, *dy);
+                                f.user_modified = true;
+                            }
                         }
                     }
                 }
@@ -1043,7 +1225,12 @@ impl Document {
             }
             UndoAction::RemoveShapes { page_index, shapes } => {
                 if let Some(p) = self.pages.get_mut(*page_index) {
-                    p.shapes.retain(|s| !shapes.iter().any(|r| r.id == s.id));
+                    if shapes.len() > 8 {
+                        let ids: HashSet<&str> = shapes.iter().map(|r| r.id.as_str()).collect();
+                        p.shapes.retain(|s| !ids.contains(s.id.as_str()));
+                    } else {
+                        p.shapes.retain(|s| !shapes.iter().any(|r| r.id == s.id));
+                    }
                 }
             }
             UndoAction::SetMargins { changes } => {
@@ -1134,8 +1321,13 @@ impl Document {
                 added_field,
             } => {
                 if let Some(p) = self.pages.get_mut(*page_index) {
-                    p.strokes
-                        .retain(|s| !removed_strokes.iter().any(|r| r.id == s.id));
+                    if removed_strokes.len() > 8 {
+                        let ids: HashSet<u64> = removed_strokes.iter().map(|r| r.id).collect();
+                        p.strokes.retain(|s| !ids.contains(&s.id));
+                    } else if !removed_strokes.is_empty() {
+                        p.strokes
+                            .retain(|s| !removed_strokes.iter().any(|r| r.id == s.id));
+                    }
                     p.fields.push(added_field.clone());
                     p.fields.sort_by(cmp_reading_order);
                 }
@@ -1242,8 +1434,13 @@ impl Document {
                 added,
             } => {
                 if let Some(p) = self.pages.get_mut(*page_index) {
-                    p.fields
-                        .retain(|f| !added.iter().any(|a| a.id == f.id));
+                    if added.len() > 8 {
+                        let ids: HashSet<&FieldId> = added.iter().map(|a| &a.id).collect();
+                        p.fields.retain(|f| !ids.contains(&f.id));
+                    } else if !added.is_empty() {
+                        p.fields
+                            .retain(|f| !added.iter().any(|a| a.id == f.id));
+                    }
                     for rem in removed {
                         if let Some(f) = p.fields.iter_mut().find(|f| f.id == rem.id) {
                             *f = rem.clone();
@@ -1273,7 +1470,12 @@ impl Document {
                 added,
             } => {
                 if let Some(p) = self.pages.get_mut(*page_index) {
-                    p.strokes.retain(|s| !added.iter().any(|a| a.id == s.id));
+                    if added.len() > 8 {
+                        let ids: HashSet<u64> = added.iter().map(|a| a.id).collect();
+                        p.strokes.retain(|s| !ids.contains(&s.id));
+                    } else if !added.is_empty() {
+                        p.strokes.retain(|s| !added.iter().any(|a| a.id == s.id));
+                    }
                     p.strokes.extend(removed.iter().cloned());
                 }
             }
@@ -1286,19 +1488,46 @@ impl Document {
                 dy,
             } => {
                 if let Some(p) = self.pages.get_mut(*page_index) {
-                    for s in &mut p.strokes {
-                        if stroke_ids.contains(&s.id) {
-                            s.translate(-*dx, -*dy);
+                    if stroke_ids.len() > 8 {
+                        let set: HashSet<u64> = stroke_ids.iter().copied().collect();
+                        for s in &mut p.strokes {
+                            if set.contains(&s.id) {
+                                s.translate(-*dx, -*dy);
+                            }
+                        }
+                    } else if !stroke_ids.is_empty() {
+                        for s in &mut p.strokes {
+                            if stroke_ids.contains(&s.id) {
+                                s.translate(-*dx, -*dy);
+                            }
                         }
                     }
-                    for sh in &mut p.shapes {
-                        if shape_ids.contains(&sh.id) {
-                            sh.translate(-*dx, -*dy);
+                    if shape_ids.len() > 8 {
+                        let set: HashSet<&str> = shape_ids.iter().map(String::as_str).collect();
+                        for sh in &mut p.shapes {
+                            if set.contains(sh.id.as_str()) {
+                                sh.translate(-*dx, -*dy);
+                            }
+                        }
+                    } else if !shape_ids.is_empty() {
+                        for sh in &mut p.shapes {
+                            if shape_ids.contains(&sh.id) {
+                                sh.translate(-*dx, -*dy);
+                            }
                         }
                     }
-                    for f in &mut p.fields {
-                        if field_ids.contains(&f.id) {
-                            f.rect = f.rect.translate(-*dx, -*dy);
+                    if field_ids.len() > 8 {
+                        let set: HashSet<&FieldId> = field_ids.iter().collect();
+                        for f in &mut p.fields {
+                            if set.contains(&f.id) {
+                                f.rect = f.rect.translate(-*dx, -*dy);
+                            }
+                        }
+                    } else if !field_ids.is_empty() {
+                        for f in &mut p.fields {
+                            if field_ids.contains(&f.id) {
+                                f.rect = f.rect.translate(-*dx, -*dy);
+                            }
                         }
                     }
                 }

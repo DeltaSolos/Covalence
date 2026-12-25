@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
+use std::io::{BufWriter, Write as IoWrite};
 use std::path::Path;
 
 use lopdf::{dictionary, Document as PdfDoc, Object, ObjectId, Stream};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tiny_skia::Pixmap;
 
@@ -18,7 +20,69 @@ use crate::render::{
     draw_rich_field_content, fit_wrapped_field_text, invert_ink_color_for_dark_theme,
     invert_pixmap_for_dark_theme, Theme,
 };
-use crate::storage::paths::sha256_file;
+
+/// Fixed-point Q16 unpremultiply table: `((c * UNPREMUL_Q16[a] + 32768) >> 16).min(255)`.
+const UNPREMUL_Q16: [u32; 256] = {
+    let mut lut = [0u32; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        lut[a] = ((255u32 << 16) + (a as u32 / 2)) / (a as u32);
+        a += 1;
+    }
+    lut
+};
+
+struct HashingWriter<W: IoWrite> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: IoWrite> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<[u8; 32]> {
+        self.inner.flush()?;
+        let out = self.hasher.finalize();
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&out);
+        Ok(arr)
+    }
+}
+
+impl<W: IoWrite> IoWrite for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn add_compressed_content_stream(pdf: &mut PdfDoc, data: Vec<u8>) -> ObjectId {
+    let mut stream = Stream::new(dictionary! {}, data);
+    if stream.content.len() > 64 {
+        let _ = stream.compress();
+    }
+    pdf.add_object(stream)
+}
+
+fn estimate_page_stream_cap(page: &PageState) -> usize {
+    let stroke_pts: usize = page.strokes.iter().map(|s| s.points.len()).sum();
+    (1024
+        + stroke_pts * 14
+        + page.ocr_words.len() * 48
+        + page.fields.len() * 96
+        + page.shapes.len() * 96)
+        .min(512 * 1024)
+}
 
 #[derive(Debug, Error)]
 pub enum ExportError {
@@ -228,12 +292,18 @@ pub fn export_shareable_pdf_full(
         pages_dict.set("Count", Object::Integer(total_pages));
     }
 
-    // Atomic save via temp file in same directory
+    // Atomic save via temp file in same directory, hashing bytes in-flight (zero re-read!)
     let tmp_path = dest_path.with_extension("pdf.covtmp");
-    pdf.save(&tmp_path)?;
+    let new_sha = {
+        let file = fs::File::create(&tmp_path)?;
+        let hashing = HashingWriter::new(file);
+        let mut writer = BufWriter::with_capacity(64 * 1024, hashing);
+        pdf.save_to(&mut writer)?;
+        let hashing = writer.into_inner().map_err(|e| e.into_error())?;
+        hashing.finish()?
+    };
     fs::rename(&tmp_path, dest_path)?;
 
-    let new_sha = sha256_file(dest_path)?;
     if dest_path == doc.pdf_path {
         doc.last_export_sha256 = Some(new_sha);
         doc.external_edit_warning = false;
@@ -287,16 +357,16 @@ fn bake_original_page(
     } else {
         (1.0, 1.0, 1.0)
     };
-    let mut pre = String::new();
+    let has_expanded_margin = page.margin_guide != PageGuide::Blank
+        && (m.top > 0.5 || m.right > 0.5 || m.bottom > 0.5 || m.left > 0.5);
+    let mut pre = String::with_capacity(if has_expanded_margin { 8192 } else { 256 });
     let _ = writeln!(
         pre,
         "q {:.3} {:.3} {:.3} rg 0 0 {:.3} {:.3} re f Q",
         bg_r, bg_g, bg_b, total_w, total_h
     );
 
-    if page.margin_guide != PageGuide::Blank
-        && (m.top > 0.5 || m.right > 0.5 || m.bottom > 0.5 || m.left > 0.5)
-    {
+    if has_expanded_margin {
         write_page_guide(
             &mut pre,
             page.margin_guide,
@@ -304,6 +374,7 @@ fn bake_original_page(
             total_h,
             guide_spacing_pt,
             opts.invert_dark,
+            Some((m.left, m.bottom, m.left + page.base_width, m.bottom + page.base_height)),
         );
         // Mask the original PDF page area back to solid paper bg so the guide only shows in expanded margins
         let _ = writeln!(
@@ -319,19 +390,19 @@ fn bake_original_page(
     if opts.invert_dark {
         if let Some(engine) = dark_pdfium {
             if let Ok(img) = engine.render_page(orig_page_index, 216.0) {
-                if let Some(mut pm) =
-                    Pixmap::from_vec(img.rgba.clone(), tiny_skia::IntSize::from_wh(img.width, img.height).unwrap())
-                {
-                    invert_pixmap_for_dark_theme(&mut pm, opts.dark_paper_bg, opts.dark_paper_fg);
-                    let xobj_id = add_rgb_pixmap_xobject(pdf, &pm, opts.dark_paper_bg);
-                    let name = "CovDarkOrig".to_string();
-                    let _ = writeln!(
-                        pre,
-                        "q {:.3} 0 0 {:.3} {:.3} {:.3} cm /{} Do Q",
-                        page.base_width, page.base_height, m.left, m.bottom, name
-                    );
-                    xobj_entries.push((name, xobj_id));
-                    dark_orig_embedded = true;
+                if let Some(size) = tiny_skia::IntSize::from_wh(img.width, img.height) {
+                    if let Some(mut pm) = Pixmap::from_vec(img.rgba, size) {
+                        invert_pixmap_for_dark_theme(&mut pm, opts.dark_paper_bg, opts.dark_paper_fg);
+                        let xobj_id = add_rgb_pixmap_xobject_owned(pdf, pm, opts.dark_paper_bg);
+                        let name = "CovDarkOrig".to_string();
+                        let _ = writeln!(
+                            pre,
+                            "q {:.3} 0 0 {:.3} {:.3} {:.3} cm /{} Do Q",
+                            page.base_width, page.base_height, m.left, m.bottom, name
+                        );
+                        xobj_entries.push((name, xobj_id));
+                        dark_orig_embedded = true;
+                    }
                 }
             }
         }
@@ -345,7 +416,7 @@ fn bake_original_page(
     }
 
     // 2. Post-stream: close transform + placed snip images + highlighters (dark) + fields + strokes + shapes
-    let mut post = String::new();
+    let mut post = String::with_capacity(estimate_page_stream_cap(page));
     if !dark_orig_embedded {
         let _ = writeln!(post, "Q");
     }
@@ -366,8 +437,8 @@ fn bake_original_page(
     write_pen_strokes(&mut post, page, opts, dark_theme);
     write_accepted_shapes(&mut post, page, opts, dark_theme);
 
-    let pre_id = pdf.add_object(Stream::new(dictionary! {}, pre.into_bytes()));
-    let post_id = pdf.add_object(Stream::new(dictionary! {}, post.into_bytes()));
+    let pre_id = add_compressed_content_stream(pdf, pre.into_bytes());
+    let post_id = add_compressed_content_stream(pdf, post.into_bytes());
 
     let mut content_arr = Vec::with_capacity(existing_contents.len() + 2);
     content_arr.push(Object::Reference(pre_id));
@@ -442,7 +513,7 @@ fn bake_blank_page(
     } else {
         (1.0, 1.0, 1.0)
     };
-    let mut stream_str = String::new();
+    let mut stream_str = String::with_capacity(estimate_page_stream_cap(page) + 2048);
     let _ = writeln!(
         stream_str,
         "q {:.3} {:.3} {:.3} rg 0 0 {:.3} {:.3} re f Q",
@@ -461,6 +532,7 @@ fn bake_blank_page(
             total_h,
             guide_spacing_pt,
             opts.invert_dark,
+            None,
         );
     }
     write_placed_images_into_stream(pdf, page, opts, &mut stream_str, &mut xobj_entries);
@@ -478,7 +550,7 @@ fn bake_blank_page(
     write_accepted_shapes(&mut stream_str, page, opts, dark_theme);
 
     let annot_ids = create_overflow_note_annots(pdf, &overflow_notes);
-    let content_id = pdf.add_object(Stream::new(dictionary! {}, stream_str.into_bytes()));
+    let content_id = add_compressed_content_stream(pdf, stream_str.into_bytes());
     let box_arr = Object::Array(vec![
         Object::Real(0.0),
         Object::Real(0.0),
@@ -696,41 +768,64 @@ fn write_page_guide(
     total_h: f32,
     spacing_pt: f32,
     invert_dark: bool,
+    mask_rect: Option<(f32, f32, f32, f32)>,
 ) {
     let step = spacing_pt.clamp(8.0, 48.0);
     match guide {
         PageGuide::Blank => {}
         PageGuide::DotGrid => {
             if invert_dark {
-                let _ = writeln!(out, "q 0.34 0.36 0.42 rg");
+                out.push_str("q 0.34 0.36 0.42 rg\n");
             } else {
-                let _ = writeln!(out, "q 0.72 0.76 0.82 rg");
+                out.push_str("q 0.72 0.76 0.82 rg\n");
             }
             let mut y_td = step;
             while y_td < total_h - 4.0 {
                 let py = total_h - y_td;
+                let y_in_mask = mask_rect.is_some_and(|(_, my0, _, my1)| {
+                    py - 0.7 >= my0 + 0.5 && py + 0.7 <= my1 - 0.5
+                });
                 let mut x = step;
+                let mut row_has_dot = false;
                 while x < total_w - 4.0 {
-                    let _ = writeln!(out, "{:.2} {:.2} 1.4 1.4 re f", x - 0.7, py - 0.7);
+                    if y_in_mask {
+                        if let Some((mx0, _, mx1, _)) = mask_rect {
+                            if x - 0.7 >= mx0 + 0.5 && x + 0.7 <= mx1 - 0.5 {
+                                x += step;
+                                continue;
+                            }
+                        }
+                    }
+                    let _ = write!(out, "{:.2} {:.2} 1.4 1.4 re ", x - 0.7, py - 0.7);
+                    row_has_dot = true;
                     x += step;
+                }
+                if row_has_dot {
+                    out.push_str("f\n");
                 }
                 y_td += step;
             }
-            let _ = writeln!(out, "Q");
+            out.push_str("Q\n");
         }
         PageGuide::Ruled => {
             if invert_dark {
-                let _ = writeln!(out, "q 0.31 0.34 0.40 RG 0.6 w");
+                out.push_str("q 0.31 0.34 0.40 RG 0.6 w\n");
             } else {
-                let _ = writeln!(out, "q 0.78 0.83 0.90 RG 0.6 w");
+                out.push_str("q 0.78 0.83 0.90 RG 0.6 w\n");
             }
+            let right_x = total_w - 16.0;
             let mut y_td = step;
+            let mut any = false;
             while y_td < total_h - 8.0 {
                 let py = total_h - y_td;
-                let _ = writeln!(out, "16 {:.2} m {:.2} {:.2} l S", py, total_w - 16.0, py);
+                let _ = writeln!(out, "16 {:.2} m {:.2} {:.2} l", py, right_x, py);
+                any = true;
                 y_td += step;
             }
-            let _ = writeln!(out, "Q");
+            if any {
+                out.push_str("S\n");
+            }
+            out.push_str("Q\n");
         }
         PageGuide::Graph => {
             let (min_r, min_g, min_b) = if invert_dark {
@@ -743,44 +838,55 @@ fn write_page_guide(
             } else {
                 (0.71, 0.76, 0.84)
             };
-            let _ = writeln!(out, "q");
+            out.push_str("q\n");
+
+            // Batch 1: all minor lines under one RG/w + single S
+            let _ = writeln!(out, "{:.3} {:.3} {:.3} RG 0.4 w", min_r, min_g, min_b);
+            let mut has_minor = false;
             let mut xi = 1usize;
             while (xi as f32) * step < total_w {
-                let x = xi as f32 * step;
-                if xi % 5 == 0 {
-                    let _ = writeln!(
-                        out,
-                        "{:.3} {:.3} {:.3} RG 0.65 w {:.2} 0 m {:.2} {:.2} l S",
-                        maj_r, maj_g, maj_b, x, x, total_h
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{:.3} {:.3} {:.3} RG 0.4 w {:.2} 0 m {:.2} {:.2} l S",
-                        min_r, min_g, min_b, x, x, total_h
-                    );
+                if xi % 5 != 0 {
+                    let x = xi as f32 * step;
+                    let _ = writeln!(out, "{:.2} 0 m {:.2} {:.2} l", x, x, total_h);
+                    has_minor = true;
                 }
                 xi += 1;
             }
             let mut yi = 1usize;
             while (yi as f32) * step < total_h {
-                let py = total_h - yi as f32 * step;
-                if yi % 5 == 0 {
-                    let _ = writeln!(
-                        out,
-                        "{:.3} {:.3} {:.3} RG 0.65 w 0 {:.2} m {:.2} {:.2} l S",
-                        maj_r, maj_g, maj_b, py, total_w, py
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{:.3} {:.3} {:.3} RG 0.4 w 0 {:.2} m {:.2} {:.2} l S",
-                        min_r, min_g, min_b, py, total_w, py
-                    );
+                if yi % 5 != 0 {
+                    let py = total_h - yi as f32 * step;
+                    let _ = writeln!(out, "0 {:.2} m {:.2} {:.2} l", py, total_w, py);
+                    has_minor = true;
                 }
                 yi += 1;
             }
-            let _ = writeln!(out, "Q");
+            if has_minor {
+                out.push_str("S\n");
+            }
+
+            // Batch 2: all major lines under one RG/w + single S
+            let _ = writeln!(out, "{:.3} {:.3} {:.3} RG 0.65 w", maj_r, maj_g, maj_b);
+            let mut has_major = false;
+            let mut xi = 5usize;
+            while (xi as f32) * step < total_w {
+                let x = xi as f32 * step;
+                let _ = writeln!(out, "{:.2} 0 m {:.2} {:.2} l", x, x, total_h);
+                has_major = true;
+                xi += 5;
+            }
+            let mut yi = 5usize;
+            while (yi as f32) * step < total_h {
+                let py = total_h - yi as f32 * step;
+                let _ = writeln!(out, "0 {:.2} m {:.2} {:.2} l", py, total_w, py);
+                has_major = true;
+                yi += 5;
+            }
+            if has_major {
+                out.push_str("S\n");
+            }
+
+            out.push_str("Q\n");
         }
     }
 }
@@ -803,21 +909,31 @@ fn write_highlighters(
         return;
     }
 
-    let _ = writeln!(out, "q /CovHL gs 1 J 1 j");
+    out.push_str("q /CovHL gs 1 J 1 j\n");
+    let mut last_col: Option<[u8; 4]> = None;
+    let mut last_wq: Option<u32> = None;
     for stroke in &page.strokes {
         if stroke.tool != StrokeTool::Highlighter || stroke.points.is_empty() {
             continue;
         }
         let col = resolve_export_color(stroke.color, opts, dark_theme);
-        let (r, g, b) = rgb_f32(col);
-        let _ = writeln!(out, "{:.3} {:.3} {:.3} RG {:.2} w", r, g, b, stroke.base_width);
+        let wq = (stroke.base_width * 20.0).round() as u32;
+        if last_col != Some(col) {
+            let (r, g, b) = rgb_f32(col);
+            let _ = write!(out, "{:.3} {:.3} {:.3} RG ", r, g, b);
+            last_col = Some(col);
+        }
+        if last_wq != Some(wq) {
+            let _ = write!(out, "{:.2} w ", stroke.base_width);
+            last_wq = Some(wq);
+        }
         let (x0, y0) = to_pdf_xy(page, stroke.points[0].x, stroke.points[0].y);
-        let _ = writeln!(out, "{:.2} {:.2} m", x0, y0);
+        let _ = write!(out, "{:.2} {:.2} m", x0, y0);
         for pt in &stroke.points[1..] {
             let (px, py) = to_pdf_xy(page, pt.x, pt.y);
-            let _ = writeln!(out, "{:.2} {:.2} l", px, py);
+            let _ = write!(out, " {:.2} {:.2} l", px, py);
         }
-        let _ = writeln!(out, "S");
+        out.push_str(" S\n");
     }
 
     for shape in &page.shapes {
@@ -836,28 +952,25 @@ fn write_highlighters(
             );
         }
     }
-    let _ = writeln!(out, "Q");
+    out.push_str("Q\n");
 }
 
 fn write_invisible_ocr(out: &mut String, page: &PageState) {
     if !page.needs_invisible_ocr_layer || page.ocr_words.is_empty() {
         return;
     }
-    let _ = writeln!(out, "q BT 3 Tr");
+    out.push_str("q BT 3 Tr\n");
     for w in &page.ocr_words {
         if w.text.trim().is_empty() {
             continue;
         }
         let font_sz = w.font_size.unwrap_or((w.rect.h * 0.85).clamp(6.0, 28.0));
         let (px, py_bot) = to_pdf_xy(page, w.rect.x, w.rect.bottom());
-        let escaped = escape_pdf_literal(&w.text);
-        let _ = writeln!(
-            out,
-            "/CovSans {:.2} Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj",
-            font_sz, px, py_bot, escaped
-        );
+        let _ = write!(out, "/CovSans {:.2} Tf 1 0 0 1 {:.2} {:.2} Tm ", font_sz, px, py_bot);
+        write_pdf_literal(out, &w.text);
+        out.push_str(" Tj\n");
     }
-    let _ = writeln!(out, "ET Q");
+    out.push_str("ET Q\n");
 }
 
 fn is_winansi_safe(s: &str) -> bool {
@@ -870,22 +983,42 @@ fn is_winansi_safe(s: &str) -> bool {
     })
 }
 
-/// Encodes a premultiplied RGBA `Pixmap` as a FlateDecode-compressed opaque `DeviceRGB` Image XObject
-/// composited over `bg_rgba`.
-fn add_rgb_pixmap_xobject(pdf: &mut PdfDoc, pm: &Pixmap, bg_rgba: [u8; 4]) -> ObjectId {
+/// Encodes an owned premultiplied RGBA `Pixmap` as a FlateDecode-compressed opaque `DeviceRGB`
+/// Image XObject composited over `bg_rgba`, compacting RGBA -> RGB in-place with zero extra RAM.
+fn add_rgb_pixmap_xobject_owned(pdf: &mut PdfDoc, pm: Pixmap, bg_rgba: [u8; 4]) -> ObjectId {
     let w = pm.width();
     let h = pm.height();
+    let n = (w as usize) * (h as usize);
     let bg_r = bg_rgba[0] as u32;
     let bg_g = bg_rgba[1] as u32;
     let bg_b = bg_rgba[2] as u32;
-    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-    for px in pm.data().chunks_exact(4) {
-        let a = px[3] as u32;
-        let inv = 255 - a;
-        rgb.push(((px[0] as u32 + (bg_r * inv + 127) / 255).min(255)) as u8);
-        rgb.push(((px[1] as u32 + (bg_g * inv + 127) / 255).min(255)) as u8);
-        rgb.push(((px[2] as u32 + (bg_b * inv + 127) / 255).min(255)) as u8);
+    let mut buf = pm.take();
+    let mut src = 0usize;
+    let mut dst = 0usize;
+    let end = n * 4;
+    while src < end {
+        let r = buf[src];
+        let g = buf[src + 1];
+        let b = buf[src + 2];
+        let a = buf[src + 3];
+        if a == 255 {
+            buf[dst] = r;
+            buf[dst + 1] = g;
+            buf[dst + 2] = b;
+        } else if a == 0 {
+            buf[dst] = bg_rgba[0];
+            buf[dst + 1] = bg_rgba[1];
+            buf[dst + 2] = bg_rgba[2];
+        } else {
+            let inv = 255 - a as u32;
+            buf[dst] = ((r as u32 + (bg_r * inv + 127) / 255).min(255)) as u8;
+            buf[dst + 1] = ((g as u32 + (bg_g * inv + 127) / 255).min(255)) as u8;
+            buf[dst + 2] = ((b as u32 + (bg_b * inv + 127) / 255).min(255)) as u8;
+        }
+        src += 4;
+        dst += 3;
     }
+    buf.truncate(dst);
     let mut stream = Stream::new(
         dictionary! {
             "Type" => "XObject",
@@ -895,45 +1028,127 @@ fn add_rgb_pixmap_xobject(pdf: &mut PdfDoc, pm: &Pixmap, bg_rgba: [u8; 4]) -> Ob
             "ColorSpace" => "DeviceRGB",
             "BitsPerComponent" => 8i64,
         },
-        rgb,
+        buf,
     );
     let _ = stream.compress();
     pdf.add_object(stream)
 }
 
-/// Encodes a premultiplied RGBA `Pixmap` as a lossless FlateDecode `DeviceRGB` Image XObject
-/// with a separate FlateDecode `DeviceGray` `/SMask` so LaTeX equations & rich formatted text
-/// composite transparently over any paper or background lines at crisp 300 DPI.
-fn add_transparent_pixmap_xobject(pdf: &mut PdfDoc, pm: &Pixmap) -> ObjectId {
-    let w = pm.width();
-    let h = pm.height();
-    let n = (w * h) as usize;
-    let mut rgb = Vec::with_capacity(n * 3);
-    let mut alpha = Vec::with_capacity(n);
-    for px in pm.data().chunks_exact(4) {
-        let a = px[3];
-        alpha.push(a);
-        if a == 0 {
-            rgb.push(0);
-            rgb.push(0);
-            rgb.push(0);
-        } else if a == 255 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
-        } else {
-            let af = a as f32 / 255.0;
-            rgb.push(((px[0] as f32 / af).round().clamp(0.0, 255.0)) as u8);
-            rgb.push(((px[1] as f32 / af).round().clamp(0.0, 255.0)) as u8);
-            rgb.push(((px[2] as f32 / af).round().clamp(0.0, 255.0)) as u8);
+/// Finds the inclusive pixel bounding box `(min_x, min_y, max_x, max_y)` of all pixels with `alpha != 0`.
+fn find_alpha_bbox(data: &[u8], w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    let wu = w as usize;
+    let hu = h as usize;
+    let stride = wu * 4;
+
+    let mut min_y = hu;
+    for y in 0..hu {
+        let row = &data[y * stride..(y + 1) * stride];
+        if row.chunks_exact(4).any(|px| px[3] != 0) {
+            min_y = y;
+            break;
         }
     }
+    if min_y == hu {
+        return None;
+    }
+
+    let mut max_y = min_y;
+    for y in (min_y..hu).rev() {
+        let row = &data[y * stride..(y + 1) * stride];
+        if row.chunks_exact(4).any(|px| px[3] != 0) {
+            max_y = y;
+            break;
+        }
+    }
+
+    let mut min_x = wu;
+    let mut max_x = 0usize;
+    for y in min_y..=max_y {
+        let row = &data[y * stride..(y + 1) * stride];
+        let left_limit = min_x;
+        for x in 0..left_limit {
+            if row[x * 4 + 3] != 0 {
+                min_x = x;
+                if x > max_x {
+                    max_x = x;
+                }
+                break;
+            }
+        }
+        let right_start = max_x + 1;
+        if right_start < wu {
+            for x in (right_start..wu).rev() {
+                if row[x * 4 + 3] != 0 {
+                    max_x = x;
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    break;
+                }
+            }
+        }
+        if min_x == 0 && max_x + 1 == wu {
+            break;
+        }
+    }
+
+    if min_x > max_x {
+        return None;
+    }
+    Some((min_x as u32, min_y as u32, max_x as u32, max_y as u32))
+}
+
+/// Crops a premultiplied RGBA `Pixmap` to its tight non-zero-alpha bounding box (with 1px padding)
+/// and encodes it as a lossless FlateDecode `DeviceRGB` Image XObject + `DeviceGray` `/SMask` using
+/// a 256-entry fixed-point unpremultiply LUT and opaque fast path.
+/// Returns `Some((xobj_id, crop_x, crop_y, crop_w, crop_h))` or `None` if fully transparent.
+fn add_transparent_pixmap_xobject_cropped(
+    pdf: &mut PdfDoc,
+    pm: &Pixmap,
+) -> Option<(ObjectId, u32, u32, u32, u32)> {
+    let pw = pm.width();
+    let ph = pm.height();
+    let data = pm.data();
+    let (min_x, min_y, max_x, max_y) = find_alpha_bbox(data, pw, ph)?;
+
+    let cx0 = min_x.saturating_sub(1);
+    let cy0 = min_y.saturating_sub(1);
+    let cx1 = (max_x + 2).min(pw);
+    let cy1 = (max_y + 2).min(ph);
+    let cw = cx1 - cx0;
+    let ch = cy1 - cy0;
+    let n = (cw as usize) * (ch as usize);
+
+    let mut rgb = Vec::with_capacity(n * 3);
+    let mut alpha = Vec::with_capacity(n);
+    let stride = (pw as usize) * 4;
+    let row_bytes = (cw as usize) * 4;
+    let x_byte_off = (cx0 as usize) * 4;
+
+    for y in cy0..cy1 {
+        let start = (y as usize) * stride + x_byte_off;
+        for px in data[start..start + row_bytes].chunks_exact(4) {
+            let a = px[3];
+            alpha.push(a);
+            if a == 0 {
+                rgb.extend_from_slice(&[0, 0, 0]);
+            } else if a == 255 {
+                rgb.extend_from_slice(&px[..3]);
+            } else {
+                let scale = UNPREMUL_Q16[a as usize];
+                rgb.push((((px[0] as u32) * scale + 32768) >> 16).min(255) as u8);
+                rgb.push((((px[1] as u32) * scale + 32768) >> 16).min(255) as u8);
+                rgb.push((((px[2] as u32) * scale + 32768) >> 16).min(255) as u8);
+            }
+        }
+    }
+
     let mut smask_stream = Stream::new(
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Image",
-            "Width" => w as i64,
-            "Height" => h as i64,
+            "Width" => cw as i64,
+            "Height" => ch as i64,
             "ColorSpace" => "DeviceGray",
             "BitsPerComponent" => 8i64,
         },
@@ -946,8 +1161,8 @@ fn add_transparent_pixmap_xobject(pdf: &mut PdfDoc, pm: &Pixmap) -> ObjectId {
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Image",
-            "Width" => w as i64,
-            "Height" => h as i64,
+            "Width" => cw as i64,
+            "Height" => ch as i64,
             "ColorSpace" => "DeviceRGB",
             "BitsPerComponent" => 8i64,
             "SMask" => Object::Reference(smask_id),
@@ -955,7 +1170,8 @@ fn add_transparent_pixmap_xobject(pdf: &mut PdfDoc, pm: &Pixmap) -> ObjectId {
         rgb,
     );
     let _ = img_stream.compress();
-    pdf.add_object(img_stream)
+    let img_id = pdf.add_object(img_stream);
+    Some((img_id, cx0, cy0, cw, ch))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1064,27 +1280,36 @@ fn write_accepted_fields(
                             );
                             overflowed = did_ov;
                         }
-                        let xobj_id = add_transparent_pixmap_xobject(pdf, &pm);
-                        let name = format!("CovFld{fidx}");
-                        let (x0, y_top) = to_pdf_xy(page, field.rect.x, field.rect.y);
-                        let y_bot = y_top - field.rect.h;
-                        let _ = writeln!(
-                            out,
-                            "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /{} Do Q",
-                            field.rect.w, field.rect.h, x0, y_bot, name
-                        );
-                        xobj_entries.push((name, xobj_id));
+                        if let Some((xobj_id, cx0, cy0, cw, ch)) =
+                            add_transparent_pixmap_xobject_cropped(pdf, &pm)
+                        {
+                            let name = format!("CovFld{fidx}");
+                            let (x0, y_top) = to_pdf_xy(page, field.rect.x, field.rect.y);
+                            let inv_pw = field.rect.w / pw as f32;
+                            let inv_ph = field.rect.h / ph as f32;
+                            let sub_x0 = x0 + cx0 as f32 * inv_pw;
+                            let sub_w = cw as f32 * inv_pw;
+                            let sub_y_bot = y_top - (cy0 + ch) as f32 * inv_ph;
+                            let sub_h = ch as f32 * inv_ph;
+                            let _ = writeln!(
+                                out,
+                                "q {:.3} 0 0 {:.3} {:.3} {:.3} cm /{} Do Q",
+                                sub_w, sub_h, sub_x0, sub_y_bot, name
+                            );
+                            xobj_entries.push((name, xobj_id));
+                        }
                         // Invisible searchable text layer underneath so Ctrl+F / copy-paste still finds text
                         // (wrapped in `q ... Q` so `3 Tr` never leaks into subsequent visible text fields!)
                         let (tx, ty) = to_pdf_xy(page, field.rect.x + 2.0, field.rect.bottom() - 2.0);
-                        let _ = writeln!(
+                        let _ = write!(
                             out,
-                            "q BT 3 Tr /CovSans {:.2} Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET Q",
+                            "q BT 3 Tr /CovSans {:.2} Tf 1 0 0 1 {:.2} {:.2} Tm ",
                             base_pt.clamp(6.0, 14.0),
                             tx,
-                            ty,
-                            escape_pdf_literal(&field.value)
+                            ty
                         );
+                        write_pdf_literal(out, &field.value);
+                        out.push_str(" Tj ET Q\n");
                     }
                 } else {
                     // Standard plain ASCII/WinAnsi vector PDF text using EXACT FontAtlas metrics & wrapping
@@ -1144,16 +1369,11 @@ fn write_accepted_fields(
                             } else {
                                 100.0
                             };
-                            let _ = writeln!(
-                                out,
-                                "{:.1} Tz 1 0 0 1 {:.2} {:.2} Tm ({}) Tj",
-                                tz,
-                                px,
-                                py,
-                                escape_pdf_literal(line)
-                            );
+                            let _ = write!(out, "{:.1} Tz 1 0 0 1 {:.2} {:.2} Tm ", tz, px, py);
+                            write_pdf_literal(out, line);
+                            out.push_str(" Tj\n");
                         }
-                        let _ = writeln!(out, "100 Tz ET");
+                        out.push_str("100 Tz ET\n");
                     } else {
                         // Single-line text using exact FontAtlas metrics (matches screen 1:1!)
                         let fitted_pt = fit_font_size(
@@ -1165,43 +1385,48 @@ fn write_accepted_fields(
                         );
                         let full_w = measure_text_width(font_atlas, family, &field.value, fitted_pt);
                         overflowed = full_w > max_text_w + 0.5;
-                        let drawn_text: String = if overflowed {
-                            // Truncate only what genuinely overflows past `max_text_w` at `min_pt`
+                        let drawn_text: &str = if overflowed {
+                            // O(L) incremental truncation of only what genuinely overflows past `max_text_w`
+                            let size = fitted_pt.max(1.0);
+                            let font_opt = font_atlas.font(family);
+                            let fallback_char_w = 6.0 * (size / 7.0).max(1.0);
+                            let mut acc_w = 0.0_f32;
                             let mut end_b = 0usize;
+                            let mut first_end_b = 0usize;
                             for (bidx, ch) in field.value.char_indices() {
                                 let next_b = bidx + ch.len_utf8();
-                                if measure_text_width(
-                                    font_atlas,
-                                    family,
-                                    &field.value[..next_b],
-                                    fitted_pt,
-                                ) > max_text_w
-                                {
+                                if first_end_b == 0 {
+                                    first_end_b = next_b;
+                                }
+                                let adv = match font_opt {
+                                    Some(f) => f.metrics(ch, size).advance_width,
+                                    None => fallback_char_w,
+                                };
+                                acc_w += adv;
+                                if acc_w > max_text_w {
                                     break;
                                 }
                                 end_b = next_b;
                             }
                             if end_b == 0 {
-                                field.value.chars().take(1).collect()
+                                &field.value[..first_end_b]
                             } else {
-                                field.value[..end_b].to_string()
+                                &field.value[..end_b]
                             }
                         } else {
-                            field.value.clone()
+                            &field.value
                         };
                         let (ascent, _descent, _lh) = font_atlas.line_metrics(family, fitted_pt);
                         let baseline_y =
                             field.rect.bottom() - ((field.rect.h - ascent) * 0.42).max(1.5);
                         let (px, py) = to_pdf_xy(page, field.rect.x + pad_x, baseline_y);
-                        let _ = writeln!(
+                        let _ = write!(
                             out,
-                            "BT 0 Tr {} {:.2} Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
-                            pdf_font,
-                            fitted_pt,
-                            px,
-                            py,
-                            escape_pdf_literal(&drawn_text)
+                            "BT 0 Tr {} {:.2} Tf 1 0 0 1 {:.2} {:.2} Tm ",
+                            pdf_font, fitted_pt, px, py
                         );
+                        write_pdf_literal(out, drawn_text);
+                        out.push_str(" Tj ET\n");
                     }
                 }
 
@@ -1253,41 +1478,74 @@ fn write_pen_strokes(
     opts: &ExportOptions,
     dark_theme: &Theme,
 ) {
-    let _ = writeln!(out, "q 1 J 1 j");
+    if !page
+        .strokes
+        .iter()
+        .any(|s| s.tool == StrokeTool::Pen && !s.points.is_empty())
+    {
+        return;
+    }
+    out.push_str("q 1 J 1 j\n");
+    let mut last_col: Option<[u8; 4]> = None;
+    let mut last_wq: Option<u32> = None;
+
     for stroke in &page.strokes {
         if stroke.tool != StrokeTool::Pen || stroke.points.is_empty() {
             continue;
         }
         let col = resolve_export_color(stroke.color, opts, dark_theme);
-        let (r, g, b) = rgb_f32(col);
-        let _ = writeln!(out, "{:.3} {:.3} {:.3} RG {:.3} {:.3} {:.3} rg", r, g, b, r, g, b);
+        if last_col != Some(col) {
+            let (r, g, b) = rgb_f32(col);
+            let _ = writeln!(out, "{:.3} {:.3} {:.3} RG", r, g, b);
+            last_col = Some(col);
+        }
         if stroke.points.len() == 1 {
             let p = stroke.points[0];
-            let w = stroke.width_at(p, opts.pressure_gamma);
+            let w = stroke.width_at(p, opts.pressure_gamma).max(0.3);
+            let wq = (w * 20.0).round() as u32;
+            if last_wq != Some(wq) {
+                let _ = write!(out, "{:.2} w ", wq as f32 / 20.0);
+                last_wq = Some(wq);
+            }
             let (px, py) = to_pdf_xy(page, p.x, p.y);
-            let _ = writeln!(out, "{:.2} w {:.2} {:.2} m {:.2} {:.2} l S", w, px, py, px + 0.1, py);
+            let _ = writeln!(out, "{:.2} {:.2} m {:.2} {:.2} l S", px, py, px + 0.1, py);
             continue;
         }
-        for win in stroke.points.windows(2) {
-            let a = win[0];
-            let b = win[1];
-            let w = 0.5
-                * (stroke.width_at(a, opts.pressure_gamma)
-                    + stroke.width_at(b, opts.pressure_gamma));
-            let (ax, ay) = to_pdf_xy(page, a.x, a.y);
+
+        // Coalesce consecutive segments of equal quantized width (0.05 pt steps) into one `m l ... l S` subpath.
+        let mut active_wq: Option<u32> = None;
+        let mut prev_w = stroke.width_at(stroke.points[0], opts.pressure_gamma);
+        let (mut prev_x, mut prev_y) = to_pdf_xy(page, stroke.points[0].x, stroke.points[0].y);
+
+        for &b in &stroke.points[1..] {
+            let cur_w = stroke.width_at(b, opts.pressure_gamma);
+            let seg_w = (0.5 * (prev_w + cur_w)).max(0.3);
+            let wq = (seg_w * 20.0).round() as u32;
             let (bx, by) = to_pdf_xy(page, b.x, b.y);
-            let _ = writeln!(
-                out,
-                "{:.2} w {:.2} {:.2} m {:.2} {:.2} l S",
-                w.max(0.3),
-                ax,
-                ay,
-                bx,
-                by
-            );
+
+            if active_wq == Some(wq) {
+                let _ = write!(out, " {:.2} {:.2} l", bx, by);
+            } else {
+                if active_wq.is_some() {
+                    out.push_str(" S\n");
+                }
+                if last_wq != Some(wq) {
+                    let _ = write!(out, "{:.2} w ", wq as f32 / 20.0);
+                    last_wq = Some(wq);
+                }
+                let _ = write!(out, "{:.2} {:.2} m {:.2} {:.2} l", prev_x, prev_y, bx, by);
+                active_wq = Some(wq);
+            }
+
+            prev_w = cur_w;
+            prev_x = bx;
+            prev_y = by;
+        }
+        if active_wq.is_some() {
+            out.push_str(" S\n");
         }
     }
-    let _ = writeln!(out, "Q");
+    out.push_str("Q\n");
 }
 
 fn write_accepted_shapes(
@@ -1296,15 +1554,22 @@ fn write_accepted_shapes(
     opts: &ExportOptions,
     dark_theme: &Theme,
 ) {
-    let _ = writeln!(out, "q 1 J 1 j");
+    if !page
+        .shapes
+        .iter()
+        .any(|s| !s.proposed && !matches!(s.kind, ShapeKind::Highlight { .. }))
+    {
+        return;
+    }
+    out.push_str("q 1 J 1 j\n");
     for shape in &page.shapes {
         // CRITICAL INVARIANT (Spec §4 & §9): never bake unaccepted proposed shapes into exported PDF!
-        if shape.proposed {
+        if shape.proposed || matches!(shape.kind, ShapeKind::Highlight { .. }) {
             continue;
         }
         write_single_shape(out, page, shape, opts, dark_theme);
     }
-    let _ = writeln!(out, "Q");
+    out.push_str("Q\n");
 }
 
 fn write_single_shape(
@@ -1361,13 +1626,9 @@ fn write_single_shape(
                 if !lbl.is_empty() {
                     let mx = (ax + bx) * 0.5;
                     let my = (ay + by) * 0.5 + 4.0;
-                    let _ = writeln!(
-                        out,
-                        "BT /CovSans 9 Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
-                        mx,
-                        my,
-                        escape_pdf_literal(lbl)
-                    );
+                    let _ = write!(out, "BT /CovSans 9 Tf 1 0 0 1 {:.2} {:.2} Tm ", mx, my);
+                    write_pdf_literal(out, lbl);
+                    out.push_str(" Tj ET\n");
                 }
             }
         }
@@ -1388,16 +1649,17 @@ fn write_single_shape(
             }
             if let Some(lbl) = label {
                 if !lbl.is_empty() {
-                    let _ = writeln!(
+                    let _ = write!(
                         out,
-                        "{:.3} {:.3} {:.3} rg BT /CovSans 10 Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
+                        "{:.3} {:.3} {:.3} rg BT /CovSans 10 Tf 1 0 0 1 {:.2} {:.2} Tm ",
                         r,
                         g,
                         b,
                         x0 + 6.0,
-                        y_bot + rect.h * 0.5 - 3.5,
-                        escape_pdf_literal(lbl)
+                        y_bot + rect.h * 0.5 - 3.5
                     );
+                    write_pdf_literal(out, lbl);
+                    out.push_str(" Tj ET\n");
                 }
             }
         }
@@ -1423,20 +1685,21 @@ fn write_single_shape(
                 let (fr, fg, fb) = rgb_f32(resolve_export_color(*fc, opts, dark_theme));
                 let _ = writeln!(out, "{:.3} {:.3} {:.3} rg B", fr, fg, fb);
             } else {
-                let _ = writeln!(out, "S");
+                out.push_str("S\n");
             }
             if let Some(lbl) = label {
                 if !lbl.is_empty() {
-                    let _ = writeln!(
+                    let _ = write!(
                         out,
-                        "{:.3} {:.3} {:.3} rg BT /CovSans 10 Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
+                        "{:.3} {:.3} {:.3} rg BT /CovSans 10 Tf 1 0 0 1 {:.2} {:.2} Tm ",
                         r,
                         g,
                         b,
                         pcx - (lbl.len() as f32 * 2.6),
-                        pcy - 3.5,
-                        escape_pdf_literal(lbl)
+                        pcy - 3.5
                     );
+                    write_pdf_literal(out, lbl);
+                    out.push_str(" Tj ET\n");
                 }
             }
         }
@@ -1457,23 +1720,29 @@ fn write_single_shape(
             let step = grid_step.max(0.5);
 
             if opts.invert_dark {
-                let _ = writeln!(out, "q 0.30 0.34 0.40 RG 0.4 w");
+                out.push_str("q 0.30 0.34 0.40 RG 0.4 w\n");
             } else {
-                let _ = writeln!(out, "q 0.85 0.88 0.92 RG 0.4 w");
+                out.push_str("q 0.85 0.88 0.92 RG 0.4 w\n");
             }
+            let mut has_grid = false;
             let mut gx = (x_min / step).ceil() * step;
             while gx <= *x_max {
                 let px = x0 + ((gx - x_min) / xr) * rect.w;
-                let _ = writeln!(out, "{:.2} {:.2} m {:.2} {:.2} l S", px, y_bot, px, y_top);
+                let _ = writeln!(out, "{:.2} {:.2} m {:.2} {:.2} l", px, y_bot, px, y_top);
+                has_grid = true;
                 gx += step;
             }
             let mut gy = (y_min / step).ceil() * step;
             while gy <= *y_max {
                 let py = y_bot + ((gy - y_min) / yr) * rect.h;
-                let _ = writeln!(out, "{:.2} {:.2} m {:.2} {:.2} l S", x0, py, x0 + rect.w, py);
+                let _ = writeln!(out, "{:.2} {:.2} m {:.2} {:.2} l", x0, py, x0 + rect.w, py);
+                has_grid = true;
                 gy += step;
             }
-            let _ = writeln!(out, "Q");
+            if has_grid {
+                out.push_str("S\n");
+            }
+            out.push_str("Q\n");
 
             let ox = x0 + ((0.0 - x_min) / xr).clamp(0.0, 1.0) * rect.w;
             let oy = y_bot + ((0.0 - y_min) / yr).clamp(0.0, 1.0) * rect.h;
@@ -1490,28 +1759,30 @@ fn write_single_shape(
                 y_top
             );
             if let Some(xl) = x_label {
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "{:.3} {:.3} {:.3} rg BT /CovSans 9 Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
+                    "{:.3} {:.3} {:.3} rg BT /CovSans 9 Tf 1 0 0 1 {:.2} {:.2} Tm ",
                     r,
                     g,
                     b,
                     x0 + rect.w - 10.0,
-                    oy + 4.0,
-                    escape_pdf_literal(xl)
+                    oy + 4.0
                 );
+                write_pdf_literal(out, xl);
+                out.push_str(" Tj ET\n");
             }
             if let Some(yl) = y_label {
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "{:.3} {:.3} {:.3} rg BT /CovSans 9 Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
+                    "{:.3} {:.3} {:.3} rg BT /CovSans 9 Tf 1 0 0 1 {:.2} {:.2} Tm ",
                     r,
                     g,
                     b,
                     ox + 4.0,
-                    y_top - 10.0,
-                    escape_pdf_literal(yl)
+                    y_top - 10.0
                 );
+                write_pdf_literal(out, yl);
+                out.push_str(" Tj ET\n");
             }
         }
         ShapeKind::Highlight { .. } => {}
@@ -1528,18 +1799,18 @@ fn write_single_shape(
                     let _ = writeln!(out, "{:.2} {:.2} l", px, py);
                 }
                 if *closed {
-                    let _ = writeln!(out, "h");
+                    out.push_str("h\n");
                 }
                 if let Some(fc) = fill {
                     let (fr, fg, fb) = rgb_f32(resolve_export_color(*fc, opts, dark_theme));
                     let _ = writeln!(out, "{:.3} {:.3} {:.3} rg B", fr, fg, fb);
                 } else {
-                    let _ = writeln!(out, "S");
+                    out.push_str("S\n");
                 }
             }
         }
     }
-    let _ = writeln!(out, "Q");
+    out.push_str("Q\n");
 }
 
 fn write_placed_images_into_stream(
@@ -1561,7 +1832,7 @@ fn write_placed_images_into_stream(
         if opts.invert_dark {
             invert_pixmap_for_dark_theme(&mut pm, opts.dark_paper_bg, opts.dark_paper_fg);
         }
-        let img_id = add_rgb_pixmap_xobject(pdf, &pm, bg);
+        let img_id = add_rgb_pixmap_xobject_owned(pdf, pm, bg);
         let name = format!("CovImg{idx}");
         let (x0, y_top) = to_pdf_xy(page, pi.rect.x, pi.rect.y);
         let y_bot = y_top - pi.rect.h;
@@ -1578,8 +1849,8 @@ fn rgb_f32(c: [u8; 4]) -> (f32, f32, f32) {
     (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0)
 }
 
-fn escape_pdf_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
+fn write_pdf_literal(out: &mut String, s: &str) {
+    out.push('(');
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -1597,7 +1868,7 @@ fn escape_pdf_literal(s: &str) -> String {
             _ => out.push('?'),
         }
     }
-    out
+    out.push(')');
 }
 
 /// Appends all pages from `other_pdf` onto `base_pdf` and writes the merged PDF atomically to `dest`.

@@ -92,12 +92,52 @@ pub enum FontFamilyHint {
     Monospace,
 }
 
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if hb.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = hb.len() - n;
+    let mut i = 0;
+    while i <= last_start {
+        let b = hb[i];
+        if b == first || b == first_upper {
+            let mut j = 1;
+            while j < n && hb[i + j].to_ascii_lowercase() == needle_lower[j] {
+                j += 1;
+            }
+            if j == n {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 impl FontFamilyHint {
+    #[inline]
     pub fn from_pdf_font_name(name: &str) -> Self {
-        let low = name.to_ascii_lowercase();
-        if low.contains("mono") || low.contains("courier") || low.contains("consolas") || low.contains("code") {
+        if contains_ascii_ignore_case(name, b"mono")
+            || contains_ascii_ignore_case(name, b"courier")
+            || contains_ascii_ignore_case(name, b"consolas")
+            || contains_ascii_ignore_case(name, b"code")
+        {
             Self::Monospace
-        } else if low.contains("times") || low.contains("serif") || low.contains("garamond") || low.contains("georgia") || low.contains("cmr") || low.contains("pagella") {
+        } else if contains_ascii_ignore_case(name, b"times")
+            || contains_ascii_ignore_case(name, b"serif")
+            || contains_ascii_ignore_case(name, b"garamond")
+            || contains_ascii_ignore_case(name, b"georgia")
+            || contains_ascii_ignore_case(name, b"cmr")
+            || contains_ascii_ignore_case(name, b"pagella")
+        {
             Self::Serif
         } else {
             Self::Sans
@@ -237,6 +277,35 @@ pub struct ResolvedCharStyle {
     pub color: [u8; 4],
 }
 
+/// Zero-allocation borrowed view of resolved character formatting attributes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedCharStyleRef<'a> {
+    pub family: FontFamilyHint,
+    pub custom_family: Option<&'a str>,
+    pub size_pt: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub color: [u8; 4],
+}
+
+impl<'a> ResolvedCharStyleRef<'a> {
+    #[inline]
+    pub fn to_owned_style(self) -> ResolvedCharStyle {
+        ResolvedCharStyle {
+            family: self.family,
+            custom_family: self.custom_family.map(str::to_owned),
+            size_pt: self.size_pt,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
+            color: self.color,
+        }
+    }
+}
+
 /// Deterministic stable ID computed from `(page_index, quantized_bbox, field_type)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FieldId(pub String);
@@ -336,7 +405,89 @@ impl FillableField {
             || self.font_hint.as_ref().is_some_and(FontHint::has_rich_style)
     }
 
+    /// Zero-allocation borrowed resolution of effective character formatting at `char_idx`,
+    /// layering `style_spans` over `font_hint`.
+    #[inline]
+    pub fn style_at_char_ref(
+        &self,
+        char_idx: usize,
+        default_family: FontFamilyHint,
+        default_size_pt: f32,
+        default_color: [u8; 4],
+    ) -> ResolvedCharStyleRef<'_> {
+        let fh = self.font_hint.as_ref();
+        let mut family = fh.map(|h| h.family).unwrap_or(default_family);
+        let mut custom_family = fh.and_then(|h| h.custom_family.as_deref());
+        let mut size_pt = fh.map(|h| h.size_pt).unwrap_or(default_size_pt);
+        let mut bold = fh.is_some_and(|h| h.bold);
+        let mut italic = fh.is_some_and(|h| h.italic);
+        let mut underline = fh.is_some_and(|h| h.underline);
+        let mut strikethrough = fh.is_some_and(|h| h.strikethrough);
+        let mut color = fh.and_then(|h| h.color).unwrap_or(default_color);
+
+        if !self.style_spans.is_empty() {
+            let mut span_family_override: Option<&str> = None;
+            for span in &self.style_spans {
+                if char_idx >= span.start_char && char_idx < span.end_char {
+                    if let Some(fam) = span.font_family.as_deref() {
+                        span_family_override = Some(fam);
+                    }
+                    if let Some(sz) = span.size_pt {
+                        size_pt = sz.clamp(5.0, 72.0);
+                    }
+                    if let Some(b) = span.bold {
+                        bold = b;
+                    }
+                    if let Some(it) = span.italic {
+                        italic = it;
+                    }
+                    if let Some(u) = span.underline {
+                        underline = u;
+                    }
+                    if let Some(st) = span.strikethrough {
+                        strikethrough = st;
+                    }
+                    if let Some(c) = span.color {
+                        color = c;
+                    }
+                }
+            }
+            if let Some(fam) = span_family_override {
+                match fam {
+                    "Sans" => {
+                        family = FontFamilyHint::Sans;
+                        custom_family = None;
+                    }
+                    "Serif" => {
+                        family = FontFamilyHint::Serif;
+                        custom_family = None;
+                    }
+                    "Monospace" => {
+                        family = FontFamilyHint::Monospace;
+                        custom_family = None;
+                    }
+                    other => {
+                        family = FontFamilyHint::from_pdf_font_name(other);
+                        custom_family = Some(other);
+                    }
+                }
+            }
+        }
+
+        ResolvedCharStyleRef {
+            family,
+            custom_family,
+            size_pt,
+            bold,
+            italic,
+            underline,
+            strikethrough,
+            color,
+        }
+    }
+
     /// Resolves effective character formatting at `char_idx`, layering `style_spans` over `font_hint`.
+    #[inline]
     pub fn style_at_char(
         &self,
         char_idx: usize,
@@ -344,60 +495,8 @@ impl FillableField {
         default_size_pt: f32,
         default_color: [u8; 4],
     ) -> ResolvedCharStyle {
-        let fh = self.font_hint.as_ref();
-        let mut out = ResolvedCharStyle {
-            family: fh.map(|h| h.family).unwrap_or(default_family),
-            custom_family: fh.and_then(|h| h.custom_family.clone()),
-            size_pt: fh.map(|h| h.size_pt).unwrap_or(default_size_pt),
-            bold: fh.is_some_and(|h| h.bold),
-            italic: fh.is_some_and(|h| h.italic),
-            underline: fh.is_some_and(|h| h.underline),
-            strikethrough: fh.is_some_and(|h| h.strikethrough),
-            color: fh.and_then(|h| h.color).unwrap_or(default_color),
-        };
-        for span in &self.style_spans {
-            if char_idx >= span.start_char && char_idx < span.end_char {
-                if let Some(fam) = &span.font_family {
-                    match fam.as_str() {
-                        "Sans" => {
-                            out.family = FontFamilyHint::Sans;
-                            out.custom_family = None;
-                        }
-                        "Serif" => {
-                            out.family = FontFamilyHint::Serif;
-                            out.custom_family = None;
-                        }
-                        "Monospace" => {
-                            out.family = FontFamilyHint::Monospace;
-                            out.custom_family = None;
-                        }
-                        other => {
-                            out.family = FontFamilyHint::from_pdf_font_name(other);
-                            out.custom_family = Some(other.to_string());
-                        }
-                    }
-                }
-                if let Some(sz) = span.size_pt {
-                    out.size_pt = sz.clamp(5.0, 72.0);
-                }
-                if let Some(b) = span.bold {
-                    out.bold = b;
-                }
-                if let Some(it) = span.italic {
-                    out.italic = it;
-                }
-                if let Some(u) = span.underline {
-                    out.underline = u;
-                }
-                if let Some(st) = span.strikethrough {
-                    out.strikethrough = st;
-                }
-                if let Some(c) = span.color {
-                    out.color = c;
-                }
-            }
-        }
-        out
+        self.style_at_char_ref(char_idx, default_family, default_size_pt, default_color)
+            .to_owned_style()
     }
 
     /// Applies `patch` to the character range `[lo, hi)` cleanly, splitting any overlapping spans.
@@ -572,6 +671,7 @@ impl FillableField {
     }
 
     /// Returns true if this field should render LaTeX math equations when not being actively edited.
+    #[inline]
     pub fn has_math_content(&self) -> bool {
         if self.is_math {
             return true;
@@ -580,9 +680,22 @@ impl FillableField {
         if v.is_empty() {
             return false;
         }
-        let dollar_count = v.chars().filter(|&c| c == '$').count();
-        dollar_count >= 2
-            || v.contains("\\frac")
+        let mut dollars = 0u32;
+        let mut has_backslash = false;
+        for &b in v.as_bytes() {
+            if b == b'$' {
+                dollars += 1;
+                if dollars >= 2 {
+                    return true;
+                }
+            } else if b == b'\\' {
+                has_backslash = true;
+            }
+        }
+        if !has_backslash {
+            return false;
+        }
+        v.contains("\\frac")
             || v.contains("\\sqrt")
             || v.contains("\\sum")
             || v.contains("\\int")

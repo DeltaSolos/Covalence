@@ -116,7 +116,7 @@ fn main() -> ExitCode {
                 let digital = pdf_engine.extract_digital(orig_page_index).ok();
                 let need_raster = digital
                     .as_ref()
-                    .map_or(true, |d| d.chars.len() < 8 || d.paths.is_empty() || d.has_large_image);
+                    .map_or(true, |d| d.chars.len() < 8 || d.has_large_image);
                 let rendered = if need_raster {
                     pdf_engine.render_page(orig_page_index, 150.0).ok()
                 } else {

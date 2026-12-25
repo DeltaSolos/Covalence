@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use crate::app::config::{AppConfig, ExpressKeyAction, ThemeMode};
 use crate::app::stamps::{StampIcon, StampTemplate};
@@ -574,6 +576,7 @@ pub struct AppController {
     pub hover_page_index: usize,
     pub hover_page_pos: Option<Point>,
     pub hover_screen_pos: Option<Point>,
+    last_hover_sig: (usize, u8, Option<usize>),
     pub stylus_eraser_active: bool,
     /// True while stylus primary barrel button or Pan tool camera-drag is active.
     pub pan_grab_active: bool,
@@ -700,6 +703,7 @@ impl AppController {
             hover_page_index: 0,
             hover_page_pos: None,
             hover_screen_pos: None,
+            last_hover_sig: (usize::MAX, 0, None),
             stylus_eraser_active: false,
             pan_grab_active: false,
             shape_snap_active: false,
@@ -872,17 +876,10 @@ impl AppController {
             .get_mut(self.page_index)
             .and_then(|p| p.find_field_mut(fid))
         {
-            let chars: Vec<char> = f.value.chars().collect();
-            let lo_c = lo.min(chars.len());
-            let hi_c = hi.min(chars.len());
-            if lo_c < hi_c {
-                let mut next = String::with_capacity(f.value.len());
-                for (i, ch) in chars.into_iter().enumerate() {
-                    if i < lo_c || i >= hi_c {
-                        next.push(ch);
-                    }
-                }
-                f.value = next;
+            let (b0, lo_c) = char_to_byte_and_clamped(&f.value, lo);
+            let (b1, hi_c) = char_to_byte_and_clamped(&f.value, hi);
+            if lo_c < hi_c && b0 < b1 {
+                f.value.drain(b0..b1);
                 f.user_modified = true;
                 self.insert_cursor = lo_c;
                 doc.dirty = true;
@@ -3152,18 +3149,20 @@ impl AppController {
                                 doc.bump_revision();
                             }
                         } else {
-                            let chars: Vec<char> = f.value.chars().collect();
-                            let pos = self.insert_cursor.min(chars.len());
-                            if pos > 0 {
-                                let mut next = String::with_capacity(f.value.len());
-                                for (i, ch) in chars.into_iter().enumerate() {
-                                    if i != pos - 1 {
-                                        next.push(ch);
-                                    }
+                            let mut prev_byte = None;
+                            let mut count = 0usize;
+                            for (b, _) in f.value.char_indices() {
+                                if count < self.insert_cursor {
+                                    prev_byte = Some((count, b));
+                                } else {
+                                    break;
                                 }
-                                f.value = next;
+                                count += 1;
+                            }
+                            if let Some((new_pos, b)) = prev_byte {
+                                f.value.remove(b);
                                 f.user_modified = true;
-                                self.insert_cursor = pos - 1;
+                                self.insert_cursor = new_pos;
                                 doc.dirty = true;
                                 doc.bump_revision();
                             }
@@ -3188,15 +3187,8 @@ impl AppController {
                             doc.bump_revision();
                         }
                     } else {
-                        let chars: Vec<char> = f.value.chars().collect();
-                        if self.insert_cursor < chars.len() {
-                            let mut next = String::with_capacity(f.value.len());
-                            for (i, ch) in chars.into_iter().enumerate() {
-                                if i != self.insert_cursor {
-                                    next.push(ch);
-                                }
-                            }
-                            f.value = next;
+                        if let Some((b, _)) = f.value.char_indices().nth(self.insert_cursor) {
+                            f.value.remove(b);
                             f.user_modified = true;
                             doc.dirty = true;
                             doc.bump_revision();
@@ -3303,10 +3295,16 @@ impl AppController {
         if let Some(page) = doc.pages.get_mut(self.page_index) {
             let page_right_limit = page.effective_base_width() + page.margins.right - 12.0;
             if let Some(f) = page.find_field_mut(fid) {
-                let mut chars: Vec<char> = f.value.chars().collect();
-                let pos = self.insert_cursor.min(chars.len());
-                chars.insert(pos, ch);
-                f.value = chars.into_iter().collect();
+                let mut pos = 0usize;
+                let mut byte_idx = f.value.len();
+                for (b, _) in f.value.char_indices() {
+                    if pos == self.insert_cursor {
+                        byte_idx = b;
+                        break;
+                    }
+                    pos += 1;
+                }
+                f.value.insert(byte_idx, ch);
                 f.user_modified = true;
                 self.insert_cursor = pos + 1;
 
@@ -5350,7 +5348,66 @@ impl AppController {
         }
 
         if !left_down {
-            return AppCommand::Redraw;
+            // Avoid 125-1000 Hz idle redraws when moving the mouse over empty PDF area!
+            // Redraw only if hover target (margin handle or interactive field) changed or
+            // an interactive modal/overlay/stamp preview is active.
+            if self.active_stamp.is_some()
+                || self.settings_open
+                || self.help_open
+                || self.copen_open
+                || self.color_picker_open
+                || self.pages_open
+                || self.stamps_open
+                || self.toc_open
+                || self.close_confirm_open
+                || self.bookmark_editor_open
+                || self.stamp_editor_open
+                || self.search_input_active
+                || self.mode == AppMode::Command
+            {
+                return AppCommand::Redraw;
+            }
+            let hp = self.hover_page_index;
+            let (hovered_edge, hovered_field) = if let Some(pg) = doc.pages.get(hp) {
+                let tr = pg.total_rect();
+                let thresh = 30.0 / self.zoom.max(0.25);
+                let edge = if (page_pos.y - tr.y).abs() < thresh
+                    && page_pos.x >= tr.x - thresh
+                    && page_pos.x <= tr.right() + thresh
+                {
+                    1u8
+                } else if (page_pos.x - tr.right()).abs() < thresh
+                    && page_pos.y >= tr.y - thresh
+                    && page_pos.y <= tr.bottom() + thresh
+                {
+                    2u8
+                } else if (page_pos.y - tr.bottom()).abs() < thresh
+                    && page_pos.x >= tr.x - thresh
+                    && page_pos.x <= tr.right() + thresh
+                {
+                    3u8
+                } else if (page_pos.x - tr.x).abs() < thresh
+                    && page_pos.y >= tr.y - thresh
+                    && page_pos.y <= tr.bottom() + thresh
+                {
+                    4u8
+                } else {
+                    0u8
+                };
+                let field_idx = pg
+                    .fields
+                    .iter()
+                    .position(|f| !f.deleted && f.rect.contains_point(page_pos));
+                (edge, field_idx)
+            } else {
+                (0u8, None)
+            };
+            let next_sig = (hp, hovered_edge, hovered_field);
+            if next_sig != self.last_hover_sig {
+                self.last_hover_sig = next_sig;
+                return AppCommand::Redraw;
+            }
+            return AppCommand::None;
         }
 
         if let Some(stroke) = &mut self.active_stroke {
@@ -6330,28 +6387,52 @@ impl AppController {
     }
 
     pub fn run_search(&mut self, doc: &Document) {
+        const MAX_SEARCH_HITS: usize = 2000;
+        // Find Bar dropdown displays only top results; avoid allocating thousands of unused
+        // snippet `String`s on every keystroke while still returning all hit rects for highlights.
+        const EAGER_SNIPPET_LIMIT: usize = 32;
         self.search_hits.clear();
-        let q = self.search_query.trim().to_ascii_lowercase();
-        if q.is_empty() {
+        let q_trimmed = self.search_query.trim();
+        if q_trimmed.is_empty() {
             return;
         }
-        for (pidx, pg) in doc.pages.iter().enumerate() {
-            for f in pg.active_fields() {
+        // Lowercase query once on stack for typical queries (<=128 bytes), falling back to heap
+        let mut stack_q = [0u8; 128];
+        let heap_q: String;
+        let q_bytes: &[u8] = if q_trimmed.len() <= stack_q.len() {
+            for (dst, &b) in stack_q.iter_mut().zip(q_trimmed.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            &stack_q[..q_trimmed.len()]
+        } else {
+            heap_q = q_trimmed.to_ascii_lowercase();
+            heap_q.as_bytes()
+        };
+
+        'pages: for (pidx, pg) in doc.pages.iter().enumerate() {
+            for f in &pg.fields {
+                if f.deleted {
+                    continue;
+                }
                 let hit = f
                     .label
                     .as_deref()
-                    .map_or(false, |s| s.to_ascii_lowercase().contains(&q))
+                    .is_some_and(|s| contains_ascii_icase(s, q_bytes))
                     || f.prompt
                         .as_deref()
-                        .map_or(false, |s| s.to_ascii_lowercase().contains(&q))
-                    || f.value.to_ascii_lowercase().contains(&q);
+                        .is_some_and(|s| contains_ascii_icase(s, q_bytes))
+                    || contains_ascii_icase(&f.value, q_bytes);
                 if hit {
-                    let snippet = if !f.value.is_empty() {
-                        f.value.clone()
-                    } else if let Some(lbl) = &f.label {
-                        lbl.clone()
+                    let snippet = if self.search_hits.len() < EAGER_SNIPPET_LIMIT {
+                        if !f.value.is_empty() {
+                            f.value.clone()
+                        } else if let Some(lbl) = &f.label {
+                            lbl.clone()
+                        } else {
+                            f.prompt.clone().unwrap_or_else(|| "Field".to_string())
+                        }
                     } else {
-                        f.prompt.clone().unwrap_or_else(|| "Field".to_string())
+                        String::new()
                     };
                     self.search_hits.push(SearchHit {
                         page_index: pidx,
@@ -6359,24 +6440,40 @@ impl AppController {
                         field_id: Some(f.id.clone()),
                         snippet,
                     });
+                    if self.search_hits.len() >= MAX_SEARCH_HITS {
+                        break 'pages;
+                    }
                 }
             }
-            for (wi, w) in pg.ocr_words.iter().enumerate() {
-                if w.text.to_ascii_lowercase().contains(&q) {
-                    // Build clean surrounding context snippet (2 words before + match + 3 words after)
-                    let lo = wi.saturating_sub(2);
-                    let hi = (wi + 4).min(pg.ocr_words.len());
-                    let snippet = pg.ocr_words[lo..hi]
-                        .iter()
-                        .map(|x| x.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ");
+            let words = &pg.ocr_words;
+            for (wi, w) in words.iter().enumerate() {
+                if contains_ascii_icase(&w.text, q_bytes) {
+                    // Build surrounding context snippet directly without intermediate `Vec<&str>`
+                    // for the visible dropdown hits; keep remaining hits zero-alloc.
+                    let snippet = if self.search_hits.len() < EAGER_SNIPPET_LIMIT {
+                        let lo = wi.saturating_sub(2);
+                        let hi = (wi + 4).min(words.len());
+                        let cap: usize = words[lo..hi].iter().map(|x| x.text.len() + 1).sum();
+                        let mut s = String::with_capacity(cap);
+                        for (k, x) in words[lo..hi].iter().enumerate() {
+                            if k > 0 {
+                                s.push(' ');
+                            }
+                            s.push_str(&x.text);
+                        }
+                        s
+                    } else {
+                        String::new()
+                    };
                     self.search_hits.push(SearchHit {
                         page_index: pidx,
                         rect: w.rect,
                         field_id: None,
                         snippet,
                     });
+                    if self.search_hits.len() >= MAX_SEARCH_HITS {
+                        break 'pages;
+                    }
                 }
             }
         }
@@ -6843,40 +6940,87 @@ fn move_cursor_vertical_line(text: &str, cursor: usize, dir: i32) -> usize {
     (start + col).min(end).min(len.saturating_sub(1))
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be pre-lowercased).
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if hb.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let is_alpha = first.is_ascii_lowercase();
+    if nlen == 1 {
+        return if is_alpha {
+            hb.iter().any(|&b| (b | 0x20) == first)
+        } else {
+            hb.contains(&first)
+        };
+    }
+    let rest = &needle_lower[1..];
+    let limit = hb.len() - nlen;
+    if is_alpha {
+        for i in 0..=limit {
+            if (hb[i] | 0x20) == first && hb[i + 1..i + nlen].eq_ignore_ascii_case(rest) {
+                return true;
+            }
+        }
+    } else {
+        for i in 0..=limit {
+            if hb[i] == first && hb[i + 1..i + nlen].eq_ignore_ascii_case(rest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Maps a char index into `(byte_offset, clamped_char_index)` in a single pass with zero allocations.
+#[inline]
+fn char_to_byte_and_clamped(s: &str, char_idx: usize) -> (usize, usize) {
+    let mut count = 0usize;
+    for (b, _) in s.char_indices() {
+        if count == char_idx {
+            return (b, count);
+        }
+        count += 1;
+    }
+    (s.len(), count)
+}
+
 fn delete_prev_word(text: &mut String, cursor: &mut usize) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let pos = (*cursor).min(chars.len());
+    let (b_end, pos) = char_to_byte_and_clamped(text, *cursor);
     let new_pos = prev_word_boundary(text, pos);
     if new_pos >= pos {
         return false;
     }
-    let mut next = String::with_capacity(text.len());
-    for (i, ch) in chars.into_iter().enumerate() {
-        if i < new_pos || i >= pos {
-            next.push(ch);
-        }
-    }
-    *text = next;
+    let (b_start, _) = char_to_byte_and_clamped(text, new_pos);
+    text.drain(b_start..b_end);
     *cursor = new_pos;
     true
 }
 
 /// Deletes the entire word after `cursor` (`Ctrl+Delete`). Returns true if text changed.
 fn delete_next_word(text: &mut String, cursor: usize) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let pos = cursor.min(chars.len());
+    let (b_start, pos) = char_to_byte_and_clamped(text, cursor);
     let end = next_word_boundary(text, pos);
     if end <= pos {
         return false;
     }
-    let mut next = String::with_capacity(text.len());
-    for (i, ch) in chars.into_iter().enumerate() {
-        if i < pos || i >= end {
-            next.push(ch);
-        }
-    }
-    *text = next;
+    let (b_end, _) = char_to_byte_and_clamped(text, end);
+    text.drain(b_start..b_end);
     true
+}
+
+struct TextSelLineCache {
+    pdf_path: PathBuf,
+    page_index: usize,
+    revision: u64,
+    word_count: usize,
+    lines: Vec<(f32, f32, Vec<usize>)>,
 }
 
 /// Computes browser-style reading-order text selection over `page.ocr_words` between `anchor` and `head`.
@@ -6898,46 +7042,65 @@ pub fn compute_text_selection(
         return (Vec::new(), String::new());
     }
 
-    // Group words into visual lines (sorted top-to-bottom, left-to-right within each line)
-    let mut indexed: Vec<usize> = (0..page.ocr_words.len()).collect();
-    indexed.sort_by(|&a, &b| {
-        let ra = page.ocr_words[a].rect;
-        let rb = page.ocr_words[b].rect;
-        ra.center()
-            .y
-            .partial_cmp(&rb.center().y)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                ra.x.partial_cmp(&rb.x)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+    static LINE_CACHE: OnceLock<Mutex<Option<TextSelLineCache>>> = OnceLock::new();
+    let cache_mutex = LINE_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let cache_hit = guard.as_ref().is_some_and(|c| {
+        c.page_index == page_index
+            && c.revision == doc.revision
+            && c.word_count == page.ocr_words.len()
+            && c.pdf_path == doc.pdf_path
     });
-
-    let mut lines: Vec<(f32, f32, Vec<usize>)> = Vec::new(); // (min_y, max_y, word_indices)
-    for idx in indexed {
-        let r = page.ocr_words[idx].rect;
-        let cy = r.center().y;
-        let tol = (r.h * 0.65).clamp(5.0, 14.0);
-        if let Some(last) = lines.last_mut() {
-            let line_mid = (last.0 + last.1) * 0.5;
-            if (cy - line_mid).abs() <= tol || (r.y < last.1 && r.bottom() > last.0) {
-                last.0 = last.0.min(r.y);
-                last.1 = last.1.max(r.bottom());
-                last.2.push(idx);
-                continue;
-            }
-        }
-        lines.push((r.y, r.bottom(), vec![idx]));
-    }
-    for (_, _, words) in &mut lines {
-        words.sort_by(|&a, &b| {
-            page.ocr_words[a]
-                .rect
-                .x
-                .partial_cmp(&page.ocr_words[b].rect.x)
+    if !cache_hit {
+        // Group words into visual lines (sorted top-to-bottom, left-to-right within each line)
+        let mut indexed: Vec<usize> = (0..page.ocr_words.len()).collect();
+        indexed.sort_by(|&a, &b| {
+            let ra = page.ocr_words[a].rect;
+            let rb = page.ocr_words[b].rect;
+            ra.center()
+                .y
+                .partial_cmp(&rb.center().y)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    ra.x.partial_cmp(&rb.x)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        let mut lines: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+        for idx in indexed {
+            let r = page.ocr_words[idx].rect;
+            let cy = r.center().y;
+            let tol = (r.h * 0.65).clamp(5.0, 14.0);
+            if let Some(last) = lines.last_mut() {
+                let line_mid = (last.0 + last.1) * 0.5;
+                if (cy - line_mid).abs() <= tol || (r.y < last.1 && r.bottom() > last.0) {
+                    last.0 = last.0.min(r.y);
+                    last.1 = last.1.max(r.bottom());
+                    last.2.push(idx);
+                    continue;
+                }
+            }
+            lines.push((r.y, r.bottom(), vec![idx]));
+        }
+        for (_, _, words) in &mut lines {
+            words.sort_by(|&a, &b| {
+                page.ocr_words[a]
+                    .rect
+                    .x
+                    .partial_cmp(&page.ocr_words[b].rect.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        *guard = Some(TextSelLineCache {
+            pdf_path: doc.pdf_path.clone(),
+            page_index,
+            revision: doc.revision,
+            word_count: page.ocr_words.len(),
+            lines,
         });
     }
+    let lines = &guard.as_ref().unwrap().lines;
 
     // Map a page point to its nearest visual line & x coordinate
     let locate = |pt: Point| -> (usize, f32) {
@@ -6971,11 +7134,11 @@ pub fn compute_text_selection(
     // Only select if drag actually spans near text lines (avoid grabbing text far away when dragging blank margin)
     let drag_rect = Rect::from_points(anchor, head).inflate(10.0);
     let mut rects = Vec::new();
-    let mut out_lines: Vec<String> = Vec::new();
+    let mut out_text = String::new();
 
     for li in start_line..=end_line {
         let (_, _, ref w_indices) = lines[li];
-        let mut line_words: Vec<String> = Vec::new();
+        let mut line_has_word = false;
         for &wi in w_indices {
             let w = &page.ocr_words[wi];
             let r = w.rect;
@@ -6990,33 +7153,47 @@ pub fn compute_text_selection(
                 true
             };
             if selected {
-                // Trim start/end word proportionally if dragging mid-word on start or end boundary
-                let chars: Vec<char> = w.text.chars().collect();
-                let n = chars.len().max(1);
-                let mut c0 = 0usize;
-                let mut c1 = n;
-                if li == start_line && start_x > r.x + 2.0 && start_x < r.right() - 2.0 && r.w > 1.0 {
-                    c0 = (((start_x - r.x) / r.w) * n as f32).floor().clamp(0.0, (n - 1) as f32)
-                        as usize;
-                }
-                if li == end_line && end_x > r.x + 2.0 && end_x < r.right() - 2.0 && r.w > 1.0 {
-                    c1 = (((end_x - r.x) / r.w) * n as f32).ceil().clamp((c0 + 1) as f32, n as f32)
-                        as usize;
-                }
-                if c0 < c1 {
+                let trim_left = li == start_line && start_x > r.x + 2.0 && start_x < r.right() - 2.0 && r.w > 1.0;
+                let trim_right = li == end_line && end_x > r.x + 2.0 && end_x < r.right() - 2.0 && r.w > 1.0;
+                let slice: &str = if !trim_left && !trim_right {
+                    rects.push(r);
+                    &w.text
+                } else {
+                    let n = w.text.chars().count().max(1);
+                    let c0 = if trim_left {
+                        (((start_x - r.x) / r.w) * n as f32).floor().clamp(0.0, (n - 1) as f32) as usize
+                    } else {
+                        0
+                    };
+                    let c1 = if trim_right {
+                        (((end_x - r.x) / r.w) * n as f32).ceil().clamp((c0 + 1) as f32, n as f32) as usize
+                    } else {
+                        n
+                    };
+                    if c0 >= c1 {
+                        continue;
+                    }
                     let rx0 = r.x + r.w * (c0 as f32 / n as f32);
                     let rx1 = r.x + r.w * (c1 as f32 / n as f32);
                     rects.push(Rect::from_ltrb(rx0, r.y, rx1, r.bottom()));
-                    line_words.push(chars[c0..c1].iter().collect());
+                    let (b0, _) = char_to_byte_and_clamped(&w.text, c0);
+                    let (b1, _) = char_to_byte_and_clamped(&w.text, c1);
+                    &w.text[b0..b1]
+                };
+                if !line_has_word {
+                    if !out_text.is_empty() {
+                        out_text.push('\n');
+                    }
+                    line_has_word = true;
+                } else {
+                    out_text.push(' ');
                 }
+                out_text.push_str(slice);
             }
-        }
-        if !line_words.is_empty() {
-            out_lines.push(line_words.join(" "));
         }
     }
 
-    (rects, out_lines.join("\n"))
+    (rects, out_text)
 }
 
 /// Parses `:new-page [HxW] [guide]` arguments (Spec §8).
@@ -7213,70 +7390,121 @@ pub fn place_snip_right_with_answer_box(
     Some(answer_id)
 }
 
+struct CachedPdfEntry {
+    fname: String,
+    low: String,
+    stem_low: String,
+    path: PathBuf,
+}
+
+struct SiblingPdfCache {
+    dir: PathBuf,
+    mtime: SystemTime,
+    entries: Vec<CachedPdfEntry>,
+}
+
 /// Lists `.pdf` files in the same folder as `current_pdf` matching `query` (exact -> prefix ->
 /// substring -> ordered fuzzy subsequence), sorted with best matches first.
 pub fn list_sibling_pdfs(current_pdf: &std::path::Path, query: &str) -> Vec<(String, PathBuf)> {
     let Some(dir) = current_pdf.parent() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
+    let dir_mtime = dir.metadata().ok().and_then(|m| m.modified().ok());
     let cur_name = current_pdf
         .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
     let q = query.trim().to_ascii_lowercase();
 
-    let mut scored: Vec<(u8, bool, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if !ext.eq_ignore_ascii_case("pdf") {
-            continue;
-        }
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if fname.starts_with('.') {
-            continue;
-        }
-        let low = fname.to_ascii_lowercase();
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+    static SIBLING_CACHE: OnceLock<Mutex<Option<SiblingPdfCache>>> = OnceLock::new();
+    let cache_mutex = SIBLING_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
+    let use_cached = dir_mtime.is_some()
+        && guard
+            .as_ref()
+            .is_some_and(|c| c.dir == dir && Some(c.mtime) == dir_mtime);
+
+    let fallback_entries: Vec<CachedPdfEntry>;
+    let entries_slice: &[CachedPdfEntry] = if use_cached {
+        &guard.as_ref().unwrap().entries
+    } else {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut fresh = Vec::new();
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("pdf") {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.') {
+                continue;
+            }
+            let low = fname.to_ascii_lowercase();
+            let stem_low = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            fresh.push(CachedPdfEntry {
+                fname: fname.to_string(),
+                low,
+                stem_low,
+                path,
+            });
+        }
+        if let Some(mtime) = dir_mtime {
+            *guard = Some(SiblingPdfCache {
+                dir: dir.to_path_buf(),
+                mtime,
+                entries: fresh,
+            });
+            &guard.as_ref().unwrap().entries
+        } else {
+            fallback_entries = fresh;
+            &fallback_entries
+        }
+    };
+
+    let mut scored: Vec<(u8, bool, usize)> = Vec::new();
+    for (idx, e) in entries_slice.iter().enumerate() {
         let tier = if q.is_empty() {
             0
-        } else if low == q || stem == q {
+        } else if e.low == q || e.stem_low == q {
             0
-        } else if low.starts_with(&q) || stem.starts_with(&q) {
+        } else if e.low.starts_with(&q) || e.stem_low.starts_with(&q) {
             1
-        } else if low.contains(&q) {
+        } else if e.low.contains(&q) {
             2
-        } else if is_fuzzy_subseq(&q, &low) {
+        } else if is_fuzzy_subseq(&q, &e.low) {
             3
         } else {
             continue;
         };
-        let is_current = fname == cur_name;
-        scored.push((tier, is_current, fname.to_string(), path));
+        let is_current = e.fname == cur_name;
+        scored.push((tier, is_current, idx));
     }
     scored.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase()))
+            .then_with(|| entries_slice[a.2].low.cmp(&entries_slice[b.2].low))
     });
     scored
         .into_iter()
-        .map(|(_, _, fname, path)| (fname, path))
+        .map(|(_, _, idx)| {
+            let e = &entries_slice[idx];
+            (e.fname.clone(), e.path.clone())
+        })
         .collect()
 }
 
