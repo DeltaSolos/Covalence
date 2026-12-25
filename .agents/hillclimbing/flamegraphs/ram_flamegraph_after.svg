@@ -1,0 +1,99 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1400" height="172" viewBox="0 0 1400 172" xmlns="http://www.w3.org/2000/svg">
+<style type="text/css">
+  .bg { fill: #181825; }
+  .title { fill: #cdd6f4; font-family: monospace; font-size: 16px; font-weight: bold; }
+  .subtitle { fill: #a6adc8; font-family: monospace; font-size: 11px; }
+  .func_g:hover { stroke: #ffffff; stroke-width: 1; cursor: pointer; }
+  .label { fill: #11111b; font-family: monospace; font-size: 11px; pointer-events: none; }
+</style>
+<rect class="bg" x="0" y="0" width="1400" height="172"/>
+<text class="title" x="12" y="24">Covalence Heap RAM Allocation Flamegraph (after)</text>
+<text class="subtitle" x="12" y="40">Total: 387635 KiB | Hover any bar for exact stack &amp; percentage</text>
+<g class="func_g"><title>all (387635 KiB, 100.00%)</title><rect x="12.00" y="114" width="1375.50" height="21" fill="#94e2d5" rx="1"/>
+<text class="label" x="15.00" y="130">all (100.0%)</text>
+</g>
+<g class="func_g"><title>app_vim;config_save_and_load_toml (1502 KiB, 0.39%)</title><rect x="12.00" y="70" width="4.83" height="21" fill="#a0e8cf" rx="1"/>
+</g>
+<g class="func_g"><title>app_vim;live_search_201_pages (338 KiB, 0.09%)</title><rect x="17.33" y="70" width="0.70" height="21" fill="#a0e8cf" rx="1"/>
+</g>
+<g class="func_g"><title>app_vim;right_inspector_and_rail_hit_rects (2241 KiB, 0.58%)</title><rect x="18.53" y="70" width="7.45" height="21" fill="#8bded9" rx="1"/>
+</g>
+<g class="func_g"><title>app_vim (4081 KiB, 1.05%)</title><rect x="12.00" y="92" width="13.99" height="21" fill="#8ddfd8" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;full_frame_dark_invert (41695 KiB, 10.76%)</title><rect x="26.49" y="70" width="147.51" height="21" fill="#f08a65" rx="1"/>
+<text class="label" x="29.49" y="86">full_frame_dark_in..</text>
+</g>
+<g class="func_g"><title>canvas;full_frame_dense_dotgrid_light (136125 KiB, 35.12%)</title><rect x="174.49" y="70" width="482.71" height="21" fill="#e7856a" rx="1"/>
+<text class="label" x="177.49" y="86">full_frame_dense_dotgrid_light (35.1%)</text>
+</g>
+<g class="func_g"><title>canvas;live_active_pen_stroke_1080p (9711 KiB, 2.51%)</title><rect x="657.70" y="70" width="33.97" height="21" fill="#e1826d" rx="1"/>
+<text class="label" x="660.70" y="86">li..</text>
+</g>
+<g class="func_g"><title>canvas;live_zoom_fast_path_1080p (13720 KiB, 3.54%)</title><rect x="692.17" y="70" width="48.20" height="21" fill="#fa925d" rx="1"/>
+<text class="label" x="695.17" y="86">live..</text>
+</g>
+<g class="func_g"><title>canvas;pan_fast_path_1080p (20345 KiB, 5.25%)</title><rect x="740.87" y="70" width="71.72" height="21" fill="#ef8966" rx="1"/>
+<text class="label" x="743.87" y="86">pan_fas..</text>
+</g>
+<g class="func_g"><title>canvas;zoomed_3x_tiled_pan_1080p (26705 KiB, 6.89%)</title><rect x="813.11" y="70" width="94.30" height="21" fill="#fa925d" rx="1"/>
+<text class="label" x="816.11" y="86">zoomed_3x_t..</text>
+</g>
+<g class="func_g"><title>canvas (248307 KiB, 64.06%)</title><rect x="26.49" y="92" width="880.92" height="21" fill="#f28b64" rx="1"/>
+<text class="label" x="29.49" y="108">canvas (64.1%)</text>
+</g>
+<g class="func_g"><title>exporter;export_pdf_wysiwyg_dark_invert (12950 KiB, 3.34%)</title><rect x="907.91" y="70" width="45.47" height="21" fill="#fabb7f" rx="1"/>
+<text class="label" x="910.91" y="86">exp..</text>
+</g>
+<g class="func_g"><title>exporter;export_pdf_wysiwyg_light (25365 KiB, 6.54%)</title><rect x="953.88" y="70" width="89.54" height="21" fill="#f3b08a" rx="1"/>
+<text class="label" x="956.88" y="86">export_pdf..</text>
+</g>
+<g class="func_g"><title>exporter (38315 KiB, 9.88%)</title><rect x="907.91" y="92" width="135.51" height="21" fill="#f4b08a" rx="1"/>
+<text class="label" x="910.91" y="108">exporter (9.9%)</text>
+</g>
+<g class="func_g"><title>ink_convert;handwriting_to_math (249 KiB, 0.06%)</title><rect x="1044.12" y="70" width="0.50" height="21" fill="#c1a1f5" rx="1"/>
+</g>
+<g class="func_g"><title>ink_convert;handwriting_to_text (537 KiB, 0.14%)</title><rect x="1045.00" y="70" width="1.41" height="21" fill="#cea7f5" rx="1"/>
+</g>
+<g class="func_g"><title>ink_convert (786 KiB, 0.20%)</title><rect x="1044.12" y="92" width="2.29" height="21" fill="#dcaeef" rx="1"/>
+</g>
+<g class="func_g"><title>mcp;tool_get_document_overview_41pp (517 KiB, 0.13%)</title><rect x="1046.91" y="70" width="1.34" height="21" fill="#e7c8d2" rx="1"/>
+</g>
+<g class="func_g"><title>mcp;tool_get_page_image_png (13992 KiB, 3.61%)</title><rect x="1048.75" y="70" width="49.17" height="21" fill="#f7cfcb" rx="1"/>
+<text class="label" x="1051.75" y="86">tool..</text>
+</g>
+<g class="func_g"><title>mcp;tool_search_document_41pp (230 KiB, 0.06%)</title><rect x="1098.41" y="70" width="0.50" height="21" fill="#fad4c6" rx="1"/>
+</g>
+<g class="func_g"><title>mcp (14739 KiB, 3.80%)</title><rect x="1046.91" y="92" width="51.82" height="21" fill="#fad5c5" rx="1"/>
+<text class="label" x="1049.91" y="108">mcp</text>
+</g>
+<g class="func_g"><title>model;erase_at_live_600_strokes (568 KiB, 0.15%)</title><rect x="1099.23" y="70" width="1.52" height="21" fill="#f2c1e8" rx="1"/>
+</g>
+<g class="func_g"><title>model;field_style_at_char_loop (257 KiB, 0.07%)</title><rect x="1101.25" y="70" width="0.50" height="21" fill="#fac9e0" rx="1"/>
+</g>
+<g class="func_g"><title>model;undo_push_550_actions (270 KiB, 0.07%)</title><rect x="1102.54" y="70" width="0.50" height="21" fill="#eabdec" rx="1"/>
+</g>
+<g class="func_g"><title>model (1204 KiB, 0.31%)</title><rect x="1099.23" y="92" width="3.77" height="21" fill="#fac8e1" rx="1"/>
+</g>
+<g class="func_g"><title>ocr_detect;scan_cv_morphology_150dpi (1126 KiB, 0.29%)</title><rect x="1103.50" y="70" width="3.50" height="21" fill="#db679a" rx="1"/>
+</g>
+<g class="func_g"><title>ocr_detect;scan_karopapier_grid_45x32 (1395 KiB, 0.36%)</title><rect x="1107.50" y="70" width="4.45" height="21" fill="#ed7091" rx="1"/>
+</g>
+<g class="func_g"><title>ocr_detect;scan_prose_page_with_raster (583 KiB, 0.15%)</title><rect x="1112.45" y="70" width="1.57" height="21" fill="#df6998" rx="1"/>
+</g>
+<g class="func_g"><title>ocr_detect (3104 KiB, 0.80%)</title><rect x="1103.50" y="92" width="10.52" height="21" fill="#ec6f92" rx="1"/>
+</g>
+<g class="func_g"><title>sidecar;load_sidecar_v5_zstd (3892 KiB, 1.00%)</title><rect x="1114.56" y="70" width="13.32" height="21" fill="#afe79d" rx="1"/>
+</g>
+<g class="func_g"><title>sidecar;save_sidecar_v5_zstd (2591 KiB, 0.67%)</title><rect x="1128.38" y="70" width="8.70" height="21" fill="#9edfa5" rx="1"/>
+</g>
+<g class="func_g"><title>sidecar (6483 KiB, 1.67%)</title><rect x="1114.56" y="92" width="22.51" height="21" fill="#b0e89c" rx="1"/>
+</g>
+<g class="func_g"><title>startup;cold_open_and_first_frame (70475 KiB, 18.18%)</title><rect x="1137.57" y="70" width="249.67" height="21" fill="#f4a46a" rx="1"/>
+<text class="label" x="1140.57" y="86">cold_open_and_first_frame (18.2%)</text>
+</g>
+<g class="func_g"><title>startup (70475 KiB, 18.18%)</title><rect x="1137.57" y="92" width="249.67" height="21" fill="#e79e70" rx="1"/>
+<text class="label" x="1140.57" y="108">startup (18.2%)</text>
+</g>
+</svg>

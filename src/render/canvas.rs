@@ -12,7 +12,7 @@ use crate::app::stamps::StampIcon;
 use crate::engine::grammar::{check_text, CheckLanguage, IssueKind};
 use crate::model::{
     Document, FieldId, FieldType, FillableField, FontFamilyHint, PageGuide, PageKind, PageState,
-    Point, ProposalKind, QuickShapeTool, Rect, ResolvedCharStyle, Shape, ShapeKind, Stroke,
+    Point, ProposalKind, QuickShapeTool, Rect, Shape, ShapeKind, Stroke,
     StrokeTool,
 };
 use crate::render::math::draw_latex_field_rendered;
@@ -2355,11 +2355,11 @@ pub fn snip_menu_hit_rects(
 /// - `base_pixmap`: `page_scene_pixmap` + committed strokes/shapes + UI chrome (Pen palette, `:copen`, `:settings`,
 ///   `:help`, `:` suggestions, statusline); supports sub-millisecond localized ink/eraser patch repaints
 /// - `composited_pixmap`: working framebuffer (`base_pixmap` + dynamic overlays)
-const MAX_CACHED_PAGES_BGRA: usize = 3;
-const MAX_PAGE_BGRA_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CACHED_PAGES_BGRA: usize = 4;
+const MAX_PAGE_BGRA_BYTES: usize = 28 * 1024 * 1024;
 const PAGE_TILE_PX: u32 = 512;
-const MAX_CACHED_TILE_CHUNKS: usize = 24;
-const MAX_TILE_CHUNK_BYTES: usize = 24 * 1024 * 1024;
+const MAX_CACHED_TILE_CHUNKS: usize = 48;
+const MAX_TILE_CHUNK_BYTES: usize = 48 * 1024 * 1024;
 
 struct CachedPageBgra {
     page_index: usize,
@@ -7661,11 +7661,11 @@ pub fn draw_rich_field_content(
     let max_bottom = top_y + inner_h;
 
     if text.is_empty() {
-        let base_st = field.style_at_char(0, default_family, default_size_pt, default_ink);
+        let base_st = field.style_at_char_ref(0, default_family, default_size_pt, default_ink);
         let px = (base_st.size_pt * scale_px).max(5.0 * sf);
         let (asc, _d, _lh) = font_atlas.styled_line_metrics(
             base_st.family,
-            base_st.custom_family.as_deref(),
+            base_st.custom_family,
             base_st.bold,
             base_st.italic,
             px,
@@ -7674,11 +7674,11 @@ pub fn draw_rich_field_content(
         return (false, caret);
     }
 
+    #[derive(Clone, Copy)]
     struct RichCell {
         char_idx: usize,
         ch: char,
         width: f32,
-        style: ResolvedCharStyle,
         size_px: f32,
         ascent: f32,
         descent: f32,
@@ -7686,8 +7686,8 @@ pub fn draw_rich_field_content(
     }
 
     let chars: Vec<char> = text.chars().collect();
-    let base_styles: Vec<ResolvedCharStyle> = (0..chars.len())
-        .map(|i| field.style_at_char(i, default_family, default_size_pt, default_ink))
+    let base_styles: Vec<crate::model::field::ResolvedCharStyleRef<'_>> = (0..chars.len())
+        .map(|i| field.style_at_char_ref(i, default_family, default_size_pt, default_ink))
         .collect();
 
     let build_lines = |shrink_ratio: f32| -> Vec<(Vec<RichCell>, f32, f32, f32)> {
@@ -7711,12 +7711,11 @@ pub fn draw_rich_field_content(
         let mut i = 0usize;
         while i < chars.len() {
             if chars[i] == '\n' {
-                // Keep empty line metrics from style at `\n`
-                let st = &base_styles[i];
+                let st = base_styles[i];
                 let px = (st.size_pt * shrink_ratio).max(min_size_pt) * scale_px;
                 let (asc, desc, lh) = font_atlas.styled_line_metrics(
                     st.family,
-                    st.custom_family.as_deref(),
+                    st.custom_family,
                     st.bold,
                     st.italic,
                     px,
@@ -7730,7 +7729,6 @@ pub fn draw_rich_field_content(
                 i += 1;
                 continue;
             }
-            // Group into whitespace or non-whitespace word token
             let is_ws = chars[i] == ' ' || chars[i] == '\t';
             let start = i;
             while i < chars.len()
@@ -7742,12 +7740,12 @@ pub fn draw_rich_field_content(
             let mut tok_cells = Vec::with_capacity(i - start);
             let mut tok_w = 0.0_f32;
             for ci in start..i {
-                let st = base_styles[ci].clone();
+                let st = base_styles[ci];
                 let pt = (st.size_pt * shrink_ratio).max(min_size_pt);
                 let px = (pt * scale_px).max(4.0);
                 let (asc, desc, lh) = font_atlas.styled_line_metrics(
                     st.family,
-                    st.custom_family.as_deref(),
+                    st.custom_family,
                     st.bold,
                     st.italic,
                     px,
@@ -7755,7 +7753,7 @@ pub fn draw_rich_field_content(
                 let w = measure_styled_char_width(
                     font_atlas,
                     st.family,
-                    st.custom_family.as_deref(),
+                    st.custom_family,
                     st.bold,
                     st.italic,
                     chars[ci],
@@ -7766,7 +7764,6 @@ pub fn draw_rich_field_content(
                     char_idx: ci,
                     ch: chars[ci],
                     width: w,
-                    style: st,
                     size_px: px,
                     ascent: asc,
                     descent: desc,
@@ -7804,11 +7801,11 @@ pub fn draw_rich_field_content(
         }
         if !cur_cells.is_empty() || chars.last() == Some(&'\n') || lines.is_empty() {
             if cur_cells.is_empty() {
-                let st = base_styles.last().unwrap();
+                let st = *base_styles.last().unwrap();
                 let px = (st.size_pt * shrink_ratio).max(min_size_pt) * scale_px;
                 let (asc, desc, lh) = font_atlas.styled_line_metrics(
                     st.family,
-                    st.custom_family.as_deref(),
+                    st.custom_family,
                     st.bold,
                     st.italic,
                     px,
@@ -7833,11 +7830,26 @@ pub fn draw_rich_field_content(
             shrink = (max_w / line_w).clamp(min_ratio, 1.0);
             lines = build_lines(shrink);
         }
-    } else {
+    } else if lines.iter().map(|(_, _, _, lh)| *lh).sum::<f32>() > inner_h {
         let min_ratio = (min_size_pt / default_size_pt.max(1.0)).clamp(0.25, 1.0);
-        while lines.iter().map(|(_, _, _, lh)| *lh).sum::<f32>() > inner_h && shrink > min_ratio {
-            shrink = (shrink - 0.06).max(min_ratio);
-            lines = build_lines(shrink);
+        let min_lines = build_lines(min_ratio);
+        if min_lines.iter().map(|(_, _, _, lh)| *lh).sum::<f32>() > inner_h {
+            lines = min_lines;
+        } else {
+            let mut lo = min_ratio;
+            let mut hi = 1.0_f32;
+            let mut best = min_lines;
+            for _ in 0..5 {
+                let mid = 0.5 * (lo + hi);
+                let cand = build_lines(mid);
+                if cand.iter().map(|(_, _, _, lh)| *lh).sum::<f32>() <= inner_h {
+                    best = cand;
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lines = best;
         }
     }
 
@@ -7921,20 +7933,21 @@ pub fn draw_rich_field_content(
             if pen_x >= right_limit {
                 break;
             }
-            let glyph_col = if invert_paper && c.style.color != default_ink {
-                invert_ink_color_for_dark_theme(c.style.color, theme)
+            let st = base_styles[c.char_idx];
+            let glyph_col = if invert_paper && st.color != default_ink {
+                invert_ink_color_for_dark_theme(st.color, theme)
             } else {
-                c.style.color
+                st.color
             };
             {
                 let mut pm = pixmap.as_mut();
                 draw_styled_char_rgba(
                     &mut pm,
                     font_atlas,
-                    c.style.family,
-                    c.style.custom_family.as_deref(),
-                    c.style.bold,
-                    c.style.italic,
+                    st.family,
+                    st.custom_family,
+                    st.bold,
+                    st.italic,
                     c.ch,
                     pen_x,
                     baseline_y,
@@ -7944,7 +7957,7 @@ pub fn draw_rich_field_content(
             }
             let seg_x1 = (pen_x + c.width).min(right_limit);
             let dec_w = (c.size_px * 0.07).clamp(0.9 * sf, 2.5 * sf);
-            if c.style.underline {
+            if st.underline {
                 let uy = (baseline_y + (c.size_px * 0.14).max(1.2 * sf)).min(rect.bottom() - 0.5);
                 draw_line(
                     pixmap,
@@ -7955,7 +7968,7 @@ pub fn draw_rich_field_content(
                     None,
                 );
             }
-            if c.style.strikethrough {
+            if st.strikethrough {
                 let sy = (baseline_y - c.ascent * 0.34).max(rect.y + 0.5);
                 draw_line(
                     pixmap,

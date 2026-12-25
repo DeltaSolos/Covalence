@@ -168,14 +168,18 @@ pub fn open_document(
 
 fn build_fresh_document(
     paths: &DocumentPaths,
-    pdf_engine: &dyn PdfEngine,
+    pdf_engine: &PdfiumEngine,
     orig_sha: [u8; 32],
     config: &AppConfig,
 ) -> Document {
-    let n = pdf_engine.page_count();
-    let mut pages = Vec::with_capacity(n);
-    for i in 0..n {
-        let (w, h) = pdf_engine.page_size(i).unwrap_or((595.0, 842.0));
+    let sizes = pdf_engine.page_sizes_all().unwrap_or_else(|_| {
+        let n = pdf_engine.page_count();
+        (0..n)
+            .map(|i| pdf_engine.page_size(i).unwrap_or((595.0, 842.0)))
+            .collect()
+    });
+    let mut pages = Vec::with_capacity(sizes.len());
+    for (i, (w, h)) in sizes.into_iter().enumerate() {
         pages.push(PageState::new_original(i, w, h));
     }
     let mut doc = Document::new(

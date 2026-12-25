@@ -1,0 +1,91 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1400" height="172" viewBox="0 0 1400 172" xmlns="http://www.w3.org/2000/svg">
+<style type="text/css">
+  .bg { fill: #181825; }
+  .title { fill: #cdd6f4; font-family: monospace; font-size: 16px; font-weight: bold; }
+  .subtitle { fill: #a6adc8; font-family: monospace; font-size: 11px; }
+  .func_g:hover { stroke: #ffffff; stroke-width: 1; cursor: pointer; }
+  .label { fill: #11111b; font-family: monospace; font-size: 11px; pointer-events: none; }
+</style>
+<rect class="bg" x="0" y="0" width="1400" height="172"/>
+<text class="title" x="12" y="24">Covalence CPU Flamegraph (after)</text>
+<text class="subtitle" x="12" y="40">Total: 6193084 us | Hover any bar for exact stack &amp; percentage</text>
+<g class="func_g"><title>all (6193084 us, 100.00%)</title><rect x="12.00" y="114" width="1375.50" height="21" fill="#94e2d5" rx="1"/>
+<text class="label" x="15.00" y="130">all (100.0%)</text>
+</g>
+<g class="func_g"><title>app_vim;config_save_and_load_toml (9180 us, 0.15%)</title><rect x="12.00" y="70" width="1.54" height="21" fill="#a0e8cf" rx="1"/>
+</g>
+<g class="func_g"><title>app_vim;live_search_201_pages (7020 us, 0.11%)</title><rect x="14.04" y="70" width="1.06" height="21" fill="#a0e8cf" rx="1"/>
+</g>
+<g class="func_g"><title>app_vim (16325 us, 0.26%)</title><rect x="12.00" y="92" width="3.13" height="21" fill="#8ddfd8" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;full_frame_dark_invert (120250 us, 1.94%)</title><rect x="15.63" y="70" width="26.22" height="21" fill="#f08a65" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;full_frame_dense_dotgrid_light (270652 us, 4.37%)</title><rect x="42.34" y="70" width="59.63" height="21" fill="#e7856a" rx="1"/>
+<text class="label" x="45.34" y="86">full_..</text>
+</g>
+<g class="func_g"><title>canvas;live_active_pen_stroke_1080p (56848 us, 0.92%)</title><rect x="102.48" y="70" width="12.13" height="21" fill="#e1826d" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;live_zoom_fast_path_1080p (32892 us, 0.53%)</title><rect x="115.11" y="70" width="6.81" height="21" fill="#fa925d" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;pan_fast_path_1080p (58424 us, 0.94%)</title><rect x="122.42" y="70" width="12.48" height="21" fill="#ef8966" rx="1"/>
+</g>
+<g class="func_g"><title>canvas;zoomed_3x_tiled_pan_1080p (42156 us, 0.68%)</title><rect x="135.42" y="70" width="8.87" height="21" fill="#fa925d" rx="1"/>
+</g>
+<g class="func_g"><title>canvas (581330 us, 9.39%)</title><rect x="15.63" y="92" width="128.66" height="21" fill="#f28b64" rx="1"/>
+<text class="label" x="18.63" y="108">canvas (9.4%)</text>
+</g>
+<g class="func_g"><title>exporter;export_pdf_wysiwyg_dark_invert (184974 us, 2.99%)</title><rect x="144.79" y="70" width="40.60" height="21" fill="#fabb7f" rx="1"/>
+<text class="label" x="147.79" y="86">exp..</text>
+</g>
+<g class="func_g"><title>exporter;export_pdf_wysiwyg_light (267035 us, 4.31%)</title><rect x="185.89" y="70" width="58.83" height="21" fill="#f3b08a" rx="1"/>
+<text class="label" x="188.89" y="86">expor..</text>
+</g>
+<g class="func_g"><title>exporter (452009 us, 7.30%)</title><rect x="144.79" y="92" width="99.93" height="21" fill="#f4b08a" rx="1"/>
+<text class="label" x="147.79" y="108">exporter</text>
+</g>
+<g class="func_g"><title>ink_convert;handwriting_to_math (131158 us, 2.12%)</title><rect x="245.28" y="70" width="28.64" height="21" fill="#c1a1f5" rx="1"/>
+</g>
+<g class="func_g"><title>ink_convert;handwriting_to_text (190597 us, 3.08%)</title><rect x="274.42" y="70" width="41.85" height="21" fill="#cea7f5" rx="1"/>
+<text class="label" x="277.42" y="86">han..</text>
+</g>
+<g class="func_g"><title>ink_convert (321755 us, 5.20%)</title><rect x="245.28" y="92" width="70.99" height="21" fill="#dcaeef" rx="1"/>
+<text class="label" x="248.28" y="108">ink_con..</text>
+</g>
+<g class="func_g"><title>mcp;tool_get_page_image_png (19161 us, 0.31%)</title><rect x="317.16" y="70" width="3.76" height="21" fill="#f7cfcb" rx="1"/>
+</g>
+<g class="func_g"><title>mcp (22148 us, 0.36%)</title><rect x="316.77" y="92" width="4.42" height="21" fill="#fad5c5" rx="1"/>
+</g>
+<g class="func_g"><title>ocr_detect;scan_cv_morphology_150dpi (4512481 us, 72.86%)</title><rect x="321.95" y="70" width="1002.10" height="21" fill="#db679a" rx="1"/>
+<text class="label" x="324.95" y="86">scan_cv_morphology_150dpi (72.9%)</text>
+</g>
+<g class="func_g"><title>ocr_detect (4516430 us, 72.93%)</title><rect x="321.95" y="92" width="1002.98" height="21" fill="#ec6f92" rx="1"/>
+<text class="label" x="324.95" y="108">ocr_detect (72.9%)</text>
+</g>
+<g class="func_g"><title>pdf_engine;extract_digital_dense (8447 us, 0.14%)</title><rect x="1325.42" y="70" width="1.38" height="21" fill="#84b2f5" rx="1"/>
+</g>
+<g class="func_g"><title>pdf_engine;render_page_144dpi (85816 us, 1.39%)</title><rect x="1327.30" y="70" width="18.57" height="21" fill="#77abf5" rx="1"/>
+</g>
+<g class="func_g"><title>pdf_engine;render_page_288dpi (79943 us, 1.29%)</title><rect x="1346.36" y="70" width="17.26" height="21" fill="#96baf4" rx="1"/>
+</g>
+<g class="func_g"><title>pdf_engine (174206 us, 2.81%)</title><rect x="1325.42" y="92" width="38.21" height="21" fill="#7faff5" rx="1"/>
+<text class="label" x="1328.42" y="108">pd..</text>
+</g>
+<g class="func_g"><title>sidecar;load_sidecar_v5_zstd (2915 us, 0.05%)</title><rect x="1364.13" y="70" width="0.50" height="21" fill="#afe79d" rx="1"/>
+</g>
+<g class="func_g"><title>sidecar;save_sidecar_v5_zstd (7151 us, 0.12%)</title><rect x="1364.77" y="70" width="1.09" height="21" fill="#9edfa5" rx="1"/>
+</g>
+<g class="func_g"><title>sidecar (10066 us, 0.16%)</title><rect x="1364.13" y="92" width="1.74" height="21" fill="#b0e89c" rx="1"/>
+</g>
+<g class="func_g"><title>startup;cold_open_and_first_frame (85181 us, 1.38%)</title><rect x="1366.36" y="70" width="18.43" height="21" fill="#f4a46a" rx="1"/>
+</g>
+<g class="func_g"><title>startup (85181 us, 1.38%)</title><rect x="1366.36" y="92" width="18.43" height="21" fill="#e79e70" rx="1"/>
+</g>
+<g class="func_g"><title>text_math;draw_latex_field_rendered (3268 us, 0.05%)</title><rect x="1385.29" y="70" width="0.50" height="21" fill="#efbd65" rx="1"/>
+</g>
+<g class="func_g"><title>text_math;draw_styled_chars_custom_font (5446 us, 0.09%)</title><rect x="1386.44" y="70" width="0.71" height="21" fill="#f1be64" rx="1"/>
+</g>
+<g class="func_g"><title>text_math (12202 us, 0.20%)</title><rect x="1385.29" y="92" width="2.21" height="21" fill="#f4c062" rx="1"/>
+</g>
+</svg>
