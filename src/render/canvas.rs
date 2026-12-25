@@ -853,26 +853,43 @@ impl ViewportTransform {
         if doc.pages.is_empty() {
             return None;
         }
+        let s = self.scale();
         let mut best_idx = 0usize;
         let mut best_dist = f32::INFINITY;
-        for i in 0..doc.pages.len() {
-            let r = self.page_total_screen_rect(doc, i);
-            let dist = if screen_pt.y < r.y {
-                r.y - screen_pt.y
-            } else if screen_pt.y > r.bottom() {
-                screen_pt.y - r.bottom()
+        let mut best_y_pt = PAGE_TOP_PAD_PT;
+        let mut y_pt = PAGE_TOP_PAD_PT;
+        for (i, page) in doc.pages.iter().enumerate() {
+            let total_h_pt = page.total_height();
+            let y = y_pt * s + self.pan_y;
+            let bottom = y + total_h_pt * s;
+            let dist = if screen_pt.y < y {
+                y - screen_pt.y
+            } else if screen_pt.y > bottom {
+                screen_pt.y - bottom
             } else {
                 best_idx = i;
-                best_dist = 0.0;
+                best_y_pt = y_pt;
                 break;
             };
             if dist < best_dist {
                 best_dist = dist;
                 best_idx = i;
+                best_y_pt = y_pt;
+            } else if y > screen_pt.y && dist > best_dist {
+                break;
             }
+            y_pt += total_h_pt + PAGE_GAP_PT;
         }
-        let _ = best_dist;
-        Some((best_idx, self.screen_to_page_in_doc(doc, best_idx, screen_pt)))
+        let page = &doc.pages[best_idx];
+        let total_w = page.total_width() * s;
+        let rect_x = (self.width - total_w) * 0.5 + self.pan_x;
+        let rect_y = best_y_pt * s + self.pan_y;
+        let origin_x = rect_x + page.margins.left * s;
+        let origin_y = rect_y + page.margins.top * s;
+        Some((
+            best_idx,
+            Point::new((screen_pt.x - origin_x) / s, (screen_pt.y - origin_y) / s),
+        ))
     }
 
     /// Returns the index of the page containing or closest to the vertical center of the viewport.
@@ -881,24 +898,31 @@ impl ViewportTransform {
             return 0;
         }
         let center_y = self.usable_height() * 0.5;
+        let s = self.scale();
         let mut best_idx = 0usize;
         let mut best_dist = f32::INFINITY;
         let mut best_center_dist = f32::INFINITY;
-        for i in 0..doc.pages.len() {
-            let r = self.page_total_screen_rect(doc, i);
-            let dist = if center_y < r.y {
-                r.y - center_y
-            } else if center_y > r.bottom() {
-                center_y - r.bottom()
+        let mut y_pt = PAGE_TOP_PAD_PT;
+        for (i, page) in doc.pages.iter().enumerate() {
+            let total_h_pt = page.total_height();
+            let y = y_pt * s + self.pan_y;
+            let bottom = y + total_h_pt * s;
+            let dist = if center_y < y {
+                y - center_y
+            } else if center_y > bottom {
+                center_y - bottom
             } else {
                 0.0
             };
-            let c_dist = ((r.y + r.bottom()) * 0.5 - center_y).abs();
+            let c_dist = ((y + bottom) * 0.5 - center_y).abs();
             if dist < best_dist || (dist == best_dist && c_dist < best_center_dist) {
                 best_dist = dist;
                 best_center_dist = c_dist;
                 best_idx = i;
+            } else if y > center_y && dist > best_dist {
+                break;
             }
+            y_pt += total_h_pt + PAGE_GAP_PT;
         }
         best_idx
     }
@@ -913,12 +937,42 @@ impl ViewportTransform {
     /// Returns indices of all pages intersecting the visible vertical range `[0, usable_h]`.
     pub fn visible_pages(&self, doc: &Document) -> Vec<usize> {
         let usable_h = self.usable_height();
+        let s = self.scale();
         let mut out = Vec::new();
-        for i in 0..doc.pages.len() {
-            let r = self.page_total_screen_rect(doc, i);
-            if r.bottom() > 0.0 && r.y < usable_h {
+        let mut y_pt = PAGE_TOP_PAD_PT;
+        for (i, page) in doc.pages.iter().enumerate() {
+            let total_h_pt = page.total_height();
+            let y = y_pt * s + self.pan_y;
+            let bottom = y + total_h_pt * s;
+            if bottom > 0.0 && y < usable_h {
                 out.push(i);
+            } else if y >= usable_h {
+                break;
             }
+            y_pt += total_h_pt + PAGE_GAP_PT;
+        }
+        out
+    }
+
+    /// Single-pass `O(P)` helper returning `(page_index, total_screen_rect)` for all visible pages.
+    fn visible_pages_with_rects(&self, doc: &Document) -> Vec<(usize, Rect)> {
+        let usable_h = self.usable_height();
+        let s = self.scale();
+        let mut out = Vec::new();
+        let mut y_pt = PAGE_TOP_PAD_PT;
+        for (i, page) in doc.pages.iter().enumerate() {
+            let total_h_pt = page.total_height();
+            let y = y_pt * s + self.pan_y;
+            let total_h = total_h_pt * s;
+            let bottom = y + total_h;
+            if bottom > 0.0 && y < usable_h {
+                let total_w = page.total_width() * s;
+                let x = (self.width - total_w) * 0.5 + self.pan_x;
+                out.push((i, Rect::new(x, y, total_w, total_h)));
+            } else if y >= usable_h {
+                break;
+            }
+            y_pt += total_h_pt + PAGE_GAP_PT;
         }
         out
     }
@@ -1721,18 +1775,39 @@ fn nearest_char_index_in_line(
     font_px: f32,
     rel_x: f32,
 ) -> usize {
+    let size = font_px.max(1.0);
     let mut prev_w = 0.0_f32;
-    let mut prefix = String::with_capacity(line.len());
-    for (idx, ch) in line.chars().enumerate() {
-        prefix.push(ch);
-        let w = measure_text_width(font_atlas, family, &prefix, font_px);
-        let mid = (prev_w + w) * 0.5;
-        if rel_x <= mid {
-            return idx;
+    let mut count = 0usize;
+    match font_atlas.font(family) {
+        Some(f) => {
+            let mut ch_buf = [0u8; 4];
+            for (idx, ch) in line.chars().enumerate() {
+                let adv = if f.lookup_glyph_index(ch) != 0 || ch == ' ' {
+                    f.metrics(ch, size).advance_width
+                } else {
+                    measure_text_width(font_atlas, family, ch.encode_utf8(&mut ch_buf), size)
+                };
+                let w = prev_w + adv;
+                if rel_x <= (prev_w + w) * 0.5 {
+                    return idx;
+                }
+                prev_w = w;
+                count = idx + 1;
+            }
         }
-        prev_w = w;
+        None => {
+            let adv = 6.0 * (size / 7.0).max(1.0);
+            for (idx, _ch) in line.chars().enumerate() {
+                let w = prev_w + adv;
+                if rel_x <= (prev_w + w) * 0.5 {
+                    return idx;
+                }
+                prev_w = w;
+                count = idx + 1;
+            }
+        }
     }
-    line.chars().count()
+    count
 }
 
 /// Computes logical hit rects for the inline `[Blank | Grid | Lines | Dots]` guide strip shown
@@ -1885,7 +1960,10 @@ pub fn settings_hit_rects(
     out
 }
 
-const MAX_SCALED_TILES: usize = 6;
+const MAX_SCALED_TILES: usize = 3;
+const MAX_SCALED_TILE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_PLACED_IMAGES: usize = 8;
+const MAX_PLACED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const CMD_SUGGEST_MAX_VISIBLE: usize = 10;
 const CMD_SUGGEST_HEADER_H: f32 = 22.0;
 const CMD_SUGGEST_ROW_H: f32 = 24.0;
@@ -2001,6 +2079,24 @@ pub fn help_close_hit_rect(logical_width: f32, logical_height: f32) -> Rect {
     compute_help_layout(logical_width, logical_height).close_btn
 }
 
+#[inline]
+fn right_bar_panel_rect(logical_width: f32, logical_height: f32, show: bool) -> Option<Rect> {
+    if !show || logical_width < 220.0 || logical_height < 120.0 {
+        return None;
+    }
+    const ACTION_COUNT: usize = 14;
+    let bar_w = 56.0_f32;
+    let pad = 4.0_f32;
+    let gap = 3.0_f32;
+    let usable_h = (logical_height - STATUSLINE_HEIGHT - 16.0).max(80.0);
+    let btn_h = ((usable_h - pad * 2.0 - gap * (ACTION_COUNT - 1) as f32) / ACTION_COUNT as f32)
+        .clamp(16.0, 26.0);
+    let total_h = pad * 2.0 + btn_h * ACTION_COUNT as f32 + gap * (ACTION_COUNT - 1) as f32;
+    let bx = (logical_width - bar_w - 6.0).max(4.0);
+    let by = (((logical_height - STATUSLINE_HEIGHT) - total_h) * 0.5).max(8.0);
+    Some(Rect::new(bx, by, bar_w, total_h))
+}
+
 /// Computes the exact logical panel & button hit rects for the docked Right-Side Action Bar
 /// (shown by default in Casual Mode, toggleable in `:settings`).
 pub fn right_bar_hit_rects(
@@ -2008,9 +2104,7 @@ pub fn right_bar_hit_rects(
     logical_height: f32,
     show: bool,
 ) -> Option<(Rect, Vec<RightBarHitRect>)> {
-    if !show || logical_width < 220.0 || logical_height < 120.0 {
-        return None;
-    }
+    let panel = right_bar_panel_rect(logical_width, logical_height, show)?;
     const ACTIONS: [RightBarAction; 14] = [
         RightBarAction::Save,
         RightBarAction::Undo,
@@ -2027,16 +2121,14 @@ pub fn right_bar_hit_rects(
         RightBarAction::Settings,
         RightBarAction::Help,
     ];
-    let bar_w = 56.0_f32;
+    let bar_w = panel.w;
     let pad = 4.0_f32;
     let gap = 3.0_f32;
     let usable_h = (logical_height - STATUSLINE_HEIGHT - 16.0).max(80.0);
     let btn_h = ((usable_h - pad * 2.0 - gap * (ACTIONS.len() - 1) as f32) / ACTIONS.len() as f32)
         .clamp(16.0, 26.0);
-    let total_h = pad * 2.0 + btn_h * ACTIONS.len() as f32 + gap * (ACTIONS.len() - 1) as f32;
-    let bx = (logical_width - bar_w - 6.0).max(4.0);
-    let by = (((logical_height - STATUSLINE_HEIGHT) - total_h) * 0.5).max(8.0);
-    let panel = Rect::new(bx, by, bar_w, total_h);
+    let bx = panel.x;
+    let by = panel.y;
     let mut hits = Vec::with_capacity(ACTIONS.len());
     for (i, act) in ACTIONS.iter().enumerate() {
         hits.push(RightBarHitRect {
@@ -2263,9 +2355,11 @@ pub fn snip_menu_hit_rects(
 /// - `base_pixmap`: `page_scene_pixmap` + committed strokes/shapes + UI chrome (Pen palette, `:copen`, `:settings`,
 ///   `:help`, `:` suggestions, statusline); supports sub-millisecond localized ink/eraser patch repaints
 /// - `composited_pixmap`: working framebuffer (`base_pixmap` + dynamic overlays)
-const MAX_CACHED_PAGES_BGRA: usize = 6;
+const MAX_CACHED_PAGES_BGRA: usize = 3;
+const MAX_PAGE_BGRA_BYTES: usize = 20 * 1024 * 1024;
 const PAGE_TILE_PX: u32 = 512;
-const MAX_CACHED_TILE_CHUNKS: usize = 72;
+const MAX_CACHED_TILE_CHUNKS: usize = 24;
+const MAX_TILE_CHUNK_BYTES: usize = 24 * 1024 * 1024;
 
 struct CachedPageBgra {
     page_index: usize,
@@ -2315,6 +2409,8 @@ pub struct TinySkiaCanvas {
     right_bar_bgra_cache: Option<CachedStripBgra>,
     statusline_bgra_cache: Option<CachedStripBgra>,
     cursor_patch_pixmap: Option<Pixmap>,
+    scratch_tile_pixmap: Option<Pixmap>,
+    scale_x_lut: Vec<usize>,
     bgra_cache: Vec<u8>,
     last_scene_key: Option<u64>,
     last_chrome_key: Option<u64>,
@@ -2357,6 +2453,8 @@ impl TinySkiaCanvas {
             right_bar_bgra_cache: None,
             statusline_bgra_cache: None,
             cursor_patch_pixmap: None,
+            scratch_tile_pixmap: None,
+            scale_x_lut: Vec::new(),
             bgra_cache: Vec::new(),
             last_scene_key: None,
             last_chrome_key: None,
@@ -2875,12 +2973,26 @@ impl Canvas for TinySkiaCanvas {
                             guide,
                             state.doc.guide_spacing_pt,
                             state.extras.invert_paper,
+                            None,
+                            None,
                         );
                     }
                     PageKind::Original { .. } => {
                         if page.margin_guide != PageGuide::Blank
                             && page.margins != crate::model::MarginExpansion::ZERO
                         {
+                            let pdf_exclude = state
+                                .page_tiles
+                                .iter()
+                                .any(|(idx, _, tw, th)| *idx == page_idx && *tw > 0 && *th > 0)
+                                .then(|| {
+                                    Rect::new(
+                                        0.0,
+                                        0.0,
+                                        page.effective_base_width(),
+                                        page.effective_base_height(),
+                                    )
+                                });
                             draw_page_guides(
                                 page_scene_pixmap,
                                 page,
@@ -2888,6 +3000,8 @@ impl Canvas for TinySkiaCanvas {
                                 page.margin_guide,
                                 state.doc.guide_spacing_pt,
                                 state.extras.invert_paper,
+                                None,
+                                pdf_exclude,
                             );
                         }
                     }
@@ -2912,6 +3026,7 @@ impl Canvas for TinySkiaCanvas {
                     page_idx,
                     page,
                     proj,
+                    None,
                 );
 
                 // Browser-style translucent text selection highlight (over PDF tile so text stays crisp)
@@ -2934,6 +3049,7 @@ impl Canvas for TinySkiaCanvas {
                     proj,
                     state,
                     &mut self.overflowed_fields,
+                    None,
                 );
 
                 // Always-visible crisp GTK4 page-margin drag handles (75% at rest; 100% accent on hover/drag)
@@ -2978,28 +3094,102 @@ impl Canvas for TinySkiaCanvas {
         // 3. Docked Photoshop-style Left Tool Rail + Right Inspector (or legacy floating Pen bar in unit tests)
         if state.extras.use_docked_chrome {
             if state.extras.show_left_rail {
-                draw_left_tool_rail_at(
-                    base_pixmap,
-                    font_atlas,
-                    logical_w,
-                    logical_h,
-                    sf,
-                    state,
-                    0.0,
-                    0.0,
-                );
+                let (lr_panel, lr_tab) =
+                    left_rail_panel_and_tab_rects(logical_w, logical_h, state.toolbar_folded);
+                let union_l = lr_panel.union(&lr_tab);
+                let px_r = scale_rect(union_l, sf);
+                let lx = px_r.x.floor().max(0.0) as i32;
+                let ly = px_r.y.floor().max(0.0) as i32;
+                let lw = (px_r.right().ceil() as i32 - lx + 2).max(1) as u32;
+                let lh = (px_r.bottom().ceil() as i32 - ly + 2).max(1) as u32;
+                let tb_key = compute_toolbar_strip_key(phys_w, phys_h, sf, state);
+                let tb_hit = self
+                    .toolbar_bgra_cache
+                    .as_ref()
+                    .is_some_and(|c| c.key == tb_key && c.width == lw && c.height == lh);
+                if !tb_hit {
+                    if let Some(mut pm) = Pixmap::new(lw, lh) {
+                        draw_left_tool_rail_at(
+                            &mut pm,
+                            font_atlas,
+                            logical_w,
+                            logical_h,
+                            sf,
+                            state,
+                            -(lx as f32),
+                            -(ly as f32),
+                        );
+                        let mut bgra = vec![0u8; (lw as usize) * (lh as usize) * 4];
+                        rgba_to_bgra_slice(&mut bgra, pm.data());
+                        self.toolbar_bgra_cache = Some(CachedStripBgra {
+                            key: tb_key,
+                            x: lx,
+                            y: ly,
+                            width: lw,
+                            height: lh,
+                            bgra,
+                        });
+                    }
+                }
+                if let Some(tb) = &self.toolbar_bgra_cache {
+                    blit_bgra_buf_premul_over_rgba_pixmap(
+                        base_pixmap, &tb.bgra, tb.width, tb.height, tb.x, tb.y,
+                    );
+                }
             }
             if state.extras.show_right_bar {
-                draw_right_inspector_at(
-                    base_pixmap,
-                    font_atlas,
+                let (rp_panel, rp_tab) = right_inspector_panel_and_tab_rects(
                     logical_w,
                     logical_h,
-                    sf,
-                    state,
-                    0.0,
-                    0.0,
+                    state.extras.right_panel_folded,
+                    state.extras.right_panel_width,
+                    state.extras.right_panel_popped_out,
+                    state.extras.right_panel_float_size,
                 );
+                let union_r = if rp_panel.w > 0.0 {
+                    rp_panel.union(&rp_tab)
+                } else {
+                    rp_tab
+                };
+                let rp_px = scale_rect(union_r, sf);
+                let rx = rp_px.x.floor().max(0.0) as i32;
+                let ry = rp_px.y.floor().max(0.0) as i32;
+                let rw = (rp_px.right().ceil() as i32 - rx + 2).max(1) as u32;
+                let rh = (rp_px.bottom().ceil() as i32 - ry + 2).max(1) as u32;
+                let rb_key = compute_right_bar_strip_key(phys_w, phys_h, sf, state);
+                let rb_hit = self
+                    .right_bar_bgra_cache
+                    .as_ref()
+                    .is_some_and(|c| c.key == rb_key && c.width == rw && c.height == rh);
+                if !rb_hit {
+                    if let Some(mut pm) = Pixmap::new(rw, rh) {
+                        draw_right_inspector_at(
+                            &mut pm,
+                            font_atlas,
+                            logical_w,
+                            logical_h,
+                            sf,
+                            state,
+                            -(rx as f32),
+                            -(ry as f32),
+                        );
+                        let mut bgra = vec![0u8; (rw as usize) * (rh as usize) * 4];
+                        rgba_to_bgra_slice(&mut bgra, pm.data());
+                        self.right_bar_bgra_cache = Some(CachedStripBgra {
+                            key: rb_key,
+                            x: rx,
+                            y: ry,
+                            width: rw,
+                            height: rh,
+                            bgra,
+                        });
+                    }
+                }
+                if let Some(rb) = &self.right_bar_bgra_cache {
+                    blit_bgra_buf_premul_over_rgba_pixmap(
+                        base_pixmap, &rb.bgra, rb.width, rb.height, rb.x, rb.y,
+                    );
+                }
             }
             if state.color_picker_open && !state.extras.right_panel_folded {
                 draw_color_picker_for_inspector(
@@ -3141,43 +3331,76 @@ impl TinySkiaCanvas {
         state: &RenderState<'_>,
         clip_page_rect: Option<Rect>,
     ) {
-        let total_screen = proj.rect(page.total_rect());
-        let pdf_screen = proj.rect(Rect::new(
+        let total_page = page.total_rect();
+        let total_screen = proj.rect(total_page);
+        let pdf_rect = Rect::new(
             0.0,
             0.0,
             page.effective_base_width(),
             page.effective_base_height(),
-        ));
+        );
+        let pdf_screen = proj.rect(pdf_rect);
         let theme = state.theme;
+        let pm_rect = Rect::new(0.0, 0.0, pm.width() as f32, pm.height() as f32);
+        let has_pdf_tile = state
+            .page_tiles
+            .iter()
+            .any(|(idx, _, tw, th)| *idx == page_idx && *tw > 0 && *th > 0);
+        let pdf_covers_tile = has_pdf_tile
+            && pdf_screen.x <= 0.0
+            && pdf_screen.y <= 0.0
+            && pdf_screen.right() >= pm_rect.w
+            && pdf_screen.bottom() >= pm_rect.h;
 
-        draw_drop_shadow(pm, total_screen, theme.page_shadow, sf);
-        let paper_bg = if state.extras.invert_paper {
-            theme.paper_dark_bg()
-        } else {
-            [255, 255, 255, 255]
-        };
-        fill_rect(pm, total_screen, paper_bg);
-        match page.kind {
-            PageKind::BlankInserted { guide } => draw_page_guides(
-                pm,
-                page,
-                proj,
-                guide,
-                state.doc.guide_spacing_pt,
-                state.extras.invert_paper,
-            ),
-            PageKind::Original { .. } => {
-                if page.margin_guide != PageGuide::Blank
-                    && page.margins != crate::model::MarginExpansion::ZERO
-                {
-                    draw_page_guides(
-                        pm,
-                        page,
-                        proj,
-                        page.margin_guide,
-                        state.doc.guide_spacing_pt,
-                        state.extras.invert_paper,
-                    );
+        // Skip border shadow, paper fill, and margin guides when an opaque PDF tile covers 100% of this tile!
+        let touches_border = total_screen.x >= -2.0 * sf
+            || total_screen.y >= -2.0 * sf
+            || total_screen.right() <= pm_rect.w + 2.0 * sf
+            || total_screen.bottom() <= pm_rect.h + 2.0 * sf;
+        if !pdf_covers_tile {
+            if touches_border {
+                draw_drop_shadow(pm, total_screen, theme.page_shadow, sf);
+            }
+            let paper_bg = if state.extras.invert_paper {
+                theme.paper_dark_bg()
+            } else {
+                [255, 255, 255, 255]
+            };
+            if total_screen.x <= 0.0
+                && total_screen.y <= 0.0
+                && total_screen.right() >= pm_rect.w
+                && total_screen.bottom() >= pm_rect.h
+            {
+                pm.fill(to_color(paper_bg));
+            } else {
+                fill_rect(pm, total_screen, paper_bg);
+            }
+            match page.kind {
+                PageKind::BlankInserted { guide } => draw_page_guides(
+                    pm,
+                    page,
+                    proj,
+                    guide,
+                    state.doc.guide_spacing_pt,
+                    state.extras.invert_paper,
+                    clip_page_rect,
+                    None,
+                ),
+                PageKind::Original { .. } => {
+                    if page.margin_guide != PageGuide::Blank
+                        && page.margins != crate::model::MarginExpansion::ZERO
+                    {
+                        draw_page_guides(
+                            pm,
+                            page,
+                            proj,
+                            page.margin_guide,
+                            state.doc.guide_spacing_pt,
+                            state.extras.invert_paper,
+                            clip_page_rect,
+                            has_pdf_tile.then_some(pdf_rect),
+                        );
+                    }
                 }
             }
         }
@@ -3191,10 +3414,22 @@ impl TinySkiaCanvas {
             theme,
             state.page_tiles,
         );
-        draw_placed_images(pm, &mut self.decoded_placed_images, page_idx, page, proj);
+        draw_placed_images(
+            pm,
+            &mut self.decoded_placed_images,
+            page_idx,
+            page,
+            proj,
+            clip_page_rect,
+        );
         if state.text_selection_page == Some(page_idx) && !state.text_selection_rects.is_empty() {
             let sel_col = with_alpha(theme.accent, 88);
             for sel_r in state.text_selection_rects {
+                if let Some(cr) = clip_page_rect {
+                    if !sel_r.intersects(&cr) {
+                        continue;
+                    }
+                }
                 fill_rect(pm, proj.rect(*sel_r), sel_col);
             }
         }
@@ -3207,10 +3442,18 @@ impl TinySkiaCanvas {
             proj,
             state,
             &mut dummy_overflow,
+            clip_page_rect,
         );
-        draw_margin_handle_tabs(pm, total_screen, theme, sf, None);
+        if touches_border {
+            draw_margin_handle_tabs(pm, total_screen, theme, sf, None);
+        }
         if page_idx == state.page_index {
             for m in state.search_matches {
+                if let Some(cr) = clip_page_rect {
+                    if !m.intersects(&cr) {
+                        continue;
+                    }
+                }
                 let sr = proj.rect(*m);
                 fill_rect(pm, sr, [255, 220, 60, 105]);
                 stroke_rect(pm, sr, [215, 160, 0, 220], 1.0 * sf, None);
@@ -3227,6 +3470,129 @@ impl TinySkiaCanvas {
             state,
             clip_page_rect,
         );
+    }
+
+    /// Inserts or replaces a cached whole-page BGRA entry in-place for `page_idx`,
+    /// evicting oldest entries if either count or byte budget is exceeded.
+    #[allow(clippy::too_many_arguments)]
+    fn store_page_bgra_entry(
+        &mut self,
+        page_index: usize,
+        content_key: u64,
+        base_content_key: u64,
+        scale_px: f32,
+        width: u32,
+        height: u32,
+        pad_px: i32,
+        rgba_src: &[u8],
+    ) -> usize {
+        let needed = (width as usize) * (height as usize) * 4;
+        if let Some(pos) = self
+            .page_bgra_cache
+            .iter()
+            .position(|c| c.page_index == page_index)
+        {
+            let mut entry = self.page_bgra_cache.remove(pos);
+            entry.content_key = content_key;
+            entry.base_content_key = base_content_key;
+            entry.scale_px = scale_px;
+            entry.width = width;
+            entry.height = height;
+            entry.pad_px = pad_px;
+            entry.bgra.resize(needed, 0);
+            rgba_to_bgra_slice(&mut entry.bgra, rgba_src);
+            // Evict oldest other pages if over byte budget
+            while !self.page_bgra_cache.is_empty()
+                && (self.page_bgra_cache.len() >= MAX_CACHED_PAGES_BGRA
+                    || self
+                        .page_bgra_cache
+                        .iter()
+                        .map(|c| c.bgra.len())
+                        .sum::<usize>()
+                        + needed
+                        > MAX_PAGE_BGRA_BYTES)
+            {
+                self.page_bgra_cache.remove(0);
+            }
+            self.page_bgra_cache.push(entry);
+            return self.page_bgra_cache.len() - 1;
+        }
+        while !self.page_bgra_cache.is_empty()
+            && (self.page_bgra_cache.len() >= MAX_CACHED_PAGES_BGRA
+                || self
+                    .page_bgra_cache
+                    .iter()
+                    .map(|c| c.bgra.len())
+                    .sum::<usize>()
+                    + needed
+                    > MAX_PAGE_BGRA_BYTES)
+        {
+            self.page_bgra_cache.remove(0);
+        }
+        let mut bgra = vec![0u8; needed];
+        rgba_to_bgra_slice(&mut bgra, rgba_src);
+        self.page_bgra_cache.push(CachedPageBgra {
+            page_index,
+            content_key,
+            base_content_key,
+            scale_px,
+            width,
+            height,
+            pad_px,
+            bgra,
+        });
+        self.page_bgra_cache.len() - 1
+    }
+
+    /// Inserts or replaces a cached 512x512 tile entry in-place for `(page_index, tile_x, tile_y)`,
+    /// pruning stale content revisions for that page and enforcing count + byte caps.
+    #[allow(clippy::too_many_arguments)]
+    fn store_page_tile_bgra_entry(
+        &mut self,
+        page_index: usize,
+        content_key: u64,
+        tile_x: u32,
+        tile_y: u32,
+        width: u32,
+        height: u32,
+        rgba_src: &[u8],
+    ) -> usize {
+        let needed = (width as usize) * (height as usize) * 4;
+        // Reuse existing buffer for the exact `(page_index, tile_x, tile_y)` slot if present.
+        let existing = self.page_tile_bgra_cache.iter().position(|t| {
+            t.page_index == page_index && t.tile_x == tile_x && t.tile_y == tile_y
+        });
+        let mut reused_buf = existing.map(|pos| self.page_tile_bgra_cache.remove(pos).bgra);
+        // Drop any other stale tiles for this page from older revisions/zoom scales.
+        self.page_tile_bgra_cache
+            .retain(|t| t.page_index != page_index || t.content_key == content_key);
+
+        while !self.page_tile_bgra_cache.is_empty()
+            && (self.page_tile_bgra_cache.len() >= MAX_CACHED_TILE_CHUNKS
+                || self
+                    .page_tile_bgra_cache
+                    .iter()
+                    .map(|t| t.bgra.len())
+                    .sum::<usize>()
+                    + needed
+                    > MAX_TILE_CHUNK_BYTES)
+        {
+            self.page_tile_bgra_cache.remove(0);
+        }
+
+        let mut bgra = reused_buf.take().unwrap_or_default();
+        bgra.resize(needed, 0);
+        rgba_to_bgra_slice(&mut bgra, rgba_src);
+        self.page_tile_bgra_cache.push(CachedPageTileBgra {
+            page_index,
+            content_key,
+            tile_x,
+            tile_y,
+            width,
+            height,
+            bgra,
+        });
+        self.page_tile_bgra_cache.len() - 1
     }
 
     /// 500–2,000+ FPS Live Zoom Fast Path.
@@ -3247,15 +3613,14 @@ impl TinySkiaCanvas {
         let usable_h_px = ((logical_h - STATUSLINE_HEIGHT).max(0.0) * sf)
             .ceil()
             .clamp(0.0, phys_h as f32) as u32;
-        let visible_pages = vp.visible_pages(state.doc);
+        let visible_pages = vp.visible_pages_with_rects(state.doc);
 
         // Fill usable canvas area with premultiplied canvas_bg BGRA u32 ONLY if not fully
         // covered by an opaque zoomed-in page (eliminates 8 MB redundant overdraw at 1080p!).
         let pm_bg = to_color(state.theme.canvas_bg).premultiply().to_color_u8();
         let bg_u32 = u32::from_ne_bytes([pm_bg.blue(), pm_bg.green(), pm_bg.red(), pm_bg.alpha()]);
         let usable_bytes = (phys_w as usize) * (usable_h_px as usize) * 4;
-        let fully_covered = visible_pages.iter().any(|&pidx| {
-            let ts = vp.page_total_screen_rect(state.doc, pidx);
+        let fully_covered = visible_pages.iter().any(|&(_, ts)| {
             ts.x * sf <= 0.0
                 && ts.y * sf <= 0.0
                 && ts.right() * sf >= phys_w as f32
@@ -3266,7 +3631,7 @@ impl TinySkiaCanvas {
         }
 
         let pad_px = (18.0 * sf).ceil() as i32;
-        for &page_idx in &visible_pages {
+        for &(page_idx, total_screen) in &visible_pages {
             let page = state.doc.pages.get(page_idx)?;
             let base_key = compute_page_base_key(page_idx, sf, state);
 
@@ -3305,27 +3670,21 @@ impl TinySkiaCanvas {
                     sf,
                 };
                 self.render_page_into_pixmap(&mut pm, page_idx, page, proj, sf, state, None);
-                let mut bgra = vec![0u8; (cw as usize) * (ch as usize) * 4];
-                rgba_to_bgra_slice(&mut bgra, pm.data());
-                let content_key = compute_page_bgra_key(page_idx, preview_s_px / sf.max(1.0), sf, state);
-                if self.page_bgra_cache.len() >= MAX_CACHED_PAGES_BGRA {
-                    self.page_bgra_cache.remove(0);
-                }
-                self.page_bgra_cache.push(CachedPageBgra {
-                    page_index: page_idx,
+                let content_key =
+                    compute_page_bgra_key(page_idx, preview_s_px / sf.max(1.0), sf, state);
+                self.store_page_bgra_entry(
+                    page_idx,
                     content_key,
-                    base_content_key: base_key,
-                    scale_px: preview_s_px,
-                    width: cw,
-                    height: ch,
+                    base_key,
+                    preview_s_px,
+                    cw,
+                    ch,
                     pad_px,
-                    bgra,
-                });
-                self.page_bgra_cache.len() - 1
+                    pm.data(),
+                )
             };
 
             let cached = &self.page_bgra_cache[idx];
-            let total_screen = vp.page_total_screen_rect(state.doc, page_idx);
             let s_px = vp.scale() * sf;
             let ratio = s_px / cached.scale_px.max(1e-4);
             let scaled_pad = cached.pad_px as f32 * ratio;
@@ -3345,6 +3704,7 @@ impl TinySkiaCanvas {
                 dst_y,
                 dst_w,
                 dst_h,
+                &mut self.scale_x_lut,
             );
         }
 
@@ -3380,16 +3740,14 @@ impl TinySkiaCanvas {
         let usable_h_px = ((logical_h - STATUSLINE_HEIGHT).max(0.0) * sf)
             .ceil()
             .clamp(0.0, phys_h as f32) as u32;
-        let visible_pages = vp.visible_pages(state.doc);
+        let visible_pages = vp.visible_pages_with_rects(state.doc);
 
-        // 1. Fill usable canvas area directly with premultiplied canvas_bg BGRA u32
-        // Fill usable canvas area with premultiplied canvas_bg BGRA u32 ONLY if not fully
+        // 1. Fill usable canvas area with premultiplied canvas_bg BGRA u32 ONLY if not fully
         // covered by an opaque zoomed-in page (eliminates 8 MB redundant overdraw at 1080p!).
         let pm_bg = to_color(state.theme.canvas_bg).premultiply().to_color_u8();
         let bg_u32 = u32::from_ne_bytes([pm_bg.blue(), pm_bg.green(), pm_bg.red(), pm_bg.alpha()]);
         let usable_bytes = (phys_w as usize) * (usable_h_px as usize) * 4;
-        let fully_covered = visible_pages.iter().any(|&pidx| {
-            let ts = vp.page_total_screen_rect(state.doc, pidx);
+        let fully_covered = visible_pages.iter().any(|&(_, ts)| {
             ts.x * sf <= 0.0
                 && ts.y * sf <= 0.0
                 && ts.right() * sf >= phys_w as f32
@@ -3402,14 +3760,13 @@ impl TinySkiaCanvas {
         // 2. Blit each visible page (monolithic BGRA cache <= 1600px; 512x512 tiled BGRA cache when zoomed in!)
         let pad_px = (18.0 * sf).ceil() as i32;
         let s_px = vp.scale() * sf;
-        for &page_idx in &visible_pages {
+        for &(page_idx, total_screen) in &visible_pages {
             let page = state.doc.pages.get(page_idx)?;
             let content_key = compute_page_bgra_key(page_idx, vp.scale(), sf, state);
             let total_w_px = (page.total_width() * s_px).ceil().max(1.0) as u32;
             let total_h_px = (page.total_height() * s_px).ceil().max(1.0) as u32;
             let cw = total_w_px + (pad_px as u32) * 2;
             let ch = total_h_px + (pad_px as u32) * 2;
-            let total_screen = vp.page_total_screen_rect(state.doc, page_idx);
             let page_dst_x = (total_screen.x * sf).round() as i32 - pad_px;
             let page_dst_y = (total_screen.y * sf).round() as i32 - pad_px;
 
@@ -3433,23 +3790,17 @@ impl TinySkiaCanvas {
                         sf,
                     };
                     self.render_page_into_pixmap(&mut pm, page_idx, page, proj, sf, state, None);
-                    let mut bgra = vec![0u8; (cw as usize) * (ch as usize) * 4];
-                    rgba_to_bgra_slice(&mut bgra, pm.data());
                     let base_key = compute_page_base_key(page_idx, sf, state);
-                    if self.page_bgra_cache.len() >= MAX_CACHED_PAGES_BGRA {
-                        self.page_bgra_cache.remove(0);
-                    }
-                    self.page_bgra_cache.push(CachedPageBgra {
-                        page_index: page_idx,
+                    self.store_page_bgra_entry(
+                        page_idx,
                         content_key,
-                        base_content_key: base_key,
-                        scale_px: s_px,
-                        width: cw,
-                        height: ch,
+                        base_key,
+                        s_px,
+                        cw,
+                        ch,
                         pad_px,
-                        bgra,
-                    });
-                    self.page_bgra_cache.len() - 1
+                        pm.data(),
+                    )
                 };
                 let cached = &self.page_bgra_cache[idx];
                 blit_bgra_buf_clipped(
@@ -3498,8 +3849,24 @@ impl TinySkiaCanvas {
                             }
                             self.page_tile_bgra_cache.len() - 1
                         } else {
-                            let mut pm = Pixmap::new(tile_w, tile_h)?;
-                            pm.fill(to_color(state.theme.canvas_bg));
+                            // Reuse scratch tile Pixmap when dimensions match (avoids 1 MiB alloc+free per tile!).
+                            let mut pm = match self.scratch_tile_pixmap.take() {
+                                Some(existing)
+                                    if existing.width() == tile_w
+                                        && existing.height() == tile_h =>
+                                {
+                                    existing
+                                }
+                                _ => Pixmap::new(tile_w, tile_h)?,
+                            };
+                            // Only fill canvas_bg if tile touches the outside margin padding (saves 1 MiB fill on interior tiles!)
+                            let tile_inside_page = tile_ox >= pad_px as u32
+                                && tile_oy >= pad_px as u32
+                                && tile_ox + tile_w <= pad_px as u32 + total_w_px
+                                && tile_oy + tile_h <= pad_px as u32 + total_h_px;
+                            if !tile_inside_page {
+                                pm.fill(to_color(state.theme.canvas_bg));
+                            }
                             let proj = PageProjector {
                                 origin_px: Point::new(
                                     pad_px as f32 + page.margins.left * s_px - tile_ox as f32,
@@ -3523,21 +3890,19 @@ impl TinySkiaCanvas {
                                 state,
                                 Some(tile_page_rect),
                             );
-                            let mut bgra = vec![0u8; (tile_w as usize) * (tile_h as usize) * 4];
-                            rgba_to_bgra_slice(&mut bgra, pm.data());
-                            if self.page_tile_bgra_cache.len() >= MAX_CACHED_TILE_CHUNKS {
-                                self.page_tile_bgra_cache.remove(0);
-                            }
-                            self.page_tile_bgra_cache.push(CachedPageTileBgra {
-                                page_index: page_idx,
+                            let idx = self.store_page_tile_bgra_entry(
+                                page_idx,
                                 content_key,
-                                tile_x: tx,
-                                tile_y: ty,
-                                width: tile_w,
-                                height: tile_h,
-                                bgra,
-                            });
-                            self.page_tile_bgra_cache.len() - 1
+                                tx,
+                                ty,
+                                tile_w,
+                                tile_h,
+                                pm.data(),
+                            );
+                            if tile_w == PAGE_TILE_PX && tile_h == PAGE_TILE_PX {
+                                self.scratch_tile_pixmap = Some(pm);
+                            }
+                            idx
                         };
                         let tile = &self.page_tile_bgra_cache[idx];
                         blit_bgra_buf_clipped(
@@ -3587,8 +3952,8 @@ impl TinySkiaCanvas {
         // 3. Blit cached left chrome (slim Left Tool Rail in docked mode, or legacy Pen toolbar)
         if state.extras.use_docked_chrome {
             if state.extras.show_left_rail {
-                let (lr_panel, lr_tab, _) =
-                    left_rail_hit_rects(logical_w, logical_h, state.toolbar_folded);
+                let (lr_panel, lr_tab) =
+                    left_rail_panel_and_tab_rects(logical_w, logical_h, state.toolbar_folded);
                 let union_l = lr_panel.union(&lr_tab);
                 let px_r = scale_rect(union_l, sf);
                 let lx = px_r.x.floor().max(0.0) as i32;
@@ -3631,22 +3996,13 @@ impl TinySkiaCanvas {
                 }
             }
             if state.extras.show_right_bar {
-                let (rp_panel, rp_tab, _) = right_inspector_hit_rects(
+                let (rp_panel, rp_tab) = right_inspector_panel_and_tab_rects(
                     logical_w,
                     logical_h,
                     state.extras.right_panel_folded,
                     state.extras.right_panel_width,
                     state.extras.right_panel_popped_out,
                     state.extras.right_panel_float_size,
-                    state.extras.right_section_weights,
-                    state.palette_colors.len(),
-                    state.extras.stamps.len(),
-                    state.doc.page_count(),
-                    state.extras.pages_scroll,
-                    state.doc.bookmarks.len(),
-                    state.extras.outline,
-                    state.extras.marks,
-                    state.extras.toc_scroll,
                 );
                 let union_r = if rp_panel.w > 0.0 {
                     rp_panel.union(&rp_tab)
@@ -3745,7 +4101,7 @@ impl TinySkiaCanvas {
             }
 
             if state.extras.show_right_bar {
-                if let Some((rb_panel, _)) = right_bar_hit_rects(logical_w, logical_h, true) {
+                if let Some(rb_panel) = right_bar_panel_rect(logical_w, logical_h, true) {
                     let rb_px = scale_rect(rb_panel, sf);
                     let rb_x = rb_px.x.floor() as i32;
                     let rb_y = rb_px.y.floor() as i32;
@@ -3886,6 +4242,7 @@ fn blit_bgra_buf_scaled_clipped(
     dst_y: i32,
     scaled_w: u32,
     scaled_h: u32,
+    x_lut: &mut Vec<usize>,
 ) {
     if src_w == 0 || src_h == 0 || scaled_w == 0 || scaled_h == 0 || dst_w == 0 || dst_h == 0 {
         return;
@@ -3914,9 +4271,11 @@ fn blit_bgra_buf_scaled_clipped(
         let s_stride = src_w as usize;
         let dx0_u = dx0 as usize;
         let dy0_u = dy0 as usize;
-        // Precompute X source indices once for the entire blit (saves 1,080x repeated fixed-point math
-        // and allows branchless L1-resident inner row copies -> ~1,000-1,500+ FPS at 1080p!).
-        let mut x_lut = Vec::with_capacity(cw);
+        // Reuse caller's scratch x_lut buffer across zoom frames (zero heap allocations!).
+        x_lut.clear();
+        if x_lut.capacity() < cw {
+            x_lut.reserve(cw - x_lut.capacity());
+        }
         let mut fx = start_fx;
         for _ in 0..cw {
             x_lut.push(((fx >> 16) as usize).min(max_sx));
@@ -3930,8 +4289,6 @@ fn blit_bgra_buf_scaled_clipped(
             fy += step_y;
             let d_start = (dy0_u + row) * d_stride + dx0_u;
             if sy == prev_sy {
-                // When zooming IN (ratio > 1), consecutive destination rows map to the exact same
-                // source row -> ultra-fast memcpy of the already-scaled previous destination row!
                 let (before, after) = dst_u32.split_at_mut(d_start);
                 after[..cw].copy_from_slice(&before[prev_d_start..prev_d_start + cw]);
             } else {
@@ -4004,6 +4361,38 @@ fn blit_bgra_buf_clipped(
     }
 }
 
+#[inline(always)]
+fn div255_u32(x: u32) -> u32 {
+    ((x + 128) * 257) >> 16
+}
+
+/// SWAR u32 premultiplied-alpha Porter-Duff SourceOver (`s_px` over `d_px`, same channel layout).
+#[inline(always)]
+fn premul_over_u32(d_px: u32, s_px: u32) -> u32 {
+    let sa = s_px >> 24;
+    if sa == 0 {
+        return d_px;
+    }
+    if sa == 255 {
+        return s_px;
+    }
+    let inv = 255 - sa;
+    let d_rb = d_px & 0x00FF_00FF;
+    let d_ga = (d_px >> 8) & 0x00FF_00FF;
+    let t_rb = d_rb * inv + 0x0080_0080;
+    let t_ga = d_ga * inv + 0x0080_0080;
+    let out_rb = ((t_rb + ((t_rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let out_ga = ((t_ga + ((t_ga >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let s_rb = s_px & 0x00FF_00FF;
+    let s_ga = (s_px >> 8) & 0x00FF_00FF;
+    (s_rb + out_rb) | ((s_ga + out_ga) << 8)
+}
+
+#[inline(always)]
+fn swap_rb_u32(px: u32) -> u32 {
+    (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16)
+}
+
 fn blit_bgra_buf_premul_over(
     dst: &mut [u8],
     dst_w: u32,
@@ -4027,28 +4416,133 @@ fn blit_bgra_buf_premul_over(
     if cw <= 0 || ch <= 0 {
         return;
     }
+    let cw_u = cw as usize;
+    let (dp, dst_u32, ds) = unsafe { dst.align_to_mut::<u32>() };
+    let (sp, src_u32, ss) = unsafe { src.align_to::<u32>() };
+    if dp.is_empty() && ds.is_empty() && sp.is_empty() && ss.is_empty() {
+        let s_stride = sw as usize;
+        let d_stride = dw as usize;
+        let sx0_u = sx0 as usize;
+        let dx0_u = dx0 as usize;
+        for row in 0..ch as usize {
+            let s_off = (sy0 as usize + row) * s_stride + sx0_u;
+            let d_off = (dy0 as usize + row) * d_stride + dx0_u;
+            let s_row = &src_u32[s_off..s_off + cw_u];
+            let d_row = &mut dst_u32[d_off..d_off + cw_u];
+            for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
+                let sa = s >> 24;
+                if sa == 255 {
+                    *d = s;
+                } else if sa != 0 {
+                    *d = premul_over_u32(*d, s);
+                }
+            }
+        }
+        return;
+    }
     let s_stride = sw as usize * 4;
     let d_stride = dw as usize * 4;
+    let sx0_b = sx0 as usize * 4;
+    let dx0_b = dx0 as usize * 4;
     for row in 0..ch as usize {
-        let s_row = (sy0 as usize + row) * s_stride + sx0 as usize * 4;
-        let d_row = (dy0 as usize + row) * d_stride + dx0 as usize * 4;
-        for col in 0..cw as usize {
-            let si = s_row + col * 4;
-            let sa = src[si + 3] as u32;
+        let s_row = (sy0 as usize + row) * s_stride + sx0_b;
+        let d_row = (dy0 as usize + row) * d_stride + dx0_b;
+        let s_slice = &src[s_row..s_row + cw_u * 4];
+        let d_slice = &mut dst[d_row..d_row + cw_u * 4];
+        for (d, s) in d_slice.chunks_exact_mut(4).zip(s_slice.chunks_exact(4)) {
+            let sa = s[3] as u32;
             if sa == 0 {
                 continue;
             }
-            let di = d_row + col * 4;
             if sa == 255 {
-                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                d.copy_from_slice(s);
             } else {
                 let inv = 255 - sa;
-                dst[di] = (src[si] as u32 + (dst[di] as u32 * inv + 127) / 255).min(255) as u8;
-                dst[di + 1] =
-                    (src[si + 1] as u32 + (dst[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
-                dst[di + 2] =
-                    (src[si + 2] as u32 + (dst[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
-                dst[di + 3] = (sa + (dst[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                d[0] = (s[0] as u32 + div255_u32(d[0] as u32 * inv)).min(255) as u8;
+                d[1] = (s[1] as u32 + div255_u32(d[1] as u32 * inv)).min(255) as u8;
+                d[2] = (s[2] as u32 + div255_u32(d[2] as u32 * inv)).min(255) as u8;
+                d[3] = (sa + div255_u32(d[3] as u32 * inv)).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// Blits a cached BGRA strip (premultiplied) onto an RGBA `Pixmap` via SWAR `u32` SourceOver.
+fn blit_bgra_buf_premul_over_rgba_pixmap(
+    dst: &mut Pixmap,
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_x: i32,
+    dst_y: i32,
+) {
+    let dw = dst.width() as i64;
+    let dh = dst.height() as i64;
+    let sw = src_w as i64;
+    let sh = src_h as i64;
+    let sx0 = (-(dst_x as i64)).max(0);
+    let sy0 = (-(dst_y as i64)).max(0);
+    let dx0 = (dst_x as i64).max(0);
+    let dy0 = (dst_y as i64).max(0);
+    let cw = (sw - sx0).min(dw - dx0);
+    let ch = (sh - sy0).min(dh - dy0);
+    if cw <= 0 || ch <= 0 {
+        return;
+    }
+    let cw_u = cw as usize;
+    let ddata = dst.data_mut();
+    let (dp, dst_u32, ds) = unsafe { ddata.align_to_mut::<u32>() };
+    let (sp, src_u32, ss) = unsafe { src_bgra.align_to::<u32>() };
+    if dp.is_empty() && ds.is_empty() && sp.is_empty() && ss.is_empty() {
+        let s_stride = sw as usize;
+        let d_stride = dw as usize;
+        let sx0_u = sx0 as usize;
+        let dx0_u = dx0 as usize;
+        for row in 0..ch as usize {
+            let s_off = (sy0 as usize + row) * s_stride + sx0_u;
+            let d_off = (dy0 as usize + row) * d_stride + dx0_u;
+            let s_row = &src_u32[s_off..s_off + cw_u];
+            let d_row = &mut dst_u32[d_off..d_off + cw_u];
+            for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
+                let sa = s >> 24;
+                if sa == 0 {
+                    continue;
+                }
+                let s_rgba = swap_rb_u32(s);
+                if sa == 255 {
+                    *d = s_rgba;
+                } else {
+                    *d = premul_over_u32(*d, s_rgba);
+                }
+            }
+        }
+        return;
+    }
+    let s_stride = sw as usize * 4;
+    let d_stride = dw as usize * 4;
+    let sx0_b = sx0 as usize * 4;
+    let dx0_b = dx0 as usize * 4;
+    for row in 0..ch as usize {
+        let s_row = (sy0 as usize + row) * s_stride + sx0_b;
+        let d_row = (dy0 as usize + row) * d_stride + dx0_b;
+        let s_slice = &src_bgra[s_row..s_row + cw_u * 4];
+        let d_slice = &mut ddata[d_row..d_row + cw_u * 4];
+        for (d, s) in d_slice.chunks_exact_mut(4).zip(s_slice.chunks_exact(4)) {
+            let sa = s[3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            if sa == 255 {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            } else {
+                let inv = 255 - sa;
+                d[0] = (s[2] as u32 + div255_u32(d[0] as u32 * inv)).min(255) as u8;
+                d[1] = (s[1] as u32 + div255_u32(d[1] as u32 * inv)).min(255) as u8;
+                d[2] = (s[0] as u32 + div255_u32(d[2] as u32 * inv)).min(255) as u8;
+                d[3] = (sa + div255_u32(d[3] as u32 * inv)).min(255) as u8;
             }
         }
     }
@@ -4076,32 +4570,59 @@ fn blit_rgba_pixmap_premul_over_bgra_buf(
         return;
     }
     let sdata = src.data();
+    let cw_u = cw as usize;
+    let (dp, dst_u32, ds) = unsafe { dst.align_to_mut::<u32>() };
+    let (sp, src_u32, ss) = unsafe { sdata.align_to::<u32>() };
+    if dp.is_empty() && ds.is_empty() && sp.is_empty() && ss.is_empty() {
+        let s_stride = sw as usize;
+        let d_stride = dw as usize;
+        let sx0_u = sx0 as usize;
+        let dx0_u = dx0 as usize;
+        for row in 0..ch as usize {
+            let s_off = (sy0 as usize + row) * s_stride + sx0_u;
+            let d_off = (dy0 as usize + row) * d_stride + dx0_u;
+            let s_row = &src_u32[s_off..s_off + cw_u];
+            let d_row = &mut dst_u32[d_off..d_off + cw_u];
+            for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
+                let sa = s >> 24;
+                if sa == 0 {
+                    continue;
+                }
+                let s_bgra = swap_rb_u32(s);
+                if sa == 255 {
+                    *d = s_bgra;
+                } else {
+                    *d = premul_over_u32(*d, s_bgra);
+                }
+            }
+        }
+        return;
+    }
     let s_stride = sw as usize * 4;
     let d_stride = dw as usize * 4;
+    let sx0_b = sx0 as usize * 4;
+    let dx0_b = dx0 as usize * 4;
     for row in 0..ch as usize {
-        let s_row = (sy0 as usize + row) * s_stride + sx0 as usize * 4;
-        let d_row = (dy0 as usize + row) * d_stride + dx0 as usize * 4;
-        for col in 0..cw as usize {
-            let si = s_row + col * 4;
-            let sa = sdata[si + 3] as u32;
+        let s_row = (sy0 as usize + row) * s_stride + sx0_b;
+        let d_row = (dy0 as usize + row) * d_stride + dx0_b;
+        let s_slice = &sdata[s_row..s_row + cw_u * 4];
+        let d_slice = &mut dst[d_row..d_row + cw_u * 4];
+        for (d, s) in d_slice.chunks_exact_mut(4).zip(s_slice.chunks_exact(4)) {
+            let sa = s[3] as u32;
             if sa == 0 {
                 continue;
             }
-            let di = d_row + col * 4;
-            let sr = sdata[si] as u32;
-            let sg = sdata[si + 1] as u32;
-            let sb = sdata[si + 2] as u32;
             if sa == 255 {
-                dst[di] = sb as u8;
-                dst[di + 1] = sg as u8;
-                dst[di + 2] = sr as u8;
-                dst[di + 3] = 255;
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
             } else {
                 let inv = 255 - sa;
-                dst[di] = (sb + (dst[di] as u32 * inv + 127) / 255).min(255) as u8;
-                dst[di + 1] = (sg + (dst[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
-                dst[di + 2] = (sr + (dst[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
-                dst[di + 3] = (sa + (dst[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                d[0] = (s[2] as u32 + div255_u32(d[0] as u32 * inv)).min(255) as u8;
+                d[1] = (s[1] as u32 + div255_u32(d[1] as u32 * inv)).min(255) as u8;
+                d[2] = (s[0] as u32 + div255_u32(d[2] as u32 * inv)).min(255) as u8;
+                d[3] = (sa + div255_u32(d[3] as u32 * inv)).min(255) as u8;
             }
         }
     }
@@ -4211,7 +4732,17 @@ fn compute_right_bar_strip_key(phys_w: u32, phys_h: u32, sf: f32, state: &Render
     state.eraser_radius.to_bits().hash(&mut h);
     state.page_index.hash(&mut h);
     state.doc.page_count().hash(&mut h);
-    state.doc.revision.hash(&mut h);
+    for pg in state
+        .doc
+        .pages
+        .iter()
+        .skip(state.extras.pages_scroll)
+        .take(16)
+    {
+        (pg.total_width().round() as i32).hash(&mut h);
+        (pg.total_height().round() as i32).hash(&mut h);
+        pg.rotation_deg.hash(&mut h);
+    }
     state.extras.toc_open.hash(&mut h);
     state.extras.toc_scroll.hash(&mut h);
     state.extras.pages_scroll.hash(&mut h);
@@ -4369,16 +4900,24 @@ fn compute_chrome_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>
         w.to_bits().hash(&mut h);
     }
     state.extras.search_bar_open.hash(&mut h);
-    state.extras.search_query.hash(&mut h);
-    state.extras.search_results.len().hash(&mut h);
-    state.extras.search_selected.hash(&mut h);
+    if state.extras.search_bar_open {
+        state.extras.search_query.hash(&mut h);
+        state.extras.search_results.len().hash(&mut h);
+        state.extras.search_selected.hash(&mut h);
+    }
     state.extras.stamp_editor_open.hash(&mut h);
-    state.extras.stamp_editor_name.hash(&mut h);
-    state.extras.stamp_editor_icon.hash(&mut h);
+    if state.extras.stamp_editor_open {
+        state.extras.stamp_editor_name.hash(&mut h);
+        state.extras.stamp_editor_icon.hash(&mut h);
+    }
     state.extras.close_confirm_open.hash(&mut h);
-    state.extras.close_confirm_selected.hash(&mut h);
+    if state.extras.close_confirm_open {
+        state.extras.close_confirm_selected.hash(&mut h);
+    }
     state.extras.bookmark_editor_open.hash(&mut h);
-    state.extras.bookmark_editor_name.hash(&mut h);
+    if state.extras.bookmark_editor_open {
+        state.extras.bookmark_editor_name.hash(&mut h);
+    }
     state.extras.active_text_family.hash(&mut h);
     state.extras.active_text_size_pt.to_bits().hash(&mut h);
     state.extras.active_text_bold.hash(&mut h);
@@ -4432,24 +4971,32 @@ fn compute_chrome_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>
     state.selected_shapes.hash(&mut h);
 
     state.command_line.hash(&mut h);
-    state.command_suggestions.hash(&mut h);
-    state.command_suggest_selected.hash(&mut h);
-    state.command_autofill.hash(&mut h);
+    if state.mode == RenderMode::Command {
+        state.command_suggestions.hash(&mut h);
+        state.command_suggest_selected.hash(&mut h);
+        state.command_autofill.hash(&mut h);
+    }
     state.status_toast.hash(&mut h);
     state.scan_status.hash(&mut h);
     state.copen_open.hash(&mut h);
-    state.copen_selected.hash(&mut h);
+    if state.copen_open {
+        state.copen_selected.hash(&mut h);
+    }
     state.settings_open.hash(&mut h);
-    state.settings_selected.hash(&mut h);
-    state.settings_rows.len().hash(&mut h);
-    for row in state.settings_rows {
-        row.label.hash(&mut h);
-        row.value.hash(&mut h);
-        row.hint.hash(&mut h);
+    if state.settings_open {
+        state.settings_selected.hash(&mut h);
+        state.settings_rows.len().hash(&mut h);
+        for row in state.settings_rows {
+            row.label.hash(&mut h);
+            row.value.hash(&mut h);
+            row.hint.hash(&mut h);
+        }
     }
     state.help_open.hash(&mut h);
-    state.help_scroll.hash(&mut h);
-    state.help_lines.hash(&mut h);
+    if state.help_open {
+        state.help_scroll.hash(&mut h);
+        state.help_lines.hash(&mut h);
+    }
     state.pinned_popover_field.hash(&mut h);
 
     hash_theme(&mut h, state.theme);
@@ -4685,10 +5232,19 @@ fn restore_damage_region(dst: &mut Pixmap, src: &Pixmap, dmg: DamageRect) {
 
 #[inline]
 fn rgba_to_bgra_slice(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        let px = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
-        let bgra = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
-        d.copy_from_slice(&bgra.to_ne_bytes());
+    let (dp, dst_u32, ds) = unsafe { dst.align_to_mut::<u32>() };
+    let (sp, src_u32, ss) = unsafe { src.align_to::<u32>() };
+    if dp.is_empty() && ds.is_empty() && sp.is_empty() && ss.is_empty() {
+        for (d, &px) in dst_u32.iter_mut().zip(src_u32.iter()) {
+            *d = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+        }
+    } else {
+        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
     }
 }
 
@@ -4865,7 +5421,18 @@ fn draw_page_tile(
             if invert_paper {
                 invert_pixmap_for_dark_theme(&mut pm, theme.paper_dark_bg(), theme.paper_dark_fg());
             }
-            if scaled_tiles.len() >= MAX_SCALED_TILES {
+            // Replace any stale cached entry for the same page_idx so zoom/rotation/theme toggles never bloat RAM.
+            scaled_tiles.retain(|(k, _)| k.0 != page_idx);
+            let pm_bytes = pm.data().len();
+            while !scaled_tiles.is_empty()
+                && (scaled_tiles.len() >= MAX_SCALED_TILES
+                    || scaled_tiles
+                        .iter()
+                        .map(|(_, p)| p.data().len())
+                        .sum::<usize>()
+                        + pm_bytes
+                        > MAX_SCALED_TILE_BYTES)
+            {
                 scaled_tiles.remove(0);
             }
             scaled_tiles.push((key, pm));
@@ -4891,6 +5458,24 @@ fn draw_page_tile(
         invert_paper,
         theme,
     );
+}
+
+#[inline]
+fn build_dark_gray_lut(dark_bg: [u8; 4], dark_fg: [u8; 4]) -> [[u8; 3]; 256] {
+    let br = dark_bg[0] as f32;
+    let bg = dark_bg[1] as f32;
+    let bb = dark_bg[2] as f32;
+    let dr = dark_fg[0] as f32 - br;
+    let dg = dark_fg[1] as f32 - bg;
+    let db = dark_fg[2] as f32 - bb;
+    let mut lut = [[0u8; 3]; 256];
+    for (l, entry) in lut.iter_mut().enumerate() {
+        let inv = (255 - l) as f32 * (1.0 / 255.0);
+        entry[0] = (br + dr * inv).clamp(0.0, 255.0) as u8;
+        entry[1] = (bg + dg * inv).clamp(0.0, 255.0) as u8;
+        entry[2] = (bb + db * inv).clamp(0.0, 255.0) as u8;
+    }
+    lut
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4921,8 +5506,7 @@ fn blit_pdf_tile_clipped_scaled(
     let dst_data = dst.data_mut();
     let max_sx = (src_w - 1) as usize;
     let max_sy = (src_h - 1) as usize;
-    let inv_w = 1.0 / pdf_screen.w.max(1.0);
-    let inv_h = 1.0 / pdf_screen.h.max(1.0);
+    let cw = dx1 - dx0;
 
     if rot == 0 && !invert_paper {
         let step_x = ((src_w as f64) * 65536.0 / (pdf_screen.w as f64).max(1.0)) as u64;
@@ -4938,31 +5522,131 @@ fn blit_pdf_tile_clipped_scaled(
         if dp.is_empty() && ds.is_empty() && sp.is_empty() && ss.is_empty() {
             let d_w = dst_w as usize;
             let s_w = src_w as usize;
-            let cw = dx1 - dx0;
             let mut fy = start_fy;
+            let mut prev_sy = usize::MAX;
+            let mut prev_d_start = 0usize;
             for dy in dy0..dy1 {
                 let sy = ((fy >> 16) as usize).min(max_sy);
                 fy += step_y;
-                let s_row = &src_u32[sy * s_w..(sy + 1) * s_w];
-                let d_row = &mut dst_u32[dy * d_w + dx0..dy * d_w + dx0 + cw];
-                let mut fx = start_fx;
-                for px in d_row.iter_mut() {
-                    let sx = ((fx >> 16) as usize).min(max_sx);
-                    *px = s_row[sx];
-                    fx += step_x;
+                let d_start = dy * d_w + dx0;
+                if sy == prev_sy {
+                    let (before, after) = dst_u32.split_at_mut(d_start);
+                    after[..cw].copy_from_slice(&before[prev_d_start..prev_d_start + cw]);
+                } else {
+                    let s_row = &src_u32[sy * s_w..(sy + 1) * s_w];
+                    let d_row = &mut dst_u32[d_start..d_start + cw];
+                    let mut fx = start_fx;
+                    for px in d_row.iter_mut() {
+                        let sx = ((fx >> 16) as usize).min(max_sx);
+                        *px = unsafe { *s_row.get_unchecked(sx) };
+                        fx += step_x;
+                    }
+                    prev_sy = sy;
+                    prev_d_start = d_start;
                 }
             }
             return;
         }
     }
 
-    let bg_r = dark_bg[0] as f32;
-    let bg_g = dark_bg[1] as f32;
-    let bg_b = dark_bg[2] as f32;
-    let fg_r = dark_fg[0] as f32;
-    let fg_g = dark_fg[1] as f32;
-    let fg_b = dark_fg[2] as f32;
+    let gray_lut = if invert_paper {
+        build_dark_gray_lut(dark_bg, dark_fg)
+    } else {
+        [[0u8; 3]; 256]
+    };
+    let bg_floor_r = (dark_bg[0] as u32 * 218) >> 8;
+    let bg_floor_g = (dark_bg[1] as u32 * 218) >> 8;
+    let bg_floor_b = (dark_bg[2] as u32 * 218) >> 8;
 
+    #[inline(always)]
+    fn invert_rgb_fast(
+        r: u8,
+        g: u8,
+        b: u8,
+        gray_lut: &[[u8; 3]; 256],
+        bg_floor_r: u32,
+        bg_floor_g: u32,
+        bg_floor_b: u32,
+    ) -> (u8, u8, u8) {
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        if max_c == min_c {
+            let out = gray_lut[r as usize];
+            return (out[0], out[1], out[2]);
+        }
+        let luma = (77 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8;
+        if (max_c as u32 - min_c as u32) * 100 < (max_c as u32) * 18 {
+            let out = gray_lut[luma as usize];
+            (out[0], out[1], out[2])
+        } else {
+            // boost = 0.45 + 0.55 * (1 - 0.6 * lum) = 1.0 - 0.33 * lum
+            let boost_fp = 256 - ((84 * luma + 128) >> 8);
+            let nr = ((r as u32 * boost_fp) >> 8).max(bg_floor_r).min(255) as u8;
+            let ng = ((g as u32 * boost_fp) >> 8).max(bg_floor_g).min(255) as u8;
+            let nb = ((b as u32 * boost_fp) >> 8).max(bg_floor_b).min(255) as u8;
+            (nr, ng, nb)
+        }
+    }
+
+    // Fast fixed-point path for unrotated Invert-Paper zoomed tiles (with row duplication!)
+    if rot == 0 && invert_paper {
+        let step_x = ((src_w as f64) * 65536.0 / (pdf_screen.w as f64).max(1.0)) as u64;
+        let step_y = ((src_h as f64) * 65536.0 / (pdf_screen.h as f64).max(1.0)) as u64;
+        let start_fx = (((dx0 as f64 + 0.5 - pdf_screen.x as f64).max(0.0)) * (src_w as f64)
+            / (pdf_screen.w as f64).max(1.0)
+            * 65536.0) as u64;
+        let start_fy = (((dy0 as f64 + 0.5 - pdf_screen.y as f64).max(0.0)) * (src_h as f64)
+            / (pdf_screen.h as f64).max(1.0)
+            * 65536.0) as u64;
+        let mut fy = start_fy;
+        let mut prev_sy = usize::MAX;
+        let mut prev_d_off = 0usize;
+        let row_bytes = cw * 4;
+        for dy in dy0..dy1 {
+            let sy = ((fy >> 16) as usize).min(max_sy);
+            fy += step_y;
+            let d_off = dy * d_stride + dx0 * 4;
+            if sy == prev_sy {
+                let (before, after) = dst_data.split_at_mut(d_off);
+                after[..row_bytes].copy_from_slice(&before[prev_d_off..prev_d_off + row_bytes]);
+            } else {
+                let s_row = &src_rgba[sy * s_stride..(sy + 1) * s_stride];
+                let d_row = &mut dst_data[d_off..d_off + row_bytes];
+                let mut fx = start_fx;
+                for dpx in d_row.chunks_exact_mut(4) {
+                    let sx = ((fx >> 16) as usize).min(max_sx) * 4;
+                    fx += step_x;
+                    let a = s_row[sx + 3];
+                    if a > 0 {
+                        let (nr, ng, nb) = invert_rgb_fast(
+                            s_row[sx],
+                            s_row[sx + 1],
+                            s_row[sx + 2],
+                            &gray_lut,
+                            bg_floor_r,
+                            bg_floor_g,
+                            bg_floor_b,
+                        );
+                        dpx[0] = nr;
+                        dpx[1] = ng;
+                        dpx[2] = nb;
+                        dpx[3] = a;
+                    } else {
+                        dpx.copy_from_slice(&s_row[sx..sx + 4]);
+                    }
+                }
+                prev_sy = sy;
+                prev_d_off = d_off;
+            }
+        }
+        return;
+    }
+
+    // General rotated (90/180/270) path using fixed-point stepping + LUT inversion
+    let inv_w = 1.0 / pdf_screen.w.max(1.0);
+    let inv_h = 1.0 / pdf_screen.h.max(1.0);
+    let sw_f = src_w as f32;
+    let sh_f = src_h as f32;
     for dy in dy0..dy1 {
         let v = ((dy as f32 + 0.5 - pdf_screen.y) * inv_h).clamp(0.0, 0.999_99);
         let d_row = dy * d_stride;
@@ -4974,8 +5658,8 @@ fn blit_pdf_tile_clipped_scaled(
                 270 => (1.0 - v, u),
                 _ => (u, v),
             };
-            let sx = ((su * src_w as f32) as usize).min(max_sx);
-            let sy = ((sv * src_h as f32) as usize).min(max_sy);
+            let sx = ((su * sw_f) as usize).min(max_sx);
+            let sy = ((sv * sh_f) as usize).min(max_sy);
             let si = sy * s_stride + sx * 4;
             let di = d_row + dx * 4;
             let mut r = src_rgba[si];
@@ -4983,21 +5667,9 @@ fn blit_pdf_tile_clipped_scaled(
             let mut b = src_rgba[si + 2];
             let a = src_rgba[si + 3];
             if invert_paper && a > 0 {
-                let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
-                let t = 1.0 - lum;
-                let max_c = r.max(g).max(b) as f32;
-                let min_c = r.min(g).min(b) as f32;
-                let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
-                if sat < 0.18 {
-                    r = (bg_r + (fg_r - bg_r) * t).clamp(0.0, 255.0) as u8;
-                    g = (bg_g + (fg_g - bg_g) * t).clamp(0.0, 255.0) as u8;
-                    b = (bg_b + (fg_b - bg_b) * t).clamp(0.0, 255.0) as u8;
-                } else {
-                    let boost = (0.45 + 0.55 * (1.0 - lum * 0.6)).clamp(0.35, 1.35);
-                    r = ((r as f32 * boost).max(bg_r * 0.85)).clamp(0.0, 255.0) as u8;
-                    g = ((g as f32 * boost).max(bg_g * 0.85)).clamp(0.0, 255.0) as u8;
-                    b = ((b as f32 * boost).max(bg_b * 0.85)).clamp(0.0, 255.0) as u8;
-                }
+                (r, g, b) = invert_rgb_fast(
+                    r, g, b, &gray_lut, bg_floor_r, bg_floor_g, bg_floor_b,
+                );
             }
             dst_data[di] = r;
             dst_data[di + 1] = g;
@@ -5011,33 +5683,34 @@ fn blit_pdf_tile_clipped_scaled(
 /// maps pure white paper -> `dark_bg` (the active dark GTK/theme surface) and pure black text -> `dark_fg`,
 /// while preserving chromatic hues (blue headings, green diagrams, red annotations, colored photos)!
 pub fn invert_pixmap_for_dark_theme(pm: &mut Pixmap, dark_bg: [u8; 4], dark_fg: [u8; 4]) {
-    let br = dark_bg[0] as f32;
-    let bg = dark_bg[1] as f32;
-    let bb = dark_bg[2] as f32;
-    let fr = dark_fg[0] as f32;
-    let fg = dark_fg[1] as f32;
-    let fb = dark_fg[2] as f32;
+    let gray_lut = build_dark_gray_lut(dark_bg, dark_fg);
+    let bg_avg = (dark_bg[0] as f32 + dark_bg[1] as f32 + dark_bg[2] as f32) * (1.0 / 3.0);
+    // Fixed-point (x256): shift = (255 * 0.86 + bg_avg * 0.14) - 0.93 * (max_c + min_c)
+    let base_term = ((255.0 * 0.86 + bg_avg * 0.14) * 256.0).round() as i32;
 
     for px in pm.data_mut().chunks_exact_mut(4) {
-        let r = px[0] as f32;
-        let g = px[1] as f32;
-        let b = px[2] as f32;
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
         let max_c = r.max(g).max(b);
         let min_c = r.min(g).min(b);
-        let chroma = max_c - min_c;
-        if chroma < 14.0 {
-            let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-            let inv = 1.0 - luma;
-            px[0] = (br + (fr - br) * inv).clamp(0.0, 255.0) as u8;
-            px[1] = (bg + (fg - bg) * inv).clamp(0.0, 255.0) as u8;
-            px[2] = (bb + (fb - bb) * inv).clamp(0.0, 255.0) as u8;
+        if max_c == min_c {
+            let out = gray_lut[r as usize];
+            px[0] = out[0];
+            px[1] = out[1];
+            px[2] = out[2];
+        } else if max_c - min_c < 14 {
+            let luma = ((77 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8) as usize;
+            let out = gray_lut[luma];
+            px[0] = out[0];
+            px[1] = out[1];
+            px[2] = out[2];
         } else {
-            let mid = (max_c + min_c) * 0.5;
-            let target_mid = (255.0 - mid) * 0.86 + (br + bg + bb) / 3.0 * 0.14;
-            let shift = target_mid - mid;
-            px[0] = (r + shift).clamp(0.0, 255.0) as u8;
-            px[1] = (g + shift).clamp(0.0, 255.0) as u8;
-            px[2] = (b + shift).clamp(0.0, 255.0) as u8;
+            let mid2 = max_c as i32 + min_c as i32;
+            let shift = (base_term - 238 * mid2 + 128) >> 8;
+            px[0] = (r as i32 + shift).clamp(0, 255) as u8;
+            px[1] = (g as i32 + shift).clamp(0, 255) as u8;
+            px[2] = (b as i32 + shift).clamp(0, 255) as u8;
         }
     }
 }
@@ -5049,24 +5722,38 @@ fn draw_placed_images(
     page_idx: usize,
     page: &PageState,
     proj: PageProjector,
+    clip_page_rect: Option<Rect>,
 ) {
     if page.placed_images.is_empty() {
         return;
     }
+    let pm_rect = Rect::new(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32);
     for img in &page.placed_images {
+        if let Some(cr) = clip_page_rect {
+            if !img.rect.intersects(&cr) {
+                continue;
+            }
+        }
         let sr = proj.rect(img.rect);
-        if sr.w < 1.0 || sr.h < 1.0 {
+        if sr.w < 1.0 || sr.h < 1.0 || !sr.intersects(&pm_rect) {
             continue;
         }
-        let key = (page_idx, img.id.clone());
-        let pos = if let Some(p) = cache.iter().position(|(k, _)| *k == key) {
+        let pos = if let Some(p) = cache
+            .iter()
+            .position(|(k, _)| k.0 == page_idx && k.1 == img.id)
+        {
             Some(p)
         } else {
             decode_png_to_pixmap(&img.png_bytes).map(|pm| {
-                if cache.len() >= 16 {
+                let pm_bytes = pm.data().len();
+                while !cache.is_empty()
+                    && (cache.len() >= MAX_PLACED_IMAGES
+                        || cache.iter().map(|(_, p)| p.data().len()).sum::<usize>() + pm_bytes
+                            > MAX_PLACED_IMAGE_BYTES)
+                {
                     cache.remove(0);
                 }
-                cache.push((key, pm));
+                cache.push(((page_idx, img.id.clone()), pm));
                 cache.len() - 1
             })
         };
@@ -5115,45 +5802,42 @@ fn draw_dynamic_overlays(
 
     let modals_open = state.settings_open || state.help_open;
 
-    // Check whether cursor is hovering over left Pen toolbar (or folded '>' tab), HSV color picker, modals, or statusline.
-    let eff_folded = state.mode != RenderMode::Pen || state.toolbar_folded;
-    let palette_buttons = if !modals_open {
-        palette_hit_rects_full(
-            logical_w.round().max(1.0) as u32,
-            logical_h.round().max(1.0) as u32,
-            state.toolbar_cols,
-            state.toolbar_color_rows,
-            state.toolbar_y_offset,
-            eff_folded,
-            state.palette_colors.len(),
-        )
-    } else {
-        Vec::new()
-    };
-    let palette_panel = if !modals_open {
-        palette_panel_rect(&palette_buttons)
-    } else {
-        None
-    };
-    let picker_panel = if !modals_open
-        && state.mode == RenderMode::Pen
-        && !state.toolbar_folded
-        && state.color_picker_open
-    {
-        Some(
-            color_picker_hit_rects_full(
+    // Legacy floating Pen toolbar / HSV picker hit rects ONLY when `!use_docked_chrome`!
+    let (palette_buttons, palette_panel, picker_panel) =
+        if !modals_open && !state.extras.use_docked_chrome {
+            let eff_folded = state.mode != RenderMode::Pen || state.toolbar_folded;
+            let btns = palette_hit_rects_full(
                 logical_w.round().max(1.0) as u32,
                 logical_h.round().max(1.0) as u32,
                 state.toolbar_cols,
                 state.toolbar_color_rows,
                 state.toolbar_y_offset,
+                eff_folded,
                 state.palette_colors.len(),
-            )
-            .0,
-        )
-    } else {
-        None
-    };
+            );
+            let p_panel = palette_panel_rect(&btns);
+            let pk_panel = if state.mode == RenderMode::Pen
+                && !state.toolbar_folded
+                && state.color_picker_open
+            {
+                Some(
+                    color_picker_hit_rects_full(
+                        logical_w.round().max(1.0) as u32,
+                        logical_h.round().max(1.0) as u32,
+                        state.toolbar_cols,
+                        state.toolbar_color_rows,
+                        state.toolbar_y_offset,
+                        state.palette_colors.len(),
+                    )
+                    .0,
+                )
+            } else {
+                None
+            };
+            (btns, p_panel, pk_panel)
+        } else {
+            (Vec::new(), None, None)
+        };
     let hovering_palette = palette_panel
         .zip(cursor_screen_pos)
         .is_some_and(|(panel, cp)| panel.contains_point(cp))
@@ -5471,7 +6155,10 @@ fn draw_dynamic_overlays(
         }
     }
 
-    let hovering_quick_actions = if !modals_open && !state.quick_actions.is_empty() {
+    let hovering_quick_actions = if !modals_open
+        && !state.quick_actions.is_empty()
+        && cursor_screen_pos.is_some()
+    {
         state
             .quick_actions_anchor
             .and_then(|a| quick_action_bar_hit_rects(logical_w, logical_h, a, state.quick_actions))
@@ -5480,11 +6167,14 @@ fn draw_dynamic_overlays(
     } else {
         false
     };
-    let hovering_right_bar = state.extras.show_right_bar
-        && right_bar_hit_rects(logical_w, logical_h, true)
-            .zip(cursor_screen_pos)
-            .is_some_and(|((panel, _), cp)| panel.contains_point(cp));
-    let hovering_toc = state.extras.toc_open
+    let hovering_right_bar = !state.extras.use_docked_chrome
+        && state.extras.show_right_bar
+        && cursor_screen_pos.is_some_and(|cp| {
+            right_bar_panel_rect(logical_w, logical_h, true)
+                .is_some_and(|panel| panel.contains_point(cp))
+        });
+    let hovering_toc = !state.extras.use_docked_chrome
+        && state.extras.toc_open
         && cursor_screen_pos.is_some_and(|cp| {
             toc_sidebar_hit_rects(
                 logical_w,
@@ -5498,22 +6188,26 @@ fn draw_dynamic_overlays(
             .contains_point(cp)
         });
     let hovering_pages_or_stamps = state.extras.pages_open || state.extras.stamps_open;
-    let hovering_snip_menu = state
-        .extras
-        .pending_snip
-        .and_then(|(pidx, r)| snip_menu_hit_rects(vp, state.doc, pidx, r))
-        .zip(cursor_screen_pos)
-        .is_some_and(|((panel, _), cp)| panel.contains_point(cp));
+    let hovering_snip_menu = cursor_screen_pos.is_some()
+        && state
+            .extras
+            .pending_snip
+            .and_then(|(pidx, r)| snip_menu_hit_rects(vp, state.doc, pidx, r))
+            .zip(cursor_screen_pos)
+            .is_some_and(|((panel, _), cp)| panel.contains_point(cp));
 
     // Hover tooltips & highlight rings for the Photoshop-style Left Tool Rail & Right Inspector!
+    // Check panel/tab bounding boxes FIRST so we allocate zero hit rects when cursor is over canvas!
     let mut hovering_docked_ui = false;
     if !modals_open && state.extras.use_docked_chrome {
-        if state.extras.show_left_rail {
-            let (lr_panel, lr_tab, lr_hits) =
-                left_rail_hit_rects(logical_w, logical_h, state.toolbar_folded);
-            if let Some(cp) = cursor_screen_pos {
+        if let Some(cp) = cursor_screen_pos {
+            if state.extras.show_left_rail {
+                let (lr_panel, lr_tab) =
+                    left_rail_panel_and_tab_rects(logical_w, logical_h, state.toolbar_folded);
                 if lr_panel.contains_point(cp) || lr_tab.contains_point(cp) {
                     hovering_docked_ui = true;
+                    let (_, _, lr_hits) =
+                        left_rail_hit_rects(logical_w, logical_h, state.toolbar_folded);
                     if let Some(hit) = lr_hits.iter().find(|h| h.rect.contains_point(cp)) {
                         let br = scale_rect(hit.rect, sf);
                         dmg = dmg.union(draw_palette_hover_highlight(
@@ -5534,28 +6228,34 @@ fn draw_dynamic_overlays(
                     }
                 }
             }
-        }
-        if state.extras.show_right_bar {
-            let (rp_panel, rp_tab, rp_hits) = right_inspector_hit_rects(
-                logical_w,
-                logical_h,
-                state.extras.right_panel_folded,
-                state.extras.right_panel_width,
-                state.extras.right_panel_popped_out,
-                state.extras.right_panel_float_size,
-                state.extras.right_section_weights,
-                state.palette_colors.len(),
-                state.extras.stamps.len(),
-                state.doc.page_count(),
-                state.extras.pages_scroll,
-                state.doc.bookmarks.len(),
-                state.extras.outline,
-                state.extras.marks,
-                state.extras.toc_scroll,
-            );
-            if let Some(cp) = cursor_screen_pos {
+            if state.extras.show_right_bar {
+                let (rp_panel, rp_tab) = right_inspector_panel_and_tab_rects(
+                    logical_w,
+                    logical_h,
+                    state.extras.right_panel_folded,
+                    state.extras.right_panel_width,
+                    state.extras.right_panel_popped_out,
+                    state.extras.right_panel_float_size,
+                );
                 if rp_panel.contains_point(cp) || rp_tab.contains_point(cp) {
                     hovering_docked_ui = true;
+                    let (_, _, rp_hits) = right_inspector_hit_rects(
+                        logical_w,
+                        logical_h,
+                        state.extras.right_panel_folded,
+                        state.extras.right_panel_width,
+                        state.extras.right_panel_popped_out,
+                        state.extras.right_panel_float_size,
+                        state.extras.right_section_weights,
+                        state.palette_colors.len(),
+                        state.extras.stamps.len(),
+                        state.doc.page_count(),
+                        state.extras.pages_scroll,
+                        state.doc.bookmarks.len(),
+                        state.extras.outline,
+                        state.extras.marks,
+                        state.extras.toc_scroll,
+                    );
                     if let Some(hit) = rp_hits.iter().find(|h| h.rect.contains_point(cp)) {
                         if !matches!(
                             hit.action,
@@ -5593,27 +6293,27 @@ fn draw_dynamic_overlays(
                     }
                 }
             }
-        }
-        if state.color_picker_open && !state.extras.right_panel_folded {
-            let (cp_panel, _) = right_inspector_color_picker_hit_rects(
-                logical_w,
-                logical_h,
-                state.extras.right_panel_width,
-                state.extras.right_panel_popped_out,
-                state.extras.right_panel_float_size,
-            );
-            if cursor_screen_pos.is_some_and(|cp| cp_panel.contains_point(cp)) {
-                hovering_docked_ui = true;
+            if state.color_picker_open && !state.extras.right_panel_folded {
+                let (cp_panel, _) = right_inspector_color_picker_hit_rects(
+                    logical_w,
+                    logical_h,
+                    state.extras.right_panel_width,
+                    state.extras.right_panel_popped_out,
+                    state.extras.right_panel_float_size,
+                );
+                if cp_panel.contains_point(cp) {
+                    hovering_docked_ui = true;
+                }
             }
-        }
-        if state.extras.search_bar_open {
-            let (fb_panel, _) = find_bar_hit_rects(
-                logical_w,
-                logical_h,
-                state.extras.search_results.len(),
-            );
-            if cursor_screen_pos.is_some_and(|cp| fb_panel.contains_point(cp)) {
-                hovering_docked_ui = true;
+            if state.extras.search_bar_open {
+                let (fb_panel, _) = find_bar_hit_rects(
+                    logical_w,
+                    logical_h,
+                    state.extras.search_results.len(),
+                );
+                if fb_panel.contains_point(cp) {
+                    hovering_docked_ui = true;
+                }
             }
         }
     }
@@ -5766,6 +6466,20 @@ fn draw_drop_shadow(pixmap: &mut Pixmap, rect: Rect, base_shadow: [u8; 4], sf: f
     stroke_rect(pixmap, frame, border_col, 1.0 * sf, None);
 }
 
+#[inline]
+fn intersect_rects(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    if x1 <= x0 || y1 <= y0 {
+        Rect::new(x0, y0, 0.0, 0.0)
+    } else {
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_page_guides(
     pixmap: &mut Pixmap,
     page: &PageState,
@@ -5773,6 +6487,8 @@ fn draw_page_guides(
     guide: PageGuide,
     spacing_pt: f32,
     invert_paper: bool,
+    clip_page_rect: Option<Rect>,
+    exclude_pdf_rect: Option<Rect>,
 ) {
     if guide == PageGuide::Blank {
         return;
@@ -5781,67 +6497,176 @@ fn draw_page_guides(
     let s = proj.scale();
     let sf = proj.sf;
     let step = spacing_pt.clamp(8.0, 48.0);
+    if step * s < 4.0 * sf {
+        return;
+    }
+
+    // Clip strictly to the intersection of the page, the target pixmap bounds, and optional clip_page_rect.
+    let inv_s = 1.0 / s.max(1e-5);
+    let pad_pt = 4.0 * inv_s * sf;
+    let pm_page = Rect::new(
+        -proj.origin_px.x * inv_s - pad_pt,
+        -proj.origin_px.y * inv_s - pad_pt,
+        pixmap.width() as f32 * inv_s + pad_pt * 2.0,
+        pixmap.height() as f32 * inv_s + pad_pt * 2.0,
+    );
+    let mut vis = intersect_rects(total, pm_page);
+    if let Some(cr) = clip_page_rect {
+        vis = intersect_rects(vis, cr);
+    }
+    if vis.w <= 0.0 || vis.h <= 0.0 {
+        return;
+    }
+    // If the entire visible area is strictly covered by an opaque original PDF page tile, skip all guides!
+    if let Some(ex) = exclude_pdf_rect {
+        if vis.x >= ex.x + 2.0
+            && vis.y >= ex.y + 2.0
+            && vis.right() <= ex.right() - 2.0
+            && vis.bottom() <= ex.bottom() - 2.0
+        {
+            return;
+        }
+    }
 
     match guide {
         PageGuide::Blank => {}
         PageGuide::DotGrid => {
-            if step * s < 4.0 * sf {
+            // Direct zero-allocation analytical AA circle stamping into pixmap RGBA buffer!
+            let r = (1.1 * s).clamp(0.8 * sf, 2.2 * sf);
+            let outer_r = r + 0.5;
+            let outer_r2 = outer_r * outer_r;
+            let inner_r = (r - 0.5).max(0.0);
+            let inner_r2 = inner_r * inner_r;
+            let dot_col = if invert_paper {
+                [88u8, 96, 112, 255]
+            } else {
+                [182u8, 192, 206, 255]
+            };
+            let cr = dot_col[0] as u32;
+            let cg = dot_col[1] as u32;
+            let cb = dot_col[2] as u32;
+            let pm_w = pixmap.width() as i32;
+            let pm_h = pixmap.height() as i32;
+            let stride = pm_w as usize * 4;
+            let data = pixmap.data_mut();
+
+            let x_start = (vis.x.max(total.x) / step).ceil() * step;
+            let x_end = vis.right().min(total.right());
+            let y_start = (vis.y.max(total.y) / step).ceil() * step;
+            let y_end = vis.bottom().min(total.bottom());
+            if x_start >= x_end || y_start >= y_end {
                 return;
             }
-            let r = (1.1 * s).clamp(0.8 * sf, 2.2 * sf);
-            let dot_col = if invert_paper {
-                [88, 96, 112, 255]
-            } else {
-                [182, 192, 206, 255]
-            };
-            let paint = solid_paint(dot_col);
-            let mut y = (total.y / step).ceil() * step;
-            while y < total.bottom() {
-                let mut x = (total.x / step).ceil() * step;
-                while x < total.right() {
-                    let sp = proj.pt(Point::new(x, y));
-                    if let Some(circle) = PathBuilder::from_circle(sp.x, sp.y, r) {
-                        pixmap.fill_path(
-                            &circle,
-                            &paint,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
+
+            let step_px = step * s;
+            let mut y = y_start;
+            while y < y_end {
+                let y_in_pdf = exclude_pdf_rect
+                    .is_some_and(|ex| y > ex.y + 2.0 && y < ex.bottom() - 2.0);
+                let cy = proj.origin_px.y + y * s;
+                let py0 = (cy - outer_r).floor().max(0.0) as i32;
+                let py1 = (cy + outer_r).ceil().min((pm_h - 1) as f32) as i32;
+                if py0 <= py1 {
+                    let mut x = x_start;
+                    let mut cx = proj.origin_px.x + x * s;
+                    while x < x_end {
+                        if y_in_pdf {
+                            if let Some(ex) = exclude_pdf_rect {
+                                if x > ex.x + 2.0 && x < ex.right() - 2.0 {
+                                    // Jump straight past the opaque PDF page interior!
+                                    let next_x = ((ex.right() - 2.0) / step).ceil() * step;
+                                    if next_x > x {
+                                        x = next_x;
+                                        cx = proj.origin_px.x + x * s;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        let px0 = (cx - outer_r).floor().max(0.0) as i32;
+                        let px1 = (cx + outer_r).ceil().min((pm_w - 1) as f32) as i32;
+                        if px0 <= px1 {
+                            for py in py0..=py1 {
+                                let dy = (py as f32 + 0.5) - cy;
+                                let dy2 = dy * dy;
+                                if dy2 >= outer_r2 {
+                                    continue;
+                                }
+                                let row_off = py as usize * stride;
+                                for px in px0..=px1 {
+                                    let dx = (px as f32 + 0.5) - cx;
+                                    let d2 = dx * dx + dy2;
+                                    if d2 >= outer_r2 {
+                                        continue;
+                                    }
+                                    let off = row_off + px as usize * 4;
+                                    if d2 <= inner_r2 {
+                                        data[off] = dot_col[0];
+                                        data[off + 1] = dot_col[1];
+                                        data[off + 2] = dot_col[2];
+                                        data[off + 3] = 255;
+                                    } else {
+                                        let cov = (outer_r - d2.sqrt()).clamp(0.0, 1.0);
+                                        let a = (cov * 255.0 + 0.5) as u32;
+                                        if a == 255 {
+                                            data[off] = dot_col[0];
+                                            data[off + 1] = dot_col[1];
+                                            data[off + 2] = dot_col[2];
+                                            data[off + 3] = 255;
+                                        } else if a > 0 {
+                                            let inv = 255 - a;
+                                            data[off] = div255_u32(cr * a + data[off] as u32 * inv) as u8;
+                                            data[off + 1] =
+                                                div255_u32(cg * a + data[off + 1] as u32 * inv) as u8;
+                                            data[off + 2] =
+                                                div255_u32(cb * a + data[off + 2] as u32 * inv) as u8;
+                                            data[off + 3] =
+                                                (a + div255_u32(data[off + 3] as u32 * inv)).min(255) as u8;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        x += step;
+                        cx += step_px;
                     }
-                    x += step;
                 }
                 y += step;
             }
         }
         PageGuide::Ruled => {
-            if step * s < 4.0 * sf {
-                return;
-            }
             let line_col = if invert_paper {
                 [68, 76, 90, 255]
             } else {
                 [202, 216, 232, 255]
             };
-            let mut y = (total.y / step).ceil() * step;
-            while y < total.bottom() {
-                let a = proj.pt(Point::new(total.x + 12.0, y));
-                let b = proj.pt(Point::new(total.right() - 12.0, y));
-                draw_line(
-                    pixmap,
-                    a,
-                    b,
-                    line_col,
-                    (0.8 * s).clamp(0.75 * sf, 1.5 * sf),
-                    None,
-                );
+            let x0 = (total.x + 12.0).max(vis.x - 2.0);
+            let x1 = (total.right() - 12.0).min(vis.right() + 2.0);
+            if x0 >= x1 {
+                return;
+            }
+            let y_start = (vis.y.max(total.y) / step).ceil() * step;
+            let y_end = vis.bottom().min(total.bottom());
+            let mut pb = PathBuilder::new();
+            let sx0 = proj.origin_px.x + x0 * s;
+            let sx1 = proj.origin_px.x + x1 * s;
+            let mut y = y_start;
+            while y < y_end {
+                let sy = proj.origin_px.y + y * s;
+                pb.move_to(sx0, sy);
+                pb.line_to(sx1, sy);
                 y += step;
+            }
+            if let Some(path) = pb.finish() {
+                let paint = solid_paint(line_col);
+                let st = SkiaStroke {
+                    width: (0.8 * s).clamp(0.75 * sf, 1.5 * sf),
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
             }
         }
         PageGuide::Graph => {
-            if step * s < 4.0 * sf {
-                return;
-            }
             let minor = if invert_paper {
                 [56, 62, 74, 255]
             } else {
@@ -5853,45 +6678,65 @@ fn draw_page_guides(
                 [184, 200, 218, 255]
             };
 
-            let mut ix = (total.x / step).ceil() as i32;
-            let max_ix = (total.right() / step).floor() as i32;
-            while ix <= max_ix {
-                let x = ix as f32 * step;
-                let a = proj.pt(Point::new(x, total.y));
-                let b = proj.pt(Point::new(x, total.bottom()));
-                let is_major = ix % 5 == 0;
-                draw_line(
-                    pixmap,
-                    a,
-                    b,
-                    if is_major { major } else { minor },
-                    (if is_major { 1.1 } else { 0.75 }) * sf,
-                    None,
-                );
-                ix += 1;
+            let mut pb_minor = PathBuilder::new();
+            let mut pb_major = PathBuilder::new();
+
+            let vx0 = vis.x.max(total.x);
+            let vx1 = vis.right().min(total.right());
+            let vy0 = vis.y.max(total.y);
+            let vy1 = vis.bottom().min(total.bottom());
+            let svx0 = proj.origin_px.x + vx0 * s;
+            let svx1 = proj.origin_px.x + vx1 * s;
+            let svy0 = proj.origin_px.y + vy0 * s;
+            let svy1 = proj.origin_px.y + vy1 * s;
+
+            let min_ix = (vx0 / step).ceil() as i32;
+            let max_ix = (vx1 / step).floor() as i32;
+            for ix in min_ix..=max_ix {
+                let sx = proj.origin_px.x + (ix as f32 * step) * s;
+                let pb = if ix % 5 == 0 {
+                    &mut pb_major
+                } else {
+                    &mut pb_minor
+                };
+                pb.move_to(sx, svy0);
+                pb.line_to(sx, svy1);
             }
 
-            let mut iy = (total.y / step).ceil() as i32;
-            let max_iy = (total.bottom() / step).floor() as i32;
-            while iy <= max_iy {
-                let y = iy as f32 * step;
-                let a = proj.pt(Point::new(total.x, y));
-                let b = proj.pt(Point::new(total.right(), y));
-                let is_major = iy % 5 == 0;
-                draw_line(
-                    pixmap,
-                    a,
-                    b,
-                    if is_major { major } else { minor },
-                    (if is_major { 1.1 } else { 0.75 }) * sf,
-                    None,
-                );
-                iy += 1;
+            let min_iy = (vy0 / step).ceil() as i32;
+            let max_iy = (vy1 / step).floor() as i32;
+            for iy in min_iy..=max_iy {
+                let sy = proj.origin_px.y + (iy as f32 * step) * s;
+                let pb = if iy % 5 == 0 {
+                    &mut pb_major
+                } else {
+                    &mut pb_minor
+                };
+                pb.move_to(svx0, sy);
+                pb.line_to(svx1, sy);
+            }
+
+            if let Some(path) = pb_minor.finish() {
+                let paint = solid_paint(minor);
+                let st = SkiaStroke {
+                    width: 0.75 * sf,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+            if let Some(path) = pb_major.finish() {
+                let paint = solid_paint(major);
+                let st = SkiaStroke {
+                    width: 1.1 * sf,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_fields(
     pixmap: &mut Pixmap,
     font_atlas: &FontAtlas,
@@ -5900,6 +6745,7 @@ fn draw_fields(
     proj: PageProjector,
     state: &RenderState<'_>,
     overflowed_fields: &mut Vec<(usize, FieldId)>,
+    clip_page_rect: Option<Rect>,
 ) {
     let theme = state.theme;
     let s = proj.scale();
@@ -5912,13 +6758,27 @@ fn draw_fields(
     let min_px = (min_font_pt * s).max(1.0);
     // Darken proposal accent slightly on white paper so proposed text stays readable.
     let prop_text_color = mix_rgb(theme.proposal_underline, [10, 20, 40, 255], 0.25);
+    let pm_rect = Rect::new(
+        -16.0 * sf,
+        -16.0 * sf,
+        pixmap.width() as f32 + 32.0 * sf,
+        pixmap.height() as f32 + 32.0 * sf,
+    );
 
     for field in &page.fields {
         if field.deleted {
             continue;
         }
+        if let Some(cr) = clip_page_rect {
+            if !inflate_rect(field.rect, 16.0).intersects(&cr) {
+                continue;
+            }
+        }
         let rect = proj.rect(field.rect);
         if rect.w < 1.0 || rect.h < 1.0 {
+            continue;
+        }
+        if clip_page_rect.is_some() && !rect.intersects(&pm_rect) {
             continue;
         }
         let is_focused = state.focused_field == Some(&field.id);
@@ -7151,18 +8011,39 @@ pub fn fit_wrapped_field_text(
     }
     let font = font_atlas.font(family);
     let step = (0.5 * scale_px).max(0.5);
-    let mut font_px = initial_px;
-    let mut lines = wrap_lines(font, text, font_px, max_w);
-    let mut line_h = font_atlas.line_metrics(family, font_px).2;
 
-    while (lines.len() as f32) * line_h > inner_h && font_px > min_px {
-        font_px = (font_px - step).max(min_px);
-        lines = wrap_lines(font, text, font_px, max_w);
-        line_h = font_atlas.line_metrics(family, font_px).2;
+    let total_h = |sz: f32| -> f32 {
+        let lines = wrap_lines(font, text, sz, max_w);
+        (lines.len() as f32) * font_atlas.line_metrics(family, sz).2
+    };
+
+    // Fast path 1: initial size already fits (or cannot shrink further).
+    let init_h = total_h(initial_px);
+    if init_h <= inner_h || initial_px <= min_px {
+        return (initial_px, init_h > inner_h + 0.5);
     }
 
-    let overflowed = (lines.len() as f32) * line_h > inner_h + 0.5;
-    (font_px, overflowed)
+    // Fast path 2: even min_px overflows -> return immediately in 2 calls instead of 30!
+    let min_h = total_h(min_px);
+    if min_h > inner_h {
+        return (min_px, min_h > inner_h + 0.5);
+    }
+
+    // Binary search over discrete `step` grid so result matches linear step-down in O(log K) calls.
+    let max_steps = ((initial_px - min_px) / step).ceil().max(1.0) as usize;
+    let mut lo = 1usize;
+    let mut hi = max_steps;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let sz = (initial_px - mid as f32 * step).max(min_px);
+        if total_h(sz) <= inner_h {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let best_px = (initial_px - lo as f32 * step).max(min_px);
+    (best_px, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7651,49 +8532,239 @@ fn draw_pen_ribbon(
     extra_radius: f32,
     color: [u8; 4],
 ) {
+    if stroke.points.is_empty() {
+        return;
+    }
     let paint = solid_paint(color);
+    let pm_w = pixmap.width() as f32;
+    let pm_h = pixmap.height() as f32;
+
     if stroke.points.len() == 1 {
         let p = proj.pt(stroke.points[0].pos());
         let r = (stroke.width_at(stroke.points[0], pressure_gamma) * 0.5 * scale_px + extra_radius)
             .max(0.5);
+        if p.x + r < 0.0 || p.x - r > pm_w || p.y + r < 0.0 || p.y - r > pm_h {
+            return;
+        }
         if let Some(c) = PathBuilder::from_circle(p.x, p.y, r) {
             pixmap.fill_path(&c, &paint, FillRule::Winding, Transform::identity(), None);
         }
         return;
     }
 
-    for win in stroke.points.windows(2) {
-        let p0 = proj.pt(win[0].pos());
-        let p1 = proj.pt(win[1].pos());
-        let r0 = (stroke.width_at(win[0], pressure_gamma) * 0.5 * scale_px + extra_radius).max(0.4);
-        let r1 = (stroke.width_at(win[1], pressure_gamma) * 0.5 * scale_px + extra_radius).max(0.4);
+    // Collect deduplicated projected (x, y, r) points, using stack storage for typical strokes (<= 384 pts).
+    const STACK_CAP: usize = 384;
+    let mut stack_pts = [(0.0_f32, 0.0_f32, 0.0_f32); STACK_CAP];
+    let mut stack_len = 0usize;
+    let mut heap_pts: Vec<(f32, f32, f32)> = Vec::new();
+    let use_heap = stroke.points.len() > STACK_CAP;
+    if use_heap {
+        heap_pts.reserve(stroke.points.len());
+    }
 
-        let dx = p1.x - p0.x;
-        let dy = p1.y - p0.y;
-        let len = (dx * dx + dy * dy).sqrt();
-        if len > 1e-4 {
-            let nx = -dy / len;
-            let ny = dx / len;
-            let mut pb = PathBuilder::new();
-            pb.move_to(p0.x + nx * r0, p0.y + ny * r0);
-            pb.line_to(p1.x + nx * r1, p1.y + ny * r1);
-            pb.line_to(p1.x - nx * r1, p1.y - ny * r1);
-            pb.line_to(p0.x - nx * r0, p0.y - ny * r0);
-            pb.close();
-            if let Some(quad) = pb.finish() {
-                pixmap.fill_path(&quad, &paint, FillRule::Winding, Transform::identity(), None);
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut min_r = f32::INFINITY;
+    let mut max_r = 0.0_f32;
+    let last_idx = stroke.points.len() - 1;
+
+    for (idx, &sp_raw) in stroke.points.iter().enumerate() {
+        let p = proj.pt(sp_raw.pos());
+        let r = (stroke.width_at(sp_raw, pressure_gamma) * 0.5 * scale_px + extra_radius).max(0.4);
+        let prev = if use_heap {
+            heap_pts.last().copied()
+        } else if stack_len > 0 {
+            Some(stack_pts[stack_len - 1])
+        } else {
+            None
+        };
+        if let Some((px, py, _)) = prev {
+            let dx = p.x - px;
+            let dy = p.y - py;
+            if dx * dx + dy * dy < 0.04 && idx != last_idx {
+                continue;
+            }
+            if dx * dx + dy * dy < 1e-6 {
+                continue;
             }
         }
-        if let Some(c0) = PathBuilder::from_circle(p0.x, p0.y, r0) {
-            pixmap.fill_path(&c0, &paint, FillRule::Winding, Transform::identity(), None);
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+        min_r = min_r.min(r);
+        max_r = max_r.max(r);
+        if use_heap {
+            heap_pts.push((p.x, p.y, r));
+        } else {
+            stack_pts[stack_len] = (p.x, p.y, r);
+            stack_len += 1;
         }
     }
-    if let Some(last) = stroke.points.last() {
-        let p = proj.pt(last.pos());
-        let r = (stroke.width_at(*last, pressure_gamma) * 0.5 * scale_px + extra_radius).max(0.4);
-        if let Some(c) = PathBuilder::from_circle(p.x, p.y, r) {
+
+    let pts: &[(f32, f32, f32)] = if use_heap {
+        &heap_pts
+    } else {
+        &stack_pts[..stack_len]
+    };
+    if pts.is_empty() {
+        return;
+    }
+    // Viewport cull
+    if max_x + max_r + 1.0 < 0.0
+        || min_x - max_r - 1.0 > pm_w
+        || max_y + max_r + 1.0 < 0.0
+        || min_y - max_r - 1.0 > pm_h
+    {
+        return;
+    }
+    if pts.len() == 1 {
+        let (x, y, _) = pts[0];
+        if let Some(c) = PathBuilder::from_circle(x, y, max_r.max(0.5)) {
             pixmap.fill_path(&c, &paint, FillRule::Winding, Transform::identity(), None);
         }
+        return;
+    }
+
+    // Fast path 1: constant / near-constant width -> single polyline stroke_path with Round caps & joins!
+    if (max_r - min_r) <= 0.15 {
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].0, pts[0].1);
+        for &(x, y, _) in &pts[1..] {
+            pb.line_to(x, y);
+        }
+        if let Some(path) = pb.finish() {
+            let st = SkiaStroke {
+                width: (min_r + max_r).max(0.8),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+        }
+        return;
+    }
+
+    // Fast path 2: variable-width pressure ribbon -> SINGLE combined closed polygon contour (1 fill_path!).
+    let n = pts.len();
+    let mut pb = PathBuilder::new();
+    const RIGHT_STACK: usize = 448;
+    let mut right_stack = [(0.0_f32, 0.0_f32); RIGHT_STACK];
+    let mut right_stack_len = 0usize;
+    let mut right_heap: Vec<(f32, f32)> = Vec::new();
+    let mut push_right = |rx: f32, ry: f32| {
+        if right_heap.is_empty() && right_stack_len < RIGHT_STACK {
+            right_stack[right_stack_len] = (rx, ry);
+            right_stack_len += 1;
+        } else {
+            if right_heap.is_empty() {
+                right_heap.reserve(n * 2);
+                right_heap.extend_from_slice(&right_stack[..right_stack_len]);
+            }
+            right_heap.push((rx, ry));
+        }
+    };
+
+    #[inline(always)]
+    fn unit_dir(a: (f32, f32, f32), b: (f32, f32, f32)) -> (f32, f32) {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1e-5 {
+            (dx / len, dy / len)
+        } else {
+            (1.0, 0.0)
+        }
+    }
+
+    let u_first = unit_dir(pts[0], pts[1]);
+    let n_first = (-u_first.1, u_first.0);
+    pb.move_to(pts[0].0 + n_first.0 * pts[0].2, pts[0].1 + n_first.1 * pts[0].2);
+    push_right(pts[0].0 - n_first.0 * pts[0].2, pts[0].1 - n_first.1 * pts[0].2);
+
+    let mut u_prev = u_first;
+    for i in 1..(n - 1) {
+        let (x, y, r) = pts[i];
+        let u_next = unit_dir(pts[i], pts[i + 1]);
+        let n0 = (-u_prev.1, u_prev.0);
+        let n1 = (-u_next.1, u_next.0);
+        let dot = u_prev.0 * u_next.0 + u_prev.1 * u_next.1;
+        if dot > 0.25 {
+            let nx = n0.0 + n1.0;
+            let ny = n0.1 + n1.1;
+            let nlen = (nx * nx + ny * ny).sqrt();
+            let (ux, uy) = if nlen > 1e-4 {
+                (nx / nlen, ny / nlen)
+            } else {
+                n0
+            };
+            pb.line_to(x + ux * r, y + uy * r);
+            push_right(x - ux * r, y - uy * r);
+        } else {
+            pb.line_to(x + n0.0 * r, y + n0.1 * r);
+            push_right(x - n0.0 * r, y - n0.1 * r);
+            let mx = n0.0 + n1.0;
+            let my = n0.1 + n1.1;
+            let mlen = (mx * mx + my * my).sqrt();
+            if mlen > 1e-4 {
+                let mnx = mx / mlen;
+                let mny = my / mlen;
+                let cross = u_prev.0 * u_next.1 - u_prev.1 * u_next.0;
+                if cross < 0.0 {
+                    pb.line_to(x + mnx * r, y + mny * r);
+                } else {
+                    push_right(x - mnx * r, y - mny * r);
+                }
+            }
+            pb.line_to(x + n1.0 * r, y + n1.1 * r);
+            push_right(x - n1.0 * r, y - n1.1 * r);
+        }
+        u_prev = u_next;
+    }
+
+    let (lx, ly, lr) = pts[n - 1];
+    let n_last = (-u_prev.1, u_prev.0);
+    pb.line_to(lx + n_last.0 * lr, ly + n_last.1 * lr);
+    // 3-segment semicircular end cap (+n_last -> +u_prev -> -n_last)
+    const D45: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    pb.line_to(
+        lx + (n_last.0 * D45 + u_prev.0 * D45) * lr,
+        ly + (n_last.1 * D45 + u_prev.1 * D45) * lr,
+    );
+    pb.line_to(lx + u_prev.0 * lr, ly + u_prev.1 * lr);
+    pb.line_to(
+        lx + (-n_last.0 * D45 + u_prev.0 * D45) * lr,
+        ly + (-n_last.1 * D45 + u_prev.1 * D45) * lr,
+    );
+    pb.line_to(lx - n_last.0 * lr, ly - n_last.1 * lr);
+
+    // Right edge backward
+    let right_slice: &[(f32, f32)] = if right_heap.is_empty() {
+        &right_stack[..right_stack_len]
+    } else {
+        &right_heap
+    };
+    for &(rx, ry) in right_slice.iter().rev() {
+        pb.line_to(rx, ry);
+    }
+
+    // 3-segment semicircular start cap (-n_first -> -u_first -> +n_first)
+    let (sx, sy, sr) = pts[0];
+    pb.line_to(
+        sx + (-n_first.0 * D45 - u_first.0 * D45) * sr,
+        sy + (-n_first.1 * D45 - u_first.1 * D45) * sr,
+    );
+    pb.line_to(sx - u_first.0 * sr, sy - u_first.1 * sr);
+    pb.line_to(
+        sx + (n_first.0 * D45 - u_first.0 * D45) * sr,
+        sy + (n_first.1 * D45 - u_first.1 * D45) * sr,
+    );
+    pb.close();
+
+    if let Some(path) = pb.finish() {
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 }
 
@@ -9042,6 +10113,69 @@ fn draw_pen_palette_at(
     }
 }
 
+/// Fast bilinear RGB fill for the HSV SV-square (exact HSV math without per-pixel `hsv_to_rgb_canvas`!).
+fn fill_sv_square_fast(pixmap: &mut Pixmap, r: Rect, hue: f32) {
+    let x0 = r.x.floor().max(0.0) as u32;
+    let y0 = r.y.floor().max(0.0) as u32;
+    let x1 = r.right().ceil().min(pixmap.width() as f32) as u32;
+    let y1 = r.bottom().ceil().min(pixmap.height() as f32) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let (hr, hg, hb) = hsv_to_rgb_canvas(hue, 1.0, 1.0);
+    let hr_f = hr as f32;
+    let hg_f = hg as f32;
+    let hb_f = hb as f32;
+    let pw = pixmap.width() as usize;
+    let inv_w = 1.0 / (x1 - x0).max(1) as f32;
+    let inv_h = 1.0 / (y1 - y0).max(1) as f32;
+    let data = pixmap.data_mut();
+    for py in y0..y1 {
+        let v = 1.0 - (py - y0) as f32 * inv_h;
+        let base = v * 255.0;
+        let dr = v * (hr_f - 255.0) * inv_w;
+        let dg = v * (hg_f - 255.0) * inv_w;
+        let db = v * (hb_f - 255.0) * inv_w;
+        let mut cr = base;
+        let mut cg = base;
+        let mut cb = base;
+        let row_start = (py as usize * pw + x0 as usize) * 4;
+        let row_end = (py as usize * pw + x1 as usize) * 4;
+        for px in data[row_start..row_end].chunks_exact_mut(4) {
+            px[0] = (cr + 0.5) as u8;
+            px[1] = (cg + 0.5) as u8;
+            px[2] = (cb + 0.5) as u8;
+            px[3] = 255;
+            cr += dr;
+            cg += dg;
+            cb += db;
+        }
+    }
+}
+
+/// Fast row-fill for the vertical HSV hue bar.
+fn fill_hue_bar_fast(pixmap: &mut Pixmap, r: Rect) {
+    let x0 = r.x.floor().max(0.0) as u32;
+    let y0 = r.y.floor().max(0.0) as u32;
+    let x1 = r.right().ceil().min(pixmap.width() as f32) as u32;
+    let y1 = r.bottom().ceil().min(pixmap.height() as f32) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let pw = pixmap.width() as usize;
+    let inv_h = 360.0 / (y1 - y0).max(1) as f32;
+    let data = pixmap.data_mut();
+    for py in y0..y1 {
+        let (cr, cg, cb) = hsv_to_rgb_canvas((py - y0) as f32 * inv_h, 1.0, 1.0);
+        let row_start = (py as usize * pw + x0 as usize) * 4;
+        let row_end = (py as usize * pw + x1 as usize) * 4;
+        let rgba = [cr, cg, cb, 255];
+        for px in data[row_start..row_end].chunks_exact_mut(4) {
+            px.copy_from_slice(&rgba);
+        }
+    }
+}
+
 /// Crisp sharp inline HSV Color Picker docked right beside the Pen toolbar.
 /// Selecting a color live-replaces the currently active color slot and persists to `config.toml`.
 fn draw_color_picker_popover(
@@ -9094,28 +10228,7 @@ fn draw_color_picker_popover(
         let r = scale_rect(hit.rect, sf);
         match hit.action {
             ColorPickerHit::SvSquare => {
-                // Fast pixel-exact SV gradient fill directly into pixmap
-                let x0 = r.x.floor().max(0.0) as u32;
-                let y0 = r.y.floor().max(0.0) as u32;
-                let x1 = r.right().ceil().min(pixmap.width() as f32) as u32;
-                let y1 = r.bottom().ceil().min(pixmap.height() as f32) as u32;
-                let pw = pixmap.width() as usize;
-                let w_f = (x1.saturating_sub(x0)).max(1) as f32;
-                let h_f = (y1.saturating_sub(y0)).max(1) as f32;
-                let data = pixmap.data_mut();
-                for py in y0..y1 {
-                    let v = 1.0 - (py - y0) as f32 / h_f;
-                    let row_off = py as usize * pw;
-                    for px in x0..x1 {
-                        let s = (px - x0) as f32 / w_f;
-                        let (cr, cg, cb) = hsv_to_rgb_canvas(hue, s, v);
-                        let i = (row_off + px as usize) * 4;
-                        data[i] = cr;
-                        data[i + 1] = cg;
-                        data[i + 2] = cb;
-                        data[i + 3] = 255;
-                    }
-                }
+                fill_sv_square_fast(pixmap, r, hue);
                 stroke_rect(pixmap, r, theme.border, sf, None);
                 // Crisp square reticle at (sat, 1 - val)
                 let rx = r.x + sat.clamp(0.0, 1.0) * r.w;
@@ -9131,25 +10244,7 @@ fn draw_color_picker_popover(
                 );
             }
             ColorPickerHit::HueBar => {
-                let x0 = r.x.floor().max(0.0) as u32;
-                let y0 = r.y.floor().max(0.0) as u32;
-                let x1 = r.right().ceil().min(pixmap.width() as f32) as u32;
-                let y1 = r.bottom().ceil().min(pixmap.height() as f32) as u32;
-                let pw = pixmap.width() as usize;
-                let h_f = (y1.saturating_sub(y0)).max(1) as f32;
-                let data = pixmap.data_mut();
-                for py in y0..y1 {
-                    let hh = ((py - y0) as f32 / h_f) * 360.0;
-                    let (cr, cg, cb) = hsv_to_rgb_canvas(hh, 1.0, 1.0);
-                    let row_off = py as usize * pw;
-                    for px in x0..x1 {
-                        let i = (row_off + px as usize) * 4;
-                        data[i] = cr;
-                        data[i + 1] = cg;
-                        data[i + 2] = cb;
-                        data[i + 3] = 255;
-                    }
-                }
+                fill_hue_bar_fast(pixmap, r);
                 stroke_rect(pixmap, r, theme.border, sf, None);
                 let hy = r.y + (hue.clamp(0.0, 360.0) / 360.0) * r.h;
                 let bar = Rect::new(r.x - 1.5 * sf, hy - 2.0 * sf, r.w + 3.0 * sf, 4.0 * sf);
@@ -11684,6 +12779,26 @@ fn draw_stamps_popover(
     }
 }
 
+#[inline]
+fn left_rail_panel_and_tab_rects(logical_w: f32, logical_h: f32, folded: bool) -> (Rect, Rect) {
+    let usable_h = (logical_h - STATUSLINE_HEIGHT).max(160.0);
+    let tab_w = 16.0_f32;
+    let tab_h = 46.0_f32;
+    let tab_y = ((usable_h - tab_h) * 0.5).max(8.0);
+    if folded || logical_w < 120.0 {
+        (
+            Rect::new(0.0, 0.0, 0.0, 0.0),
+            Rect::new(0.0, tab_y, tab_w, tab_h),
+        )
+    } else {
+        let rail_w = 38.0_f32;
+        (
+            Rect::new(0.0, 0.0, rail_w, usable_h),
+            Rect::new(rail_w, tab_y, tab_w, tab_h),
+        )
+    }
+}
+
 /// Computes the logical `(panel_rect, fold_tab_rect, hits)` for the slim 1-column Photoshop-style
 /// Left Tool Rail spanning the full usable height (collapsible via the centered `<`/`>` arrow tab).
 pub fn left_rail_hit_rects(
@@ -11691,15 +12806,10 @@ pub fn left_rail_hit_rects(
     logical_h: f32,
     folded: bool,
 ) -> (Rect, Rect, Vec<LeftRailHitRect>) {
-    let usable_h = (logical_h - STATUSLINE_HEIGHT).max(160.0);
-    let tab_w = 16.0_f32;
-    let tab_h = 46.0_f32;
-    let tab_y = ((usable_h - tab_h) * 0.5).max(8.0);
-
+    let (panel, tab) = left_rail_panel_and_tab_rects(logical_w, logical_h, folded);
     if folded || logical_w < 120.0 {
-        let tab = Rect::new(0.0, tab_y, tab_w, tab_h);
         return (
-            Rect::new(0.0, 0.0, 0.0, 0.0),
+            panel,
             tab,
             vec![LeftRailHitRect {
                 rect: tab,
@@ -11708,9 +12818,8 @@ pub fn left_rail_hit_rects(
         );
     }
 
-    let rail_w = 38.0_f32;
-    let panel = Rect::new(0.0, 0.0, rail_w, usable_h);
-    let tab = Rect::new(rail_w, tab_y, tab_w, tab_h);
+    let usable_h = panel.h;
+    let rail_w = panel.w;
 
     const TOOLS: [LeftRailAction; 7] = [
         LeftRailAction::Tool(PenToolKind::Cursor),
@@ -11826,6 +12935,44 @@ fn compute_right_inspector_sections(
     (header, arr)
 }
 
+#[inline]
+fn right_inspector_panel_and_tab_rects(
+    logical_w: f32,
+    logical_h: f32,
+    folded: bool,
+    docked_width: f32,
+    popped_out: bool,
+    float_size: (f32, f32),
+) -> (Rect, Rect) {
+    let usable_h = (logical_h - STATUSLINE_HEIGHT).max(180.0);
+    let tab_w = 16.0_f32;
+    let tab_h = 46.0_f32;
+    let tab_y = ((usable_h - tab_h) * 0.5).max(8.0);
+
+    if folded || logical_w < 220.0 {
+        return (
+            Rect::new(logical_w, 0.0, 0.0, 0.0),
+            Rect::new((logical_w - tab_w).max(0.0), tab_y, tab_w, tab_h),
+        );
+    }
+
+    let panel = if popped_out {
+        let fw = float_size.0.clamp(172.0, (logical_w - 64.0).clamp(172.0, 480.0));
+        let fh = float_size.1.clamp(300.0, (usable_h - 16.0).max(300.0));
+        Rect::new((logical_w - fw - 8.0).max(46.0), 8.0, fw, fh)
+    } else {
+        let dw = docked_width.clamp(172.0, (logical_w * 0.42).clamp(172.0, 420.0));
+        Rect::new((logical_w - dw).max(46.0), 0.0, dw, usable_h)
+    };
+    let tab = if popped_out {
+        let float_tab_y = (panel.y + (panel.h - tab_h) * 0.5).max(panel.y + 28.0);
+        Rect::new((panel.x - tab_w).max(0.0), float_tab_y, tab_w, tab_h)
+    } else {
+        Rect::new((panel.x - tab_w).max(0.0), tab_y, tab_w, tab_h)
+    };
+    (panel, tab)
+}
+
 /// Computes `(panel_rect, fold_tab_rect, hits)` for the full-height Docked / Pop-Out Right Inspector
 /// containing 7 dynamically resizable sections: Shapes, Colors, Width, Text (native fonts + B/I/U/S + size),
 /// Stamps, Pages (with expanded resolution), and Bookmarks/Outline!
@@ -11847,15 +12994,17 @@ pub fn right_inspector_hit_rects(
     marks: &[(char, usize)],
     toc_scroll: usize,
 ) -> (Rect, Rect, Vec<RightInspectorHitRect>) {
-    let usable_h = (logical_h - STATUSLINE_HEIGHT).max(180.0);
-    let tab_w = 16.0_f32;
-    let tab_h = 46.0_f32;
-    let tab_y = ((usable_h - tab_h) * 0.5).max(8.0);
-
+    let (panel, tab) = right_inspector_panel_and_tab_rects(
+        logical_w,
+        logical_h,
+        folded,
+        docked_width,
+        popped_out,
+        float_size,
+    );
     if folded || logical_w < 220.0 {
-        let tab = Rect::new((logical_w - tab_w).max(0.0), tab_y, tab_w, tab_h);
         return (
-            Rect::new(logical_w, 0.0, 0.0, 0.0),
+            panel,
             tab,
             vec![RightInspectorHitRect {
                 rect: tab,
@@ -11863,21 +13012,6 @@ pub fn right_inspector_hit_rects(
             }],
         );
     }
-
-    let panel = if popped_out {
-        let fw = float_size.0.clamp(172.0, (logical_w - 64.0).clamp(172.0, 480.0));
-        let fh = float_size.1.clamp(300.0, (usable_h - 16.0).max(300.0));
-        Rect::new((logical_w - fw - 8.0).max(46.0), 8.0, fw, fh)
-    } else {
-        let dw = docked_width.clamp(172.0, (logical_w * 0.42).clamp(172.0, 420.0));
-        Rect::new((logical_w - dw).max(46.0), 0.0, dw, usable_h)
-    };
-    let tab = if popped_out {
-        let float_tab_y = (panel.y + (panel.h - tab_h) * 0.5).max(panel.y + 28.0);
-        Rect::new((panel.x - tab_w).max(0.0), float_tab_y, tab_w, tab_h)
-    } else {
-        Rect::new((panel.x - tab_w).max(0.0), tab_y, tab_w, tab_h)
-    };
 
     let section_panel = if popped_out {
         Rect::new(panel.x, panel.y, panel.w, (panel.h - 14.0).max(200.0))
@@ -13782,27 +14916,7 @@ fn draw_color_picker_for_inspector(
         let r = scale_rect(hit.rect, sf);
         match hit.action {
             ColorPickerHit::SvSquare => {
-                let x0 = r.x.floor().max(0.0) as u32;
-                let y0 = r.y.floor().max(0.0) as u32;
-                let x1 = r.right().ceil().min(pixmap.width() as f32) as u32;
-                let y1 = r.bottom().ceil().min(pixmap.height() as f32) as u32;
-                let pw = pixmap.width() as usize;
-                let w_f = (x1.saturating_sub(x0)).max(1) as f32;
-                let h_f = (y1.saturating_sub(y0)).max(1) as f32;
-                let data = pixmap.data_mut();
-                for py in y0..y1 {
-                    let v = 1.0 - (py - y0) as f32 / h_f;
-                    let row_off = py as usize * pw;
-                    for px in x0..x1 {
-                        let s = (px - x0) as f32 / w_f;
-                        let (cr, cg, cb) = hsv_to_rgb_canvas(hue, s, v);
-                        let i = (row_off + px as usize) * 4;
-                        data[i] = cr;
-                        data[i + 1] = cg;
-                        data[i + 2] = cb;
-                        data[i + 3] = 255;
-                    }
-                }
+                fill_sv_square_fast(pixmap, r, hue);
                 stroke_rect(pixmap, r, theme.border, sf, None);
                 let rx = r.x + sat.clamp(0.0, 1.0) * r.w;
                 let ry = r.y + (1.0 - val.clamp(0.0, 1.0)) * r.h;
@@ -13810,25 +14924,7 @@ fn draw_color_picker_for_inspector(
                 stroke_rect(pixmap, ret, [255, 255, 255, 255], 1.5 * sf, None);
             }
             ColorPickerHit::HueBar => {
-                let x0 = r.x.floor().max(0.0) as u32;
-                let y0 = r.y.floor().max(0.0) as u32;
-                let x1 = r.right().ceil().min(pixmap.width() as f32) as u32;
-                let y1 = r.bottom().ceil().min(pixmap.height() as f32) as u32;
-                let pw = pixmap.width() as usize;
-                let h_f = (y1.saturating_sub(y0)).max(1) as f32;
-                let data = pixmap.data_mut();
-                for py in y0..y1 {
-                    let hh = (py - y0) as f32 / h_f * 360.0;
-                    let (cr, cg, cb) = hsv_to_rgb_canvas(hh, 1.0, 1.0);
-                    let row_off = py as usize * pw;
-                    for px in x0..x1 {
-                        let i = (row_off + px as usize) * 4;
-                        data[i] = cr;
-                        data[i + 1] = cg;
-                        data[i + 2] = cb;
-                        data[i + 3] = 255;
-                    }
-                }
+                fill_hue_bar_fast(pixmap, r);
                 stroke_rect(pixmap, r, theme.border, sf, None);
                 let hy = r.y + (hue / 360.0).clamp(0.0, 1.0) * r.h;
                 fill_rect(pixmap, Rect::new(r.x - sf, hy - 1.5 * sf, r.w + 2.0 * sf, 3.0 * sf), [255, 255, 255, 255]);
