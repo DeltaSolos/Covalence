@@ -1,7 +1,6 @@
-use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 /// Supported offline spell & grammar checker languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +82,20 @@ impl CheckLanguage {
         Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
+    fn cache_index(self) -> Option<usize> {
+        match self {
+            Self::English => Some(0),
+            Self::German => Some(1),
+            Self::Italian => Some(2),
+            Self::French => Some(3),
+            Self::Spanish => Some(4),
+            Self::Portuguese => Some(5),
+            Self::Dutch => Some(6),
+            Self::Polish => Some(7),
+            Self::Off => None,
+        }
+    }
+
     fn hunspell_names(self) -> &'static [&'static str] {
         match self {
             Self::English => &["en_US.dic", "en_GB.dic", "en.dic"],
@@ -114,270 +127,366 @@ pub struct GrammarIssue {
     pub suggestion: Option<String>,
 }
 
-/// Checks `text` for grammar and common spelling issues in `lang` completely offline with
-/// sub-millisecond latency (auto-loads system Hunspell `.dic` lazily if available on disk).
-pub fn check_text(text: &str, lang: CheckLanguage) -> Vec<GrammarIssue> {
-    if lang == CheckLanguage::Off || text.trim().is_empty() {
-        return Vec::new();
-    }
-    // Skip pure LaTeX math strings
-    if text.trim().starts_with('$') && text.trim().ends_with('$') {
-        return Vec::new();
-    }
-
-    let mut issues = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-
-    // 1. Universal grammar rules: double spaces, space before punctuation, repeated adjacent words,
-    //    and missing capitalization after sentence-ending punctuation.
-    check_universal_grammar(&chars, lang, &mut issues);
-
-    // 2. Language-specific grammar & common typo rules
-    let tokens = tokenize_words(&chars);
-    check_language_rules(&tokens, lang, &mut issues);
-
-    // 3. Optional system Hunspell dictionary check (only flags words when a real system `.dic` is loaded)
-    if let Some(dict) = load_hunspell_dict_cached(lang) {
-        for tok in &tokens {
-            if tok.word.chars().count() < 3
-                || tok.word.chars().any(|c| c.is_ascii_digit())
-                || tok.word.chars().all(|c| c.is_uppercase())
-            {
-                continue;
-            }
-            let lower = tok.word.to_lowercase();
-            if !dict.contains(&tok.word) && !dict.contains(&lower) && !is_in_builtin_typos(&lower, lang).is_some() {
-                // Only flag if not already flagged by rule engine
-                if !issues.iter().any(|i| i.start_char == tok.start && i.end_char == tok.end) {
-                    issues.push(GrammarIssue {
-                        start_char: tok.start,
-                        end_char: tok.end,
-                        kind: IssueKind::Spelling,
-                        message: format!("Unknown word '{}' ({})", tok.word, lang.code()),
-                        suggestion: None,
-                    });
-                }
-            }
-        }
-    }
-
-    issues.sort_by_key(|i| (i.start_char, i.end_char));
-    issues
-}
-
-struct WordTok {
-    word: String,
+#[derive(Clone, Copy)]
+struct WordSpan<'a> {
+    word: &'a str,
     start: usize,
     end: usize,
 }
 
-fn tokenize_words(chars: &[char]) -> Vec<WordTok> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_alphabetic() {
-            let start = i;
-            let mut w = String::new();
-            while i < chars.len() && (chars[i].is_alphabetic() || chars[i] == '\'' || chars[i] == '’') {
-                w.push(chars[i]);
-                i += 1;
-            }
-            let trimmed = w.trim_matches(|c| c == '\'' || c == '’');
-            if !trimmed.is_empty() {
-                out.push(WordTok {
-                    word: trimmed.to_string(),
-                    start,
-                    end: i,
-                });
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+/// Reusable lowercase scratch buffer with a zero-allocation inline stack fast path for ASCII words.
+struct LowerBuf {
+    stack: [u8; 64],
+    stack_len: usize,
+    heap: String,
+    use_heap: bool,
 }
 
-fn check_universal_grammar(chars: &[char], lang: CheckLanguage, issues: &mut Vec<GrammarIssue>) {
-    // Double spaces
-    let mut i = 0;
-    while i + 1 < chars.len() {
-        if chars[i] == ' ' && chars[i + 1] == ' ' {
-            let start = i;
-            while i < chars.len() && chars[i] == ' ' {
-                i += 1;
+impl LowerBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            stack: [0u8; 64],
+            stack_len: 0,
+            heap: String::new(),
+            use_heap: false,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, s: &str) {
+        if s.is_ascii() && s.len() <= self.stack.len() {
+            for (dst, &b) in self.stack.iter_mut().zip(s.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
             }
+            self.stack_len = s.len();
+            self.use_heap = false;
+        } else {
+            self.heap.clear();
+            for ch in s.chars() {
+                for lc in ch.to_lowercase() {
+                    self.heap.push(lc);
+                }
+            }
+            self.use_heap = true;
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        if self.use_heap {
+            &self.heap
+        } else {
+            // SAFETY: only ASCII bytes were copied into `self.stack[..self.stack_len]`.
+            unsafe { std::str::from_utf8_unchecked(&self.stack[..self.stack_len]) }
+        }
+    }
+}
+
+/// Checks `text` for grammar and common spelling issues in `lang` completely offline with
+/// sub-millisecond latency (auto-loads system Hunspell `.dic` lazily if available on disk).
+pub fn check_text(text: &str, lang: CheckLanguage) -> Vec<GrammarIssue> {
+    let trimmed = text.trim();
+    if lang == CheckLanguage::Off || trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Skip pure LaTeX math strings
+    if trimmed.starts_with('$') && trimmed.ends_with('$') {
+        return Vec::new();
+    }
+
+    let mut issues = Vec::new();
+    let dict = load_hunspell_dict_cached(lang);
+
+    let mut prev_tok: Option<WordSpan<'_>> = None;
+    let mut prev_lower = LowerBuf::new();
+    let mut cur_lower = LowerBuf::new();
+
+    // Single-pass scan over `text.char_indices()` for universal grammar + word tokenization
+    let mut prev4: Option<char> = None;
+    let mut prev3: Option<char> = None;
+    let mut prev2: Option<char> = None;
+    let mut prev1: Option<char> = None;
+    let mut space_run_start: Option<usize> = None;
+    let mut word_start: Option<(usize, usize)> = None; // (byte_idx, char_idx)
+    let mut char_idx = 0usize;
+
+    for (byte_idx, ch) in text.char_indices() {
+        // 1a. Double spaces
+        if ch == ' ' {
+            if space_run_start.is_none() {
+                space_run_start = Some(char_idx);
+            }
+        } else if let Some(run_start) = space_run_start.take() {
+            if char_idx - run_start >= 2 {
+                issues.push(GrammarIssue {
+                    start_char: run_start,
+                    end_char: char_idx,
+                    kind: IssueKind::Grammar,
+                    message: "Extra whitespace".into(),
+                    suggestion: Some(" ".into()),
+                });
+            }
+        }
+
+        // 1b. Space before `,` `.` (French allows space before `;` `:` `!` `?`)
+        if prev1 == Some(' ') {
+            let disallow_space = match lang {
+                CheckLanguage::French => matches!(ch, ',' | '.'),
+                _ => matches!(ch, ',' | '.' | ';' | ':' | '!' | '?'),
+            };
+            if disallow_space && prev2 != Some('.') {
+                issues.push(GrammarIssue {
+                    start_char: char_idx - 1,
+                    end_char: char_idx + 1,
+                    kind: IssueKind::Grammar,
+                    message: format!("Unexpected space before '{ch}'"),
+                    suggestion: Some(ch.to_string()),
+                });
+            }
+        }
+
+        // 1c. Sentence capitalization after `. ` / `! ` / `? `
+        if char_idx >= 2
+            && prev1 == Some(' ')
+            && matches!(prev2, Some('.' | '!' | '?'))
+            && ch.is_lowercase()
+        {
+            let punct_idx = char_idx - 2;
+            let short_abbrev = punct_idx >= 1
+                && (punct_idx < 2 || !prev4.is_some_and(|c| c.is_alphabetic()));
+            if !short_abbrev {
+                let up: String = ch.to_uppercase().collect();
+                issues.push(GrammarIssue {
+                    start_char: char_idx,
+                    end_char: char_idx + 1,
+                    kind: IssueKind::Grammar,
+                    message: "Capitalize start of sentence".into(),
+                    suggestion: Some(up),
+                });
+            }
+        }
+
+        // 2. Streaming word tokenization & rule/dictionary evaluation
+        if let Some((wb, wc)) = word_start {
+            if !(ch.is_alphabetic() || ch == '\'' || ch == '’') {
+                word_start = None;
+                let raw = &text[wb..byte_idx];
+                let w = raw.trim_matches(|c| c == '\'' || c == '’');
+                if !w.is_empty() {
+                    let tok = WordSpan {
+                        word: w,
+                        start: wc,
+                        end: char_idx,
+                    };
+                    process_word_token(
+                        tok,
+                        &mut prev_tok,
+                        &mut prev_lower,
+                        &mut cur_lower,
+                        lang,
+                        dict,
+                        &mut issues,
+                    );
+                }
+            }
+        } else if ch.is_alphabetic() {
+            word_start = Some((byte_idx, char_idx));
+        }
+
+        prev4 = prev3;
+        prev3 = prev2;
+        prev2 = prev1;
+        prev1 = Some(ch);
+        char_idx += 1;
+    }
+
+    // Flush trailing whitespace run
+    if let Some(run_start) = space_run_start {
+        if char_idx - run_start >= 2 {
             issues.push(GrammarIssue {
-                start_char: start,
-                end_char: i,
+                start_char: run_start,
+                end_char: char_idx,
                 kind: IssueKind::Grammar,
                 message: "Extra whitespace".into(),
                 suggestion: Some(" ".into()),
             });
-        } else {
-            i += 1;
         }
     }
 
-    // Space before `,` `.` (French allows space before `;` `:` `!` `?` so exclude those for French)
-    for idx in 1..chars.len() {
-        let ch = chars[idx];
-        let disallow_space = match lang {
-            CheckLanguage::French => matches!(ch, ',' | '.'),
-            _ => matches!(ch, ',' | '.' | ';' | ':' | '!' | '?'),
-        };
-        if disallow_space && chars[idx - 1] == ' ' && !(idx >= 2 && chars[idx - 2] == '.') {
-            issues.push(GrammarIssue {
-                start_char: idx - 1,
-                end_char: idx + 1,
-                kind: IssueKind::Grammar,
-                message: format!("Unexpected space before '{ch}'"),
-                suggestion: Some(ch.to_string()),
-            });
+    // Flush trailing word token
+    if let Some((wb, wc)) = word_start {
+        let raw = &text[wb..];
+        let w = raw.trim_matches(|c| c == '\'' || c == '’');
+        if !w.is_empty() {
+            let tok = WordSpan {
+                word: w,
+                start: wc,
+                end: char_idx,
+            };
+            process_word_token(
+                tok,
+                &mut prev_tok,
+                &mut prev_lower,
+                &mut cur_lower,
+                lang,
+                dict,
+                &mut issues,
+            );
         }
     }
 
-    // Sentence capitalization after `. ` / `! ` / `? `
-    for idx in 0..chars.len().saturating_sub(2) {
-        if matches!(chars[idx], '.' | '!' | '?') && chars[idx + 1] == ' ' {
-            let next = chars[idx + 2];
-            if next.is_lowercase() {
-                // Avoid flagging common abbreviations like `z. B.` or `e. g.`
-                let short_abbrev = idx >= 1 && (idx < 2 || !chars[idx - 2].is_alphabetic());
-                if !short_abbrev {
-                    let up: String = next.to_uppercase().collect();
-                    issues.push(GrammarIssue {
-                        start_char: idx + 2,
-                        end_char: idx + 3,
-                        kind: IssueKind::Grammar,
-                        message: "Capitalize start of sentence".into(),
-                        suggestion: Some(up),
-                    });
-                }
-            }
-        }
+    if issues.len() > 1 {
+        issues.sort_by_key(|i| (i.start_char, i.end_char));
     }
+    issues
 }
 
-fn check_language_rules(tokens: &[WordTok], lang: CheckLanguage, issues: &mut Vec<GrammarIssue>) {
-    // Repeated adjacent words ("the the", "der der", "la la")
-    for pair in tokens.windows(2) {
-        let a = pair[0].word.to_lowercase();
-        let b = pair[1].word.to_lowercase();
-        if a == b && a.chars().count() >= 2 && pair[1].start <= pair[0].end + 2 {
-            issues.push(GrammarIssue {
-                start_char: pair[0].start,
-                end_char: pair[1].end,
-                kind: IssueKind::Grammar,
-                message: format!("Repeated word '{}'", pair[1].word),
-                suggestion: Some(pair[0].word.clone()),
-            });
-        }
-    }
+fn process_word_token<'a>(
+    tok: WordSpan<'a>,
+    prev_tok: &mut Option<WordSpan<'a>>,
+    prev_lower: &mut LowerBuf,
+    cur_lower: &mut LowerBuf,
+    lang: CheckLanguage,
+    dict: Option<&'static CompactDict>,
+    issues: &mut Vec<GrammarIssue>,
+) {
+    cur_lower.set(tok.word);
+    let cur_low = cur_lower.as_str();
 
-    // Language-specific grammar rules
-    match lang {
-        CheckLanguage::English => {
-            for pair in tokens.windows(2) {
-                let a = pair[0].word.to_lowercase();
-                let b = pair[1].word.to_lowercase();
-                if a == "a" && starts_with_english_vowel_sound(&b) && pair[1].start <= pair[0].end + 2 {
-                    let sug = if pair[0].word.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        "An"
-                    } else {
-                        "an"
-                    };
-                    issues.push(GrammarIssue {
-                        start_char: pair[0].start,
-                        end_char: pair[0].end,
-                        kind: IssueKind::Grammar,
-                        message: format!("Use '{sug}' before '{}'", pair[1].word),
-                        suggestion: Some(sug.into()),
-                    });
-                } else if a == "an"
-                    && !starts_with_english_vowel_sound(&b)
-                    && !b.starts_with("hour")
-                    && !b.starts_with("honest")
-                    && !b.starts_with("heir")
-                    && b.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                    && pair[1].start <= pair[0].end + 2
-                {
-                    let sug = if pair[0].word.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        "A"
-                    } else {
-                        "a"
-                    };
-                    issues.push(GrammarIssue {
-                        start_char: pair[0].start,
-                        end_char: pair[0].end,
-                        kind: IssueKind::Grammar,
-                        message: format!("Use '{sug}' before '{}'", pair[1].word),
-                        suggestion: Some(sug.into()),
-                    });
+    if let Some(prev) = *prev_tok {
+        if tok.start <= prev.end + 2 {
+            let prev_low = prev_lower.as_str();
+
+            // Repeated adjacent words ("the the", "der der", "la la")
+            if prev_low == cur_low && prev_low.chars().count() >= 2 {
+                issues.push(GrammarIssue {
+                    start_char: prev.start,
+                    end_char: tok.end,
+                    kind: IssueKind::Grammar,
+                    message: format!("Repeated word '{}'", tok.word),
+                    suggestion: Some(prev.word.to_string()),
+                });
+            }
+
+            // Language-specific pair grammar rules
+            match lang {
+                CheckLanguage::English => {
+                    if prev_low == "a" && starts_with_english_vowel_sound(cur_low) {
+                        let sug = if prev.word.chars().next().is_some_and(|c| c.is_uppercase()) {
+                            "An"
+                        } else {
+                            "an"
+                        };
+                        issues.push(GrammarIssue {
+                            start_char: prev.start,
+                            end_char: prev.end,
+                            kind: IssueKind::Grammar,
+                            message: format!("Use '{sug}' before '{}'", tok.word),
+                            suggestion: Some(sug.into()),
+                        });
+                    } else if prev_low == "an"
+                        && !starts_with_english_vowel_sound(cur_low)
+                        && !cur_low.starts_with("hour")
+                        && !cur_low.starts_with("honest")
+                        && !cur_low.starts_with("heir")
+                        && cur_low
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic())
+                    {
+                        let sug = if prev.word.chars().next().is_some_and(|c| c.is_uppercase()) {
+                            "A"
+                        } else {
+                            "a"
+                        };
+                        issues.push(GrammarIssue {
+                            start_char: prev.start,
+                            end_char: prev.end,
+                            kind: IssueKind::Grammar,
+                            message: format!("Use '{sug}' before '{}'", tok.word),
+                            suggestion: Some(sug.into()),
+                        });
+                    }
                 }
+                CheckLanguage::Italian => {
+                    if matches!(prev_low, "lo" | "la")
+                        && cur_low.chars().next().is_some_and(|c| {
+                            matches!(
+                                c,
+                                'a' | 'e' | 'i' | 'o' | 'u' | 'à' | 'è' | 'é' | 'ì' | 'ò' | 'ù'
+                            )
+                        })
+                    {
+                        issues.push(GrammarIssue {
+                            start_char: prev.start,
+                            end_char: tok.end,
+                            kind: IssueKind::Grammar,
+                            message: format!("Elision: use \"l'{}\"", tok.word),
+                            suggestion: Some(format!("l'{}", tok.word)),
+                        });
+                    }
+                }
+                CheckLanguage::French => {
+                    if matches!(prev_low, "le" | "la" | "de" | "je" | "ne" | "que")
+                        && cur_low.chars().next().is_some_and(|c| {
+                            matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'é' | 'è' | 'ê')
+                        })
+                    {
+                        let elided = if prev_low == "que" {
+                            format!("qu'{}", tok.word)
+                        } else {
+                            format!("{}'{}", &prev_low[..1], tok.word)
+                        };
+                        issues.push(GrammarIssue {
+                            start_char: prev.start,
+                            end_char: tok.end,
+                            kind: IssueKind::Grammar,
+                            message: format!("Elision: use \"{elided}\""),
+                            suggestion: Some(elided),
+                        });
+                    }
+                }
+                _ => {}
             }
         }
-        CheckLanguage::Italian => {
-            for pair in tokens.windows(2) {
-                let a = pair[0].word.to_lowercase();
-                let b = pair[1].word.to_lowercase();
-                if matches!(a.as_str(), "lo" | "la")
-                    && b.chars().next().is_some_and(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'à' | 'è' | 'é' | 'ì' | 'ò' | 'ù'))
-                    && pair[1].start <= pair[0].end + 2
-                {
-                    issues.push(GrammarIssue {
-                        start_char: pair[0].start,
-                        end_char: pair[1].end,
-                        kind: IssueKind::Grammar,
-                        message: format!("Elision: use \"l'{}\"", pair[1].word),
-                        suggestion: Some(format!("l'{}", pair[1].word)),
-                    });
-                }
-            }
-        }
-        CheckLanguage::French => {
-            for pair in tokens.windows(2) {
-                let a = pair[0].word.to_lowercase();
-                let b = pair[1].word.to_lowercase();
-                if matches!(a.as_str(), "le" | "la" | "de" | "je" | "ne" | "que")
-                    && b.chars().next().is_some_and(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'é' | 'è' | 'ê'))
-                    && pair[1].start <= pair[0].end + 2
-                {
-                    let prefix = match a.as_str() {
-                        "que" => "qu'",
-                        _ => &a[..1],
-                    };
-                    let elided = if a == "que" {
-                        format!("{prefix}{}", pair[1].word)
-                    } else {
-                        format!("{prefix}'{}", pair[1].word)
-                    };
-                    issues.push(GrammarIssue {
-                        start_char: pair[0].start,
-                        end_char: pair[1].end,
-                        kind: IssueKind::Grammar,
-                        message: format!("Elision: use \"{elided}\""),
-                        suggestion: Some(elided),
-                    });
-                }
-            }
-        }
-        _ => {}
     }
 
     // Built-in high-precision spelling/typo rules across all 8 languages
-    for tok in tokens {
-        let low = tok.word.to_lowercase();
-        if let Some(fix) = is_in_builtin_typos(&low, lang) {
-            let suggestion = preserve_case(&tok.word, fix);
+    if let Some(fix) = is_in_builtin_typos(cur_low, lang) {
+        let suggestion = preserve_case(tok.word, fix);
+        issues.push(GrammarIssue {
+            start_char: tok.start,
+            end_char: tok.end,
+            kind: IssueKind::Spelling,
+            message: format!("Spelling: did you mean '{suggestion}'?"),
+            suggestion: Some(suggestion),
+        });
+    } else if let Some(dict) = dict {
+        // Optional system Hunspell dictionary check (only flags words when a real `.dic` is loaded)
+        let long_enough = if tok.word.is_ascii() {
+            tok.word.len() >= 3
+        } else {
+            tok.word.chars().count() >= 3
+        };
+        if long_enough
+            && !tok.word.bytes().any(|b| b.is_ascii_digit())
+            && !tok.word.chars().all(|c| c.is_uppercase())
+            && !dict.contains(tok.word)
+            && !dict.contains(cur_low)
+        {
             issues.push(GrammarIssue {
                 start_char: tok.start,
                 end_char: tok.end,
                 kind: IssueKind::Spelling,
-                message: format!("Spelling: did you mean '{suggestion}'?"),
-                suggestion: Some(suggestion),
+                message: format!("Unknown word '{}' ({})", tok.word, lang.code()),
+                suggestion: None,
             });
         }
     }
+
+    std::mem::swap(prev_lower, cur_lower);
+    *prev_tok = Some(tok);
 }
 
 fn starts_with_english_vowel_sound(w: &str) -> bool {
@@ -532,20 +641,42 @@ fn is_in_builtin_typos(lower: &str, lang: CheckLanguage) -> Option<&'static str>
     }
 }
 
-fn load_hunspell_dict_cached(lang: CheckLanguage) -> Option<&'static HashSet<String>> {
-    static CACHE: OnceLock<Mutex<Vec<(CheckLanguage, Option<&'static HashSet<String>>)>>> =
-        OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = lock.lock().ok()?;
-    if let Some((_, existing)) = guard.iter().find(|(l, _)| *l == lang) {
-        return *existing;
-    }
-    let loaded = load_hunspell_dict_disk(lang).map(|set| &*Box::leak(Box::new(set)));
-    guard.push((lang, loaded));
-    loaded
+/// Compact, zero-leak sorted flat byte-blob dictionary (2 allocations total vs ~65k `String`s).
+struct CompactDict {
+    buf: Vec<u8>,
+    offsets: Vec<u32>,
 }
 
-fn load_hunspell_dict_disk(lang: CheckLanguage) -> Option<HashSet<String>> {
+impl CompactDict {
+    #[inline]
+    fn contains(&self, word: &str) -> bool {
+        let needle = word.as_bytes();
+        let n = self.offsets.len().saturating_sub(1);
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let start = self.offsets[mid] as usize;
+            let end = self.offsets[mid + 1] as usize;
+            match self.buf[start..end].cmp(needle) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+}
+
+fn load_hunspell_dict_cached(lang: CheckLanguage) -> Option<&'static CompactDict> {
+    let idx = lang.cache_index()?;
+    static DICT_CACHE: [OnceLock<Option<CompactDict>>; 8] = [const { OnceLock::new() }; 8];
+    DICT_CACHE[idx]
+        .get_or_init(|| load_hunspell_dict_disk(lang))
+        .as_ref()
+}
+
+fn load_hunspell_dict_disk(lang: CheckLanguage) -> Option<CompactDict> {
     let mut dirs: Vec<PathBuf> = vec![
         PathBuf::from("/usr/share/hunspell"),
         PathBuf::from("/usr/share/myspell/dicts"),
@@ -562,16 +693,30 @@ fn load_hunspell_dict_disk(lang: CheckLanguage) -> Option<HashSet<String>> {
         for name in lang.hunspell_names() {
             let p = dir.join(name);
             if let Ok(raw) = fs::read_to_string(&p) {
-                let mut set = HashSet::with_capacity(65536);
+                let mut words: Vec<&str> = Vec::with_capacity(65536);
                 for line in raw.lines().skip(1) {
                     let word = line.split('/').next().unwrap_or("").trim();
                     if !word.is_empty() {
-                        set.insert(word.to_string());
+                        words.push(word);
                     }
                 }
-                if !set.is_empty() {
-                    return Some(set);
+                if words.is_empty() {
+                    continue;
                 }
+                words.sort_unstable();
+                words.dedup();
+                let total_bytes: usize = words.iter().map(|w| w.len()).sum();
+                if total_bytes > u32::MAX as usize {
+                    continue;
+                }
+                let mut buf = Vec::with_capacity(total_bytes);
+                let mut offsets = Vec::with_capacity(words.len() + 1);
+                offsets.push(0u32);
+                for w in words {
+                    buf.extend_from_slice(w.as_bytes());
+                    offsets.push(buf.len() as u32);
+                }
+                return Some(CompactDict { buf, offsets });
             }
         }
     }

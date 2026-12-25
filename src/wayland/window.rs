@@ -103,7 +103,7 @@ use crate::render::{
 };
 use crate::storage::{
     ensure_original_backup, export_shareable_pdf_full, load_sidecar, merge_pdf_files, save_sidecar,
-    split_pdf_pages, verify_external_edit, DocumentPaths, ExportOptions, ExternalEditStatus,
+    sha256_file, split_pdf_pages, DocumentPaths, ExportOptions,
 };
 
 /// Opens a PDF document, ensuring its `.covalence/<name>.orig.pdf` backup exists,
@@ -138,12 +138,16 @@ pub fn open_document(
                 d.bookmarks = sc.bookmarks;
                 d.sync_id_counter();
 
-                // Verify external edit protection (Spec §4)
-                if let Ok(status) =
-                    verify_external_edit(&paths, d.orig_sha256, d.last_export_sha256)
-                {
-                    if status != ExternalEditStatus::Clean {
-                        d.external_edit_warning = true;
+                // Verify external edit protection (Spec §4), reusing `orig_sha` from
+                // `ensure_original_backup` so we never hash `orig_backup` twice!
+                if orig_sha != d.orig_sha256 {
+                    d.external_edit_warning = true;
+                } else if paths.live_pdf.exists() {
+                    if let Ok(actual_live) = sha256_file(&paths.live_pdf) {
+                        let expected_live = d.last_export_sha256.unwrap_or(d.orig_sha256);
+                        if actual_live != expected_live {
+                            d.external_edit_warning = true;
+                        }
                     }
                 }
                 d
@@ -330,8 +334,10 @@ struct WaylandApp {
     dragging_right_width: bool,
     dragging_right_corner: Option<(Point, (f32, f32))>,
     dragging_section_splitter: Option<(usize, f32, [f32; 7])>,
-    dragging_width_slider: bool,
-    dragging_picker: Option<ColorPickerHit>,
+    dragging_width_slider: Option<Rect>,
+    dragging_picker: Option<(ColorPickerHit, Rect)>,
+    last_hover_in_ui: bool,
+    ocr_pages_since_save: usize,
     font_dropdown_open: bool,
     font_dropdown_anchor: Option<Rect>,
     font_dropdown_families: Vec<String>,
@@ -777,51 +783,46 @@ impl WaylandApp {
         self.font_dropdown_open = true;
     }
 
-    fn apply_width_slider_at(&mut self, screen_x: f32) -> bool {
-        let (_, _, hits) = right_inspector_hit_rects(
-            self.width as f32,
-            self.height as f32,
-            self.controller.right_panel_folded,
-            self.controller.right_panel_width,
-            self.controller.right_panel_popped_out,
-            self.controller.right_panel_float_size,
-            self.controller.right_section_weights,
-            self.active_palette_color_count(),
-            self.stamps.all_stamps().len(),
-            self.doc.page_count(),
-            self.controller.pages_scroll,
-            self.doc.bookmarks.len(),
-            &self.outline,
-            &self.controller.marks,
-            self.controller.toc_scroll,
-        );
-        if let Some(slider) = hits
-            .into_iter()
-            .find(|b| matches!(b.action, RightInspectorHit::WidthSlider))
-        {
-            let frac = ((screen_x - slider.rect.x) / slider.rect.w.max(1.0)).clamp(0.0, 1.0);
-            let (lo, hi) = self.controller.active_width_range();
-            let val = lo + frac * (hi - lo);
-            let _ = self
-                .controller
-                .handle_palette_hit(&mut self.config, AppPaletteHit::WidthValue(val));
-            return true;
+    /// Fast O(1) bounding-box check for the unfolded Right Inspector panel (avoids allocating the
+    /// full 100+ item `right_inspector_hit_rects` vector on every PDF scroll/hover tick!).
+    fn right_inspector_panel_bounds(&self) -> Option<Rect> {
+        let logical_w = self.width as f32;
+        if self.controller.right_panel_folded || logical_w < 220.0 {
+            return None;
         }
-        false
+        let usable_h = (self.height as f32 - STATUSLINE_HEIGHT).max(180.0);
+        if self.controller.right_panel_popped_out {
+            let fw = self
+                .controller
+                .right_panel_float_size
+                .0
+                .clamp(172.0, (logical_w - 64.0).clamp(172.0, 480.0));
+            let fh = self
+                .controller
+                .right_panel_float_size
+                .1
+                .clamp(300.0, (usable_h - 16.0).max(300.0));
+            Some(Rect::new((logical_w - fw - 8.0).max(46.0), 8.0, fw, fh))
+        } else {
+            let dw = self
+                .controller
+                .right_panel_width
+                .clamp(172.0, (logical_w * 0.42).clamp(172.0, 420.0));
+            Some(Rect::new((logical_w - dw).max(46.0), 0.0, dw, usable_h))
+        }
     }
 
-    fn apply_color_picker_drag(&mut self, kind: ColorPickerHit, screen_pt: Point) -> bool {
-        let (_panel, hits) = right_inspector_color_picker_hit_rects(
-            self.width as f32,
-            self.height as f32,
-            self.controller.right_panel_width,
-            self.controller.right_panel_popped_out,
-            self.controller.right_panel_float_size,
-        );
-        let Some(hit) = hits.into_iter().find(|h| h.action == kind) else {
-            return false;
-        };
-        let r = hit.rect;
+    fn apply_width_slider_at(&mut self, slider_rect: Rect, screen_x: f32) -> bool {
+        let frac = ((screen_x - slider_rect.x) / slider_rect.w.max(1.0)).clamp(0.0, 1.0);
+        let (lo, hi) = self.controller.active_width_range();
+        let val = lo + frac * (hi - lo);
+        let _ = self
+            .controller
+            .handle_palette_hit(&mut self.config, AppPaletteHit::WidthValue(val));
+        true
+    }
+
+    fn apply_color_picker_drag(&mut self, kind: ColorPickerHit, r: Rect, screen_pt: Point) -> bool {
         match kind {
             ColorPickerHit::SvSquare => {
                 let s = ((screen_pt.x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
@@ -891,14 +892,14 @@ impl WaylandApp {
             self.request_redraw(qh);
             return true;
         }
-        if self.dragging_width_slider {
-            if self.apply_width_slider_at(screen_pt.x) {
+        if let Some(slider_rect) = self.dragging_width_slider {
+            if self.apply_width_slider_at(slider_rect, screen_pt.x) {
                 self.request_redraw(qh);
             }
             return true;
         }
-        if let Some(kind) = self.dragging_picker {
-            if self.apply_color_picker_drag(kind, screen_pt) {
+        if let Some((kind, rect)) = self.dragging_picker {
+            if self.apply_color_picker_drag(kind, rect, screen_pt) {
                 self.request_redraw(qh);
             }
             return true;
@@ -918,8 +919,7 @@ impl WaylandApp {
         if self.dragging_section_splitter.take().is_some() {
             was_dragging = true;
         }
-        if self.dragging_width_slider {
-            self.dragging_width_slider = false;
+        if self.dragging_width_slider.take().is_some() {
             was_dragging = true;
         }
         if self.dragging_picker.take().is_some() {
@@ -1692,8 +1692,8 @@ impl WaylandApp {
                         self.apply_command(cmd, qh);
                     }
                     RightInspectorHit::WidthSlider => {
-                        self.dragging_width_slider = true;
-                        self.apply_width_slider_at(screen_pt.x);
+                        self.dragging_width_slider = Some(hit.rect);
+                        self.apply_width_slider_at(hit.rect, screen_pt.x);
                         self.request_redraw(qh);
                     }
                     RightInspectorHit::FontDropdownToggle => {
@@ -2079,8 +2079,8 @@ impl WaylandApp {
             if let Some(hit) = hits.into_iter().find(|h| h.rect.contains_point(screen_pt)) {
                 match hit.action {
                     ColorPickerHit::SvSquare | ColorPickerHit::HueBar => {
-                        self.dragging_picker = Some(hit.action);
-                        self.apply_color_picker_drag(hit.action, screen_pt);
+                        self.dragging_picker = Some((hit.action, hit.rect));
+                        self.apply_color_picker_drag(hit.action, hit.rect, screen_pt);
                         self.request_redraw(qh);
                     }
                     ColorPickerHit::Apply => {
@@ -2339,6 +2339,7 @@ impl WaylandApp {
             self.controller
                 .search_hits
                 .iter()
+                .take(32)
                 .map(|h| SearchHitDisplay {
                     page_index: h.page_index,
                     snippet: h.snippet.clone(),
@@ -2875,11 +2876,26 @@ impl WaylandApp {
             AppCommand::RunAsk { pages, prompt } => {
                 let ask_cfg = self.config.ask.clone();
                 let bg_tx = self.bg_tx.clone();
+                // Clone ONLY requested pages (keeping lightweight stubs at other indices so
+                // 0-based page indices remain 100% identical without cloning 200+ pages!).
+                let snapshot_pages: Vec<PageState> = self
+                    .doc
+                    .pages
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, pg)| {
+                        if pages.contains(&idx) {
+                            pg.clone()
+                        } else {
+                            PageState::new_original(0, pg.base_width, pg.base_height)
+                        }
+                    })
+                    .collect();
                 let snapshot = Document::new(
                     self.doc.pdf_path.clone(),
                     self.doc.orig_backup_path.clone(),
                     self.doc.sidecar_path.clone(),
-                    self.doc.pages.clone(),
+                    snapshot_pages,
                     self.doc.orig_sha256,
                 );
                 thread::spawn(move || {
@@ -3019,6 +3035,10 @@ impl WaylandApp {
                 if self.split_pane.is_some() && path.is_none() {
                     self.split_pane = None;
                     self.split_focus_right = false;
+                    self.split_left_buf.clear();
+                    self.split_left_buf.shrink_to_fit();
+                    self.split_right_buf.clear();
+                    self.split_right_buf.shrink_to_fit();
                     self.controller.set_toast("Closed split pane");
                 } else {
                     let (sp_doc, sp_eng) = if let Some(p) = path {
@@ -3072,6 +3092,10 @@ impl WaylandApp {
             AppCommand::CloseSplit => {
                 self.split_pane = None;
                 self.split_focus_right = false;
+                self.split_left_buf.clear();
+                self.split_left_buf.shrink_to_fit();
+                self.split_right_buf.clear();
+                self.split_right_buf.shrink_to_fit();
                 self.controller.set_toast("Closed split pane");
                 self.request_redraw(qh);
             }
@@ -3278,28 +3302,26 @@ impl WaylandApp {
             return None;
         }
 
-        let mut cropped = vec![255u8; (cw as usize) * (ch as usize) * 4];
-        if let PageKind::Original { orig_page_index } = pg.kind {
-            if let Ok(img) = self.pdf_engine.render_page(orig_page_index, dpi) {
-                let sw = img.width as usize;
-                let sh = img.height as usize;
-                for row in 0..ch as usize {
-                    let sy = crop_y0 as usize + row;
-                    if sy >= sh {
-                        break;
-                    }
-                    let sx0 = (crop_x0 as usize).min(sw);
-                    let copy_px = (cw as usize).min(sw.saturating_sub(sx0));
-                    let s_off = (sy * sw + sx0) * 4;
-                    let d_off = row * (cw as usize) * 4;
-                    cropped[d_off..d_off + copy_px * 4]
-                        .copy_from_slice(&img.rgba[s_off..s_off + copy_px * 4]);
-                }
+        // Render ONLY the snipped crop via `render_tile` (instead of a full-page 216 DPI bitmap!)
+        // and adopt its opaque RGBA buffer zero-copy into `tiny_skia::Pixmap`.
+        let rgba = if let PageKind::Original { orig_page_index } = pg.kind {
+            match self.pdf_engine.render_tile(
+                orig_page_index,
+                cw,
+                ch,
+                scale,
+                -(crop_x0 as f32),
+                -(crop_y0 as f32),
+            ) {
+                Ok(img) if img.rgba.len() == (cw as usize) * (ch as usize) * 4 => img.rgba,
+                _ => vec![255u8; (cw as usize) * (ch as usize) * 4],
             }
-        }
+        } else {
+            vec![255u8; (cw as usize) * (ch as usize) * 4]
+        };
 
-        let mut pm = tiny_skia::Pixmap::new(cw, ch)?;
-        pm.data_mut().copy_from_slice(&cropped);
+        let size = tiny_skia::IntSize::from_wh(cw, ch)?;
+        let pm = tiny_skia::Pixmap::from_vec(rgba, size)?;
         let out = pm.encode_png().ok()?;
         Some((out, cw, ch))
     }
@@ -3463,6 +3485,8 @@ impl WaylandApp {
 
     fn drain_ocr_events(&mut self, qh: &QueueHandle<Self>) {
         let mut any = false;
+        let mut saw_page = false;
+        let mut should_save = false;
         while let Ok(ev) = self.ocr_worker.rx.try_recv() {
             any = true;
             match ev {
@@ -3476,28 +3500,39 @@ impl WaylandApp {
                         );
                     }
                     self.doc.bump_revision();
-                    let scanned_count = self.doc.pages.iter().filter(|p| p.scanned).count();
-                    let total_pages = self.doc.pages.len();
-                    let total_fields: usize = self
-                        .doc
-                        .pages
-                        .iter()
-                        .map(|p| p.active_fields().len())
-                        .sum();
-                    self.controller.scan_status = if scanned_count < total_pages {
-                        format!("Scanned {scanned_count}/{total_pages} ({total_fields} fields)")
-                    } else {
-                        format!("Scanned ({total_fields} fields)")
-                    };
-                    let _ = save_sidecar(&self.doc, true);
+                    self.ocr_pages_since_save += 1;
+                    saw_page = true;
+                    if self.ocr_pages_since_save >= 16 {
+                        should_save = true;
+                    }
                 }
                 ScanEvent::AllComplete { total_fields } => {
                     self.controller.scan_status = format!("Scanned ({} fields)", total_fields);
                     self.controller
                         .set_toast(format!("PDF scanned — {} fields ready", total_fields));
-                    let _ = save_sidecar(&self.doc, true);
+                    saw_page = false;
+                    should_save = true;
                 }
             }
+        }
+        if saw_page {
+            let scanned_count = self.doc.pages.iter().filter(|p| p.scanned).count();
+            let total_pages = self.doc.pages.len();
+            let total_fields: usize = self
+                .doc
+                .pages
+                .iter()
+                .map(|p| p.active_fields().len())
+                .sum();
+            self.controller.scan_status = if scanned_count < total_pages {
+                format!("Scanned {scanned_count}/{total_pages} ({total_fields} fields)")
+            } else {
+                format!("Scanned ({total_fields} fields)")
+            };
+        }
+        if should_save {
+            self.ocr_pages_since_save = 0;
+            let _ = save_sidecar(&self.doc, true);
         }
         if any {
             self.request_redraw(qh);
@@ -3718,6 +3753,7 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
                 let _ = server.accept_and_handle(|req| {
                     let pdf_ref: &dyn PdfEngine = &*app.pdf_engine;
                     let ocr_ref: &dyn OcrBackend = &*app.ocr_backend;
+                    let rev_before = app.doc.revision;
                     match execute_tool_on_doc(
                         &mut app.doc,
                         Some(pdf_ref),
@@ -3726,8 +3762,13 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
                         &req.args,
                     ) {
                         Ok(val) => {
-                            mutated = true;
-                            let _ = save_sidecar(&app.doc, true);
+                            if app.doc.revision != rev_before || req.tool == "trigger_scan" {
+                                if app.doc.revision == rev_before {
+                                    app.doc.bump_revision();
+                                }
+                                mutated = true;
+                                let _ = save_sidecar(&app.doc, true);
+                            }
                             IpcResponse::ok(val)
                         }
                         Err(e) => IpcResponse::err(e),
@@ -3834,8 +3875,10 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
         dragging_right_width: false,
         dragging_right_corner: None,
         dragging_section_splitter: None,
-        dragging_width_slider: false,
+        dragging_width_slider: None,
         dragging_picker: None,
+        last_hover_in_ui: false,
+        ocr_pages_since_save: 0,
         font_dropdown_open: false,
         font_dropdown_anchor: None,
         font_dropdown_families: Vec::new(),
@@ -4205,6 +4248,7 @@ impl PointerHandler for WaylandApp {
     ) {
         // Mouse/trackpad events ALWAYS use the real OS cursor (never draw a fake cursor!)
         self.using_stylus = false;
+        let mut need_redraw = false;
         for ev in events {
             let screen_pt = Point::new(ev.position.0 as f32, ev.position.1 as f32);
             self.last_pointer_screen = screen_pt;
@@ -4246,7 +4290,7 @@ impl PointerHandler for WaylandApp {
                             self.controller.page_index = active_page;
                             self.ensure_scan_window(active_page);
                         }
-                        self.request_redraw(qh);
+                        need_redraw = true;
                         continue;
                     }
                     // Live click-and-drag character selection inside the focused Insert-mode text field!
@@ -4266,7 +4310,7 @@ impl PointerHandler for WaylandApp {
                                     self.config.force_default_font,
                                 );
                                 self.controller.drag_insert_selection_to(cidx);
-                                self.request_redraw(qh);
+                                need_redraw = true;
                                 continue;
                             }
                         }
@@ -4278,7 +4322,28 @@ impl PointerHandler for WaylandApp {
                         self.pointer_left_down,
                         self.modifiers,
                     );
-                    self.apply_command(cmd, qh);
+                    if !self.pointer_left_down {
+                        // Only redraw on idle hover if hovering UI chrome (tooltips/buttons)
+                        // or if controller hover state (field/margin handle) actually changed!
+                        let in_ui = screen_pt.x <= 52.0
+                            || screen_pt.y >= (self.height as f32 - STATUSLINE_HEIGHT)
+                            || self
+                                .right_inspector_panel_bounds()
+                                .is_some_and(|r| r.inflate(20.0).contains_point(screen_pt))
+                            || self.font_dropdown_open
+                            || self.controller.color_picker_open
+                            || (!self.controller.search_hits.is_empty() && screen_pt.y <= 52.0)
+                            || self.active_quick_actions().is_some();
+                        if in_ui || self.last_hover_in_ui {
+                            need_redraw = true;
+                        }
+                        self.last_hover_in_ui = in_ui;
+                    }
+                    if matches!(cmd, AppCommand::Redraw) {
+                        need_redraw = true;
+                    } else if !matches!(cmd, AppCommand::None) {
+                        self.apply_command(cmd, qh);
+                    }
                 }
                 PointerEventKind::Press { button, serial, .. } => {
                     self.last_input_serial = serial;
@@ -4300,7 +4365,7 @@ impl PointerHandler for WaylandApp {
                         } else {
                             self.pointer_pan_last = Some(screen_pt);
                             self.controller.pan_grab_active = true;
-                            self.request_redraw(qh);
+                            need_redraw = true;
                         }
                         continue;
                     }
@@ -4323,7 +4388,7 @@ impl PointerHandler for WaylandApp {
                         {
                             self.pointer_pan_last = Some(screen_pt);
                             self.controller.pan_grab_active = true;
-                            self.request_redraw(qh);
+                            need_redraw = true;
                             continue;
                         }
                         self.controller.page_index = hit_page;
@@ -4362,7 +4427,11 @@ impl PointerHandler for WaylandApp {
                                 }
                             }
                         }
-                        self.apply_command(cmd, qh);
+                        if matches!(cmd, AppCommand::Redraw) {
+                            need_redraw = true;
+                        } else if !matches!(cmd, AppCommand::None) {
+                            self.apply_command(cmd, qh);
+                        }
                     }
                 }
                 PointerEventKind::Release { button, .. } => {
@@ -4377,18 +4446,22 @@ impl PointerHandler for WaylandApp {
                     if button == 0x112 || (button == 0x110 && self.pointer_pan_last.is_some()) {
                         self.pointer_pan_last = None;
                         self.controller.pan_grab_active = false;
-                        self.request_redraw(qh);
+                        need_redraw = true;
                         continue;
                     }
                     if button == 0x110 {
                         self.pointer_left_down = false;
                         if self.controller.insert_text_dragging {
                             self.controller.finish_insert_text_drag();
-                            self.request_redraw(qh);
+                            need_redraw = true;
                             continue;
                         }
                         let cmd = self.controller.handle_pointer_up(&mut self.doc);
-                        self.apply_command(cmd, qh);
+                        if matches!(cmd, AppCommand::Redraw) {
+                            need_redraw = true;
+                        } else if !matches!(cmd, AppCommand::None) {
+                            self.apply_command(cmd, qh);
+                        }
                     }
                 }
                 PointerEventKind::Axis {
@@ -4406,7 +4479,7 @@ impl PointerHandler for WaylandApp {
                         };
                         if step != 0 {
                             self.controller.scroll_help(step);
-                            self.request_redraw(qh);
+                            need_redraw = true;
                         }
                         continue;
                     }
@@ -4433,14 +4506,18 @@ impl PointerHandler for WaylandApp {
                                     self.font_dropdown_scroll = (self.font_dropdown_scroll as isize + step)
                                         .clamp(0, max_s as isize)
                                         as usize;
-                                    self.request_redraw(qh);
+                                    need_redraw = true;
                                 }
                                 continue;
                             }
                         }
                     }
                     // Wheel-scroll Pages or TOC inside the Right Inspector when hovering over it!
-                    if !self.controller.right_panel_folded {
+                    // Fast O(1) bounding-box pre-check skips `right_inspector_hit_rects` on normal PDF scrolls!
+                    if self
+                        .right_inspector_panel_bounds()
+                        .is_some_and(|r| r.contains_point(screen_pt))
+                    {
                         let (panel_rect, _, hits) = right_inspector_hit_rects(
                             self.width as f32,
                             self.height as f32,
@@ -4491,7 +4568,7 @@ impl PointerHandler for WaylandApp {
                                         .clamp(0, max_p as isize)
                                         as usize;
                                 }
-                                self.request_redraw(qh);
+                                need_redraw = true;
                             }
                             continue;
                         }
@@ -4525,7 +4602,7 @@ impl PointerHandler for WaylandApp {
                         if did_zoom {
                             self.schedule_zoom_settle();
                         }
-                        self.request_redraw(qh);
+                        need_redraw = true;
                         continue;
                     }
                     if self.modifiers.ctrl {
@@ -4555,18 +4632,22 @@ impl PointerHandler for WaylandApp {
                         self.controller.page_index = active_page;
                         self.ensure_scan_window(active_page);
                     }
-                    self.request_redraw(qh);
+                    need_redraw = true;
                 }
                 PointerEventKind::Leave { .. } => {
                     self.controller.hover_page_pos = None;
                     self.controller.hover_screen_pos = None;
+                    self.last_hover_in_ui = false;
                     if let Some(sp) = self.split_pane.as_mut() {
                         sp.hover_screen_pos = None;
                         sp.hover_page_pos = None;
                     }
-                    self.request_redraw(qh);
+                    need_redraw = true;
                 }
             }
+        }
+        if need_redraw {
+            self.request_redraw(qh);
         }
     }
 }

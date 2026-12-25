@@ -216,13 +216,21 @@ pub struct AppConfig {
     #[serde(default = "default_express_keys")]
     pub express_keys: [ExpressKeyAction; 4],
     /// Pen color presets (RGBA).
-    #[serde(default = "default_pen_colors")]
+    #[serde(
+        default = "default_pen_colors",
+        serialize_with = "serialize_pen_colors",
+        skip_serializing_if = "is_default_pen_colors"
+    )]
     pub pen_colors: Vec<[u8; 4]>,
     /// Pen width presets (pt).
     #[serde(default = "default_pen_widths")]
     pub pen_widths: Vec<f32>,
     /// Highlighter color presets (RGBA).
-    #[serde(default = "default_highlighter_colors")]
+    #[serde(
+        default = "default_highlighter_colors",
+        serialize_with = "serialize_highlighter_colors",
+        skip_serializing_if = "is_default_highlighter_colors"
+    )]
     pub highlighter_colors: Vec<[u8; 4]>,
     /// Highlighter width presets (pt).
     #[serde(default = "default_highlighter_widths")]
@@ -255,55 +263,119 @@ fn default_express_keys() -> [ExpressKeyAction; 4] {
     ]
 }
 
-pub fn default_pen_colors() -> Vec<[u8; 4]> {
-    // 36 curated user-customizable ink swatches (first 9 map directly to Pen hotkeys 1..9)
-    // plus customizable white slots so the Right Inspector Colors grid is ALWAYS completely filled!
-    let mut colors = vec![
-        // Row 1 (classic note-taking inks — 1..9 hotkeys)
-        [22, 24, 28, 255],    // 1. Ink Black
-        [28, 113, 216, 255],  // 2. Royal Blue
-        [224, 27, 36, 255],   // 3. Crimson Red
-        [38, 162, 105, 255],  // 4. Forest Green
-        [230, 97, 0, 255],    // 5. Vivid Orange
-        [145, 65, 172, 255],  // 6. Purple
-        [0, 152, 166, 255],   // 7. Teal
-        [198, 146, 0, 255],   // 8. Ochre Gold
-        [108, 114, 128, 255], // 9. Slate Gray
-        // Row 2 (extended vivid inks)
-        [62, 66, 76, 255],    // 10. Charcoal
-        [16, 68, 160, 255],   // 11. Navy Blue
-        [64, 160, 255, 255],  // 12. Sky Blue
-        [165, 29, 45, 255],   // 13. Dark Burgundy
-        [246, 97, 81, 255],   // 14. Coral Red
-        [214, 51, 132, 255],  // 15. Magenta Rose
-        [26, 115, 64, 255],   // 16. Pine Green
-        [94, 198, 120, 255],  // 17. Mint Green
-        [134, 168, 46, 255],  // 18. Olive Lime
-        // Row 3 (warm & cool creative inks)
-        [245, 194, 17, 255],  // 19. Amber Yellow
-        [181, 131, 90, 255],  // 20. Warm Brown
-        [134, 94, 60, 255],   // 21. Espresso
-        [98, 60, 180, 255],   // 22. Indigo
-        [192, 97, 203, 255],  // 23. Orchid
-        [38, 198, 218, 255],  // 24. Cyan
-        // Row 4 (Kanagawa Dragon & muted editorial palette)
-        [196, 178, 138, 255], // 25. Dragon Yellow
-        [196, 116, 110, 255], // 26. Dragon Red
-        [138, 154, 123, 255], // 27. Dragon Green
-        [139, 164, 176, 255], // 28. Dragon Blue
-        [162, 146, 163, 255], // 29. Dragon Magenta
-        [142, 164, 162, 255], // 30. Dragon Cyan
-        [228, 104, 118, 255], // 31. Bright Dragon Red
-        [230, 195, 132, 255], // 32. Bright Dragon Gold
-        [127, 180, 202, 255], // 33. Bright Dragon Sky
-        [147, 138, 169, 255], // 34. Muted Lavender
-        [166, 166, 156, 255], // 35. Warm Stone
-        [242, 240, 236, 255], // 36. Chalk White
-    ];
-    // Pad up to 144 customizable white slots so resizing/expanding the Colors grid never leaves empty gaps.
-    while colors.len() < 144 {
-        colors.push([255, 255, 255, 255]);
+const PALETTE_SLOTS: usize = 144;
+const PEN_WHITE_PAD: [u8; 4] = [255, 255, 255, 255];
+const HL_WHITE_PAD: [u8; 4] = [255, 255, 255, 110];
+
+/// 36 curated user-customizable ink swatches (first 9 map directly to Pen hotkeys 1..9).
+const CURATED_PEN_COLORS: [[u8; 4]; 36] = [
+    // Row 1 (classic note-taking inks — 1..9 hotkeys)
+    [22, 24, 28, 255],    // 1. Ink Black
+    [28, 113, 216, 255],  // 2. Royal Blue
+    [224, 27, 36, 255],   // 3. Crimson Red
+    [38, 162, 105, 255],  // 4. Forest Green
+    [230, 97, 0, 255],    // 5. Vivid Orange
+    [145, 65, 172, 255],  // 6. Purple
+    [0, 152, 166, 255],   // 7. Teal
+    [198, 146, 0, 255],   // 8. Ochre Gold
+    [108, 114, 128, 255], // 9. Slate Gray
+    // Row 2 (extended vivid inks)
+    [62, 66, 76, 255],    // 10. Charcoal
+    [16, 68, 160, 255],   // 11. Navy Blue
+    [64, 160, 255, 255],  // 12. Sky Blue
+    [165, 29, 45, 255],   // 13. Dark Burgundy
+    [246, 97, 81, 255],   // 14. Coral Red
+    [214, 51, 132, 255],  // 15. Magenta Rose
+    [26, 115, 64, 255],   // 16. Pine Green
+    [94, 198, 120, 255],  // 17. Mint Green
+    [134, 168, 46, 255],  // 18. Olive Lime
+    // Row 3 (warm & cool creative inks)
+    [245, 194, 17, 255],  // 19. Amber Yellow
+    [181, 131, 90, 255],  // 20. Warm Brown
+    [134, 94, 60, 255],   // 21. Espresso
+    [98, 60, 180, 255],   // 22. Indigo
+    [192, 97, 203, 255],  // 23. Orchid
+    [38, 198, 218, 255],  // 24. Cyan
+    // Row 4 (Kanagawa Dragon & muted editorial palette)
+    [196, 178, 138, 255], // 25. Dragon Yellow
+    [196, 116, 110, 255], // 26. Dragon Red
+    [138, 154, 123, 255], // 27. Dragon Green
+    [139, 164, 176, 255], // 28. Dragon Blue
+    [162, 146, 163, 255], // 29. Dragon Magenta
+    [142, 164, 162, 255], // 30. Dragon Cyan
+    [228, 104, 118, 255], // 31. Bright Dragon Red
+    [230, 195, 132, 255], // 32. Bright Dragon Gold
+    [127, 180, 202, 255], // 33. Bright Dragon Sky
+    [147, 138, 169, 255], // 34. Muted Lavender
+    [166, 166, 156, 255], // 35. Warm Stone
+    [242, 240, 236, 255], // 36. Chalk White
+];
+
+const CURATED_HL_COLORS: [[u8; 4]; 12] = [
+    [255, 232, 72, 110],  // Yellow
+    [120, 235, 140, 110], // Green
+    [125, 200, 255, 110], // Cyan
+    [255, 155, 190, 110], // Pink
+    [255, 190, 110, 110], // Peach
+    [195, 160, 255, 110], // Lavender
+    [196, 178, 138, 110], // Kanagawa Gold
+    [138, 154, 123, 110], // Sage
+    [142, 164, 162, 110], // Seafoam
+    [246, 130, 130, 110], // Coral
+    [180, 230, 100, 110], // Lime
+    [160, 180, 210, 110], // Periwinkle
+];
+
+fn is_default_palette(colors: &[[u8; 4]], curated: &[[u8; 4]], pad: [u8; 4]) -> bool {
+    if colors.len() != PALETTE_SLOTS {
+        return false;
     }
+    colors[..curated.len()] == *curated && colors[curated.len()..].iter().all(|&c| c == pad)
+}
+
+fn is_default_pen_colors(colors: &Vec<[u8; 4]>) -> bool {
+    is_default_palette(colors, &CURATED_PEN_COLORS, PEN_WHITE_PAD)
+}
+
+fn is_default_highlighter_colors(colors: &Vec<[u8; 4]>) -> bool {
+    is_default_palette(colors, &CURATED_HL_COLORS, HL_WHITE_PAD)
+}
+
+fn serialize_trimmed_colors<S>(
+    colors: &[[u8; 4]],
+    min_len: usize,
+    pad: [u8; 4],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut len = colors.len();
+    while len > min_len && colors[len - 1] == pad {
+        len -= 1;
+    }
+    colors[..len].serialize(serializer)
+}
+
+fn serialize_pen_colors<S>(colors: &Vec<[u8; 4]>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_trimmed_colors(colors, CURATED_PEN_COLORS.len(), PEN_WHITE_PAD, serializer)
+}
+
+fn serialize_highlighter_colors<S>(colors: &Vec<[u8; 4]>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_trimmed_colors(colors, CURATED_HL_COLORS.len(), HL_WHITE_PAD, serializer)
+}
+
+pub fn default_pen_colors() -> Vec<[u8; 4]> {
+    // 36 curated user-customizable ink swatches + customizable white slots up to 144.
+    let mut colors = Vec::with_capacity(PALETTE_SLOTS);
+    colors.extend_from_slice(&CURATED_PEN_COLORS);
+    colors.resize(PALETTE_SLOTS, PEN_WHITE_PAD);
     colors
 }
 
@@ -312,23 +384,9 @@ fn default_pen_widths() -> Vec<f32> {
 }
 
 pub fn default_highlighter_colors() -> Vec<[u8; 4]> {
-    let mut colors = vec![
-        [255, 232, 72, 110],  // Yellow
-        [120, 235, 140, 110], // Green
-        [125, 200, 255, 110], // Cyan
-        [255, 155, 190, 110], // Pink
-        [255, 190, 110, 110], // Peach
-        [195, 160, 255, 110], // Lavender
-        [196, 178, 138, 110], // Kanagawa Gold
-        [138, 154, 123, 110], // Sage
-        [142, 164, 162, 110], // Seafoam
-        [246, 130, 130, 110], // Coral
-        [180, 230, 100, 110], // Lime
-        [160, 180, 210, 110], // Periwinkle
-    ];
-    while colors.len() < 144 {
-        colors.push([255, 255, 255, 110]);
-    }
+    let mut colors = Vec::with_capacity(PALETTE_SLOTS);
+    colors.extend_from_slice(&CURATED_HL_COLORS);
+    colors.resize(PALETTE_SLOTS, HL_WHITE_PAD);
     colors
 }
 
@@ -465,16 +523,27 @@ impl AppConfig {
         if self.default_language.trim().is_empty() {
             self.default_language = "en".to_string();
         }
-        let defaults = default_pen_colors();
-        if self.pen_colors.len() < defaults.len() {
-            for col in defaults.iter().skip(self.pen_colors.len()) {
-                self.pen_colors.push(*col);
+        if self.pen_colors.len() < PALETTE_SLOTS {
+            self.pen_colors.reserve(PALETTE_SLOTS - self.pen_colors.len());
+            if self.pen_colors.len() < CURATED_PEN_COLORS.len() {
+                let start = self.pen_colors.len();
+                self.pen_colors
+                    .extend_from_slice(&CURATED_PEN_COLORS[start..]);
+            }
+            if self.pen_colors.len() < PALETTE_SLOTS {
+                self.pen_colors.resize(PALETTE_SLOTS, PEN_WHITE_PAD);
             }
         }
-        let hl_defaults = default_highlighter_colors();
-        if self.highlighter_colors.len() < hl_defaults.len() {
-            for col in hl_defaults.iter().skip(self.highlighter_colors.len()) {
-                self.highlighter_colors.push(*col);
+        if self.highlighter_colors.len() < PALETTE_SLOTS {
+            self.highlighter_colors
+                .reserve(PALETTE_SLOTS - self.highlighter_colors.len());
+            if self.highlighter_colors.len() < CURATED_HL_COLORS.len() {
+                let start = self.highlighter_colors.len();
+                self.highlighter_colors
+                    .extend_from_slice(&CURATED_HL_COLORS[start..]);
+            }
+            if self.highlighter_colors.len() < PALETTE_SLOTS {
+                self.highlighter_colors.resize(PALETTE_SLOTS, HL_WHITE_PAD);
             }
         }
         // Upgrade legacy 3-preset width configs to the 5-preset default scale
@@ -516,7 +585,7 @@ impl AppConfig {
                 fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
             }
         }
-        let body = toml::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
+        let body = toml::to_string(self).map_err(|e| format!("serialize config: {e}"))?;
         // If `path` is a symlink (e.g., pointing into read-only `/nix/store`), unlink it first or
         // atomically replace via temp file in the writable parent directory so we never try to write
         // through a read-only symlink target!
