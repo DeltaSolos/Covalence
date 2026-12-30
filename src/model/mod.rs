@@ -10,11 +10,14 @@ pub mod undo;
 
 pub use document::{Bookmark, Document, McpPolicy, SideCanvasConfig, SideCanvasSide};
 pub use field::{
-    cmp_reading_order, field_control_rects, FieldId, FieldSource, FieldType, FillableField,
-    FontFamilyHint, FontHint, ResolvedCharStyle, TextStylePatch, TextStyleSpan,
+    cmp_reading_order, field_control_rects, field_control_rects_full, FieldId, FieldSource,
+    FieldType, FillableField, FontFamilyHint, FontHint, ResolvedCharStyle, TextStylePatch,
+    TextStyleSpan,
 };
 pub use geometry::{MarginExpansion, Point, Rect};
-pub use page::{DetectedImage, OcrWord, PageGuide, PageKind, PageState, PlacedImage};
+pub use page::{
+    DetectedImage, OcrWord, PageGuide, PageKind, PageState, PdfLink, PdfLinkTarget, PlacedImage,
+};
 pub use proposal::{ProposalKind, ProposalSummary, ProposedFill};
 pub use shape::{QuickShapeTool, Shape, ShapeKind};
 pub use shape_recognize::{recognize_or_smooth, smooth_stroke, RecognizedDrawing};

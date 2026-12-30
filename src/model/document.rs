@@ -123,6 +123,33 @@ pub struct Document {
 }
 
 impl Document {
+    /// Creates an isolated snapshot suitable for non-blocking background PDF export & sidecar saving.
+    pub fn snapshot_for_export(&self) -> Self {
+        Self {
+            pdf_path: self.pdf_path.clone(),
+            orig_backup_path: self.orig_backup_path.clone(),
+            sidecar_path: self.sidecar_path.clone(),
+            pages: self.pages.clone(),
+            proposals: self.proposals.clone(),
+            bookmarks: self.bookmarks.clone(),
+            orig_sha256: self.orig_sha256,
+            last_export_sha256: self.last_export_sha256,
+            external_edit_warning: self.external_edit_warning,
+            dirty: self.dirty,
+            export_guides: self.export_guides,
+            guide_spacing_pt: self.guide_spacing_pt,
+            auto_expand: self.auto_expand,
+            side_canvas: self.side_canvas,
+            mcp_policy: self.mcp_policy,
+            language: self.language.clone(),
+            undo_stack: UndoStack::new(1),
+            revision: self.revision,
+            ink_revision: self.ink_revision,
+            ink_dirty_log: VecDeque::new(),
+            erase_session: None,
+            next_id_counter: self.next_id_counter,
+        }
+    }
     pub fn new(
         pdf_path: PathBuf,
         orig_backup_path: PathBuf,
@@ -1034,13 +1061,14 @@ impl Document {
                 new_value,
                 ..
             } => {
-                if let Some(f) = self
-                    .pages
-                    .get_mut(*page_index)
-                    .and_then(|p| p.find_field_mut(field_id))
-                {
-                    f.value = new_value.clone();
-                    f.user_modified = true;
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    if let Some(f) = p.find_field_mut(field_id) {
+                        f.value = new_value.clone();
+                        f.user_modified = true;
+                    }
+                    if p.is_dynamic_note {
+                        p.sync_dynamic_note_layout();
+                    }
                 }
             }
             UndoAction::SetFieldChecked {
@@ -1237,6 +1265,9 @@ impl Document {
                 for (idx, _old, new_m) in changes {
                     if let Some(p) = self.pages.get_mut(*idx) {
                         p.margins = *new_m;
+                        if p.is_dynamic_note {
+                            p.sync_dynamic_note_layout();
+                        }
                     }
                 }
             }
@@ -1332,6 +1363,16 @@ impl Document {
                     p.fields.sort_by(cmp_reading_order);
                 }
             }
+            UndoAction::RevertFieldToInk {
+                page_index,
+                removed_field,
+                restored_strokes,
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    p.fields.retain(|f| f.id != removed_field.id);
+                    p.strokes.extend(restored_strokes.iter().cloned());
+                }
+            }
             UndoAction::Batch(items) => {
                 for item in items {
                     self.apply_forward(item);
@@ -1349,13 +1390,14 @@ impl Document {
                 old_user_modified,
                 ..
             } => {
-                if let Some(f) = self
-                    .pages
-                    .get_mut(*page_index)
-                    .and_then(|p| p.find_field_mut(field_id))
-                {
-                    f.value = old_value.clone();
-                    f.user_modified = *old_user_modified;
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    if let Some(f) = p.find_field_mut(field_id) {
+                        f.value = old_value.clone();
+                        f.user_modified = *old_user_modified;
+                    }
+                    if p.is_dynamic_note {
+                        p.sync_dynamic_note_layout();
+                    }
                 }
             }
             UndoAction::SetFieldChecked {
@@ -1546,6 +1588,9 @@ impl Document {
                 for (idx, old_m, _new_m) in changes {
                     if let Some(p) = self.pages.get_mut(*idx) {
                         p.margins = *old_m;
+                        if p.is_dynamic_note {
+                            p.sync_dynamic_note_layout();
+                        }
                     }
                 }
             }
@@ -1634,6 +1679,23 @@ impl Document {
                 if let Some(p) = self.pages.get_mut(*page_index) {
                     p.fields.retain(|f| f.id != added_field.id);
                     p.strokes.extend(removed_strokes.iter().cloned());
+                }
+            }
+            UndoAction::RevertFieldToInk {
+                page_index,
+                removed_field,
+                restored_strokes,
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    if restored_strokes.len() > 8 {
+                        let ids: HashSet<u64> = restored_strokes.iter().map(|r| r.id).collect();
+                        p.strokes.retain(|s| !ids.contains(&s.id));
+                    } else if !restored_strokes.is_empty() {
+                        p.strokes
+                            .retain(|s| !restored_strokes.iter().any(|r| r.id == s.id));
+                    }
+                    p.fields.push(removed_field.clone());
+                    p.fields.sort_by(cmp_reading_order);
                 }
             }
             UndoAction::Batch(items) => {

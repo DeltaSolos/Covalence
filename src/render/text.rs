@@ -198,6 +198,76 @@ fn global_default_mono() -> Option<Arc<Font>> {
         .clone()
 }
 
+/// Lazily loads the bundled handwritten font (`Excalifont` subsets from `COVALENCE_HANDWRITTEN_FONT_DIR`
+/// or system `Excalifont`/`Kalam`/`Caveat`). Zero startup cost until first handwritten math render.
+fn global_handwritten_fonts() -> &'static [(u32, Arc<Font>)] {
+    static HANDWRITTEN_FONTS: OnceLock<Vec<(u32, Arc<Font>)>> = OnceLock::new();
+    HANDWRITTEN_FONTS
+        .get_or_init(|| {
+            let mut loaded: Vec<(u32, Arc<Font>)> = Vec::new();
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Ok(d) = std::env::var("COVALENCE_HANDWRITTEN_FONT_DIR") {
+                for part in d.split(':') {
+                    let p = PathBuf::from(part.trim());
+                    if p.is_dir() {
+                        dirs.push(p);
+                    }
+                }
+            }
+            if let Ok(d) = std::env::var("COVALENCE_FONT_DIR") {
+                let p = PathBuf::from(d.trim());
+                if p.is_dir() {
+                    dirs.push(p);
+                }
+            }
+            for dir in dirs {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        (name.ends_with(".ttf") || name.ends_with(".otf"))
+                            && (name.contains("excalifont")
+                                || name.contains("virgil")
+                                || name.contains("kalam")
+                                || name.contains("caveat")
+                                || name.contains("hand"))
+                    })
+                    .collect();
+                // Sort largest subset first so ASCII/Latin (`~62 KB`) is checked first in O(1)!
+                paths.sort_by(|a, b| {
+                    let sa = fs::metadata(a).map_or(0, |m| m.len());
+                    let sb = fs::metadata(b).map_or(0, |m| m.len());
+                    sb.cmp(&sa)
+                });
+                for p in paths {
+                    if let Some((fid, font)) = load_shared_font_file(&p, 0) {
+                        loaded.push((fid, font));
+                    }
+                }
+                if !loaded.is_empty() {
+                    return loaded;
+                }
+            }
+            // Fallback to fontconfig if env dir wasn't configured
+            for fam in ["Excalifont", "Virgil", "Kalam", "Caveat", "Comic Neue"] {
+                if let Some(font) = fc_match_font(fam) {
+                    loaded.push((FALLBACK_FONT_ID - 1, Arc::new(font)));
+                    break;
+                }
+            }
+            loaded
+        })
+        .as_slice()
+}
+
 struct StyledFamilySlots {
     /// Indexed by `((bold as usize) << 1) | (italic as usize)`.
     /// Outer `Option` = whether resolved; inner `Option` = resolved font entry.
@@ -420,9 +490,10 @@ impl FontAtlas {
             "Sans".to_string(),
             "Serif".to_string(),
             "Monospace".to_string(),
+            "Excalifont".to_string(),
         ];
         for fam in set {
-            if !matches!(fam.as_str(), "Sans" | "Serif" | "Monospace") {
+            if !matches!(fam.as_str(), "Sans" | "Serif" | "Monospace" | "Excalifont") {
                 out.push(fam);
             }
         }
@@ -524,6 +595,18 @@ impl FontAtlas {
         bold: bool,
         italic: bool,
     ) -> Option<Arc<StyledFontEntry>> {
+        if fam_name.eq_ignore_ascii_case("Excalifont")
+            || fam_name.eq_ignore_ascii_case("Handwritten")
+        {
+            if let Some((font_id, shared_font)) = global_handwritten_fonts().first() {
+                return Some(Arc::new(StyledFontEntry {
+                    font_id: *font_id,
+                    font: Arc::clone(shared_font),
+                    synthetic_bold: bold,
+                    synthetic_italic: italic,
+                }));
+            }
+        }
         // Fast path for built-in DejaVu / generic Sans/Serif/Monospace families:
         // 1. Check COVALENCE_FONT_DIR and well-known system dirs directly (zero `fc-match`).
         // 2. If the exact bold/italic TTF is not present locally (e.g. minimal DejaVu package),
@@ -734,6 +817,168 @@ impl FontAtlas {
         let fb = self.fallback_fonts.lock().ok()?;
         let font = fb.iter().find(|f| f.lookup_glyph_index(ch) != 0)?;
         Some(font.metrics(ch, size).advance_width)
+    }
+}
+
+/// Returns `true` if a bundled or system handwritten font (`Excalifont`, etc.) is available.
+pub fn has_handwritten_font() -> bool {
+    !global_handwritten_fonts().is_empty()
+}
+
+/// Returns a stable pointer key for the handwritten font set (for layout caching).
+pub fn handwritten_font_cache_ptr() -> usize {
+    global_handwritten_fonts()
+        .first()
+        .map_or(0, |(_, f)| Arc::as_ptr(f) as usize)
+}
+
+/// Returns `(ascent, descent, line_height)` in pixels for the bundled handwritten font,
+/// falling back to `Serif` metrics when no handwritten font is loaded.
+pub fn handwritten_line_metrics(font_atlas: &FontAtlas, size_px: f32) -> (f32, f32, f32) {
+    let size = size_px.max(1.0);
+    if let Some((_, f)) = global_handwritten_fonts().first() {
+        if let Some(lm) = f.horizontal_line_metrics(size) {
+            return (lm.ascent, lm.descent, lm.new_line_size.max(size * 1.18));
+        }
+    }
+    font_atlas.line_metrics(FontFamilyHint::Serif, size)
+}
+
+/// Measures text width using the bundled handwritten font (`Excalifont` Latin + Greek subsets),
+/// seamlessly falling back to `Serif` (DejaVu Serif) for specialized math symbols (`∫`, `∞`, `≤`, etc.).
+pub fn measure_handwritten_text_width(font_atlas: &FontAtlas, text: &str, size_px: f32) -> f32 {
+    let size = size_px.max(1.0);
+    let hw_fonts = global_handwritten_fonts();
+    if hw_fonts.is_empty() {
+        return measure_text_width(font_atlas, FontFamilyHint::Serif, text, size);
+    }
+    let mut sum = 0.0_f32;
+    for ch in text.chars() {
+        if ch == ' ' {
+            sum += hw_fonts[0].1.metrics(' ', size).advance_width;
+            continue;
+        }
+        let mut found = false;
+        for (_, f) in hw_fonts {
+            let gidx = f.lookup_glyph_index(ch);
+            if gidx != 0 {
+                sum += f.metrics_indexed(gidx, size).advance_width;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            if let Some(sf) = font_atlas.font(FontFamilyHint::Serif) {
+                let gidx = sf.lookup_glyph_index(ch);
+                if gidx != 0 {
+                    sum += sf.metrics_indexed(gidx, size).advance_width;
+                } else {
+                    sum += font_atlas
+                        .measure_fallback_char(ch, size)
+                        .unwrap_or_else(|| 6.0 * (size / 7.0).max(1.0));
+                }
+            } else {
+                sum += 6.0 * (size / 7.0).max(1.0);
+            }
+        }
+    }
+    sum
+}
+
+/// Renders text using the bundled handwritten font (`Excalifont` Latin + Greek subsets),
+/// falling back cleanly to `Serif` for specialized math operators (`∫`, `∞`, `≤`, `≥`, `≠`, `∂`).
+pub fn draw_handwritten_text_rgba(
+    pixmap: &mut PixmapMut<'_>,
+    font_atlas: &FontAtlas,
+    text: &str,
+    x: f32,
+    baseline_y: f32,
+    size_px: f32,
+    color: [u8; 4],
+) {
+    let hw_fonts = global_handwritten_fonts();
+    if hw_fonts.is_empty() {
+        draw_text_rgba(
+            pixmap,
+            font_atlas,
+            FontFamilyHint::Serif,
+            text,
+            x,
+            baseline_y,
+            size_px,
+            color,
+        );
+        return;
+    }
+    if color[3] == 0 {
+        return;
+    }
+    let size = size_px.max(1.0);
+    let size_tenths = (size * 10.0).round() as u32;
+    let baseline_iy = baseline_y.round() as i32;
+    let mut pen_x = x;
+
+    for ch in text.chars() {
+        if ch == ' ' {
+            pen_x += hw_fonts[0].1.metrics(' ', size).advance_width;
+            continue;
+        }
+        let mut chosen: Option<(u32, &Font)> = None;
+        for (fid, f) in hw_fonts {
+            if f.lookup_glyph_index(ch) != 0 {
+                chosen = Some((*fid, f.as_ref()));
+                break;
+            }
+        }
+        if let Some((font_id, font)) = chosen {
+            let key = GlyphKey {
+                font_id,
+                ch,
+                size_tenths,
+            };
+            let hit_adv = if let Ok(mut guard) = font_atlas.cache.lock() {
+                guard.get_ref(&key).map(|cached| {
+                    let gx = pen_x.round() as i32 + cached.xmin;
+                    let gy = baseline_iy - cached.height as i32 - cached.ymin;
+                    blit_coverage(
+                        pixmap,
+                        gx,
+                        gy,
+                        cached.width,
+                        cached.height,
+                        &cached.bitmap,
+                        color,
+                    );
+                    cached.advance_width
+                })
+            } else {
+                None
+            };
+            if let Some(adv) = hit_adv {
+                pen_x += adv;
+            } else {
+                let glyph = font_atlas.rasterize_font_cached(font_id, font, ch, size);
+                let gx = pen_x.round() as i32 + glyph.xmin;
+                let gy = baseline_iy - glyph.height as i32 - glyph.ymin;
+                blit_coverage(pixmap, gx, gy, glyph.width, glyph.height, &glyph.bitmap, color);
+                pen_x += glyph.advance_width;
+            }
+        } else {
+            // Fallback to Serif (with Unicode fallback) for specialized math symbols (`∫`, `∞`, `≤`, etc.)
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            draw_text_rgba(
+                pixmap,
+                font_atlas,
+                FontFamilyHint::Serif,
+                s,
+                pen_x,
+                baseline_y,
+                size,
+                color,
+            );
+            pen_x += measure_text_width(font_atlas, FontFamilyHint::Serif, s, size);
+        }
     }
 }
 

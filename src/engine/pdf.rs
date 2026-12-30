@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 
-use crate::model::Rect;
+use crate::model::{PdfLink, PdfLinkTarget, Rect};
 
 pub type PdfError = String;
 
@@ -80,6 +80,18 @@ struct CovPdfOutlineItem {
     title: [c_char; 128],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct CovPdfLinkObj {
+    left: c_float,
+    top: c_float,
+    right: c_float,
+    bottom: c_float,
+    target_page: c_int,
+    target_y: c_float,
+    uri: [c_char; 512],
+}
+
 /// One entry in a PDF document's native Table of Contents / Outline bookmark tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineEntry {
@@ -130,6 +142,12 @@ extern "C" {
         out_items: *mut *mut CovPdfOutlineItem,
         out_count: *mut c_int,
     ) -> c_int;
+    fn cov_pdfium_extract_links(
+        doc: *mut c_void,
+        page_index: c_int,
+        out_links: *mut *mut CovPdfLinkObj,
+        out_count: *mut c_int,
+    ) -> c_int;
     fn cov_pdfium_free(ptr: *mut c_void);
 }
 
@@ -157,6 +175,11 @@ enum GlobalPdfCmd {
     ExtractOutline {
         doc_id: u64,
         reply: mpsc::Sender<Vec<OutlineEntry>>,
+    },
+    ExtractLinks {
+        doc_id: u64,
+        page_index: usize,
+        reply: mpsc::Sender<Vec<PdfLink>>,
     },
     Close {
         doc_id: u64,
@@ -348,6 +371,63 @@ fn global_pdfium_tx() -> &'static mpsc::Sender<GlobalPdfCmd> {
                             }
                             let _ = reply.send(out);
                         }
+                        GlobalPdfCmd::ExtractLinks {
+                            doc_id,
+                            page_index,
+                            reply,
+                        } => {
+                            let mut out = Vec::new();
+                            if let Some(&doc) = docs.get(&doc_id) {
+                                unsafe {
+                                    let mut ptr: *mut CovPdfLinkObj = std::ptr::null_mut();
+                                    let mut cnt: c_int = 0;
+                                    if cov_pdfium_extract_links(
+                                        doc,
+                                        page_index as c_int,
+                                        &mut ptr,
+                                        &mut cnt,
+                                    ) != 0
+                                        && !ptr.is_null()
+                                        && cnt > 0
+                                    {
+                                        let slice = std::slice::from_raw_parts(ptr, cnt as usize);
+                                        out.reserve(slice.len());
+                                        for item in slice {
+                                            let rect = Rect::from_ltrb(
+                                                item.left,
+                                                item.top,
+                                                item.right,
+                                                item.bottom,
+                                            );
+                                            if item.target_page >= 0 {
+                                                out.push(PdfLink {
+                                                    rect,
+                                                    target: PdfLinkTarget::InternalPage {
+                                                        page_index: item.target_page as usize,
+                                                        y_pt: (item.target_y >= 0.0)
+                                                            .then_some(item.target_y),
+                                                    },
+                                                });
+                                            } else {
+                                                let uri = CStr::from_ptr(item.uri.as_ptr())
+                                                    .to_string_lossy()
+                                                    .into_owned();
+                                                if !uri.trim().is_empty() {
+                                                    out.push(PdfLink {
+                                                        rect,
+                                                        target: PdfLinkTarget::ExternalUri(uri),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        cov_pdfium_free(ptr as *mut c_void);
+                                    } else if !ptr.is_null() {
+                                        cov_pdfium_free(ptr as *mut c_void);
+                                    }
+                                }
+                            }
+                            let _ = reply.send(out);
+                        }
                         GlobalPdfCmd::Close { doc_id } => {
                             if let Some(doc) = docs.remove(&doc_id) {
                                 unsafe {
@@ -438,6 +518,9 @@ pub trait PdfEngine: Send + Sync {
     ) -> Result<RenderedImage, String>;
     fn extract_digital(&self, orig_page_index: usize) -> Result<DigitalPageObjects, String>;
     fn outline(&self) -> Vec<OutlineEntry> {
+        Vec::new()
+    }
+    fn extract_links(&self, _orig_page_index: usize) -> Vec<PdfLink> {
         Vec::new()
     }
 }
@@ -702,6 +785,21 @@ impl PdfEngine for PdfiumEngine {
         if global_pdfium_tx()
             .send(GlobalPdfCmd::ExtractOutline {
                 doc_id: self.doc_id,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.recv().unwrap_or_default()
+    }
+
+    fn extract_links(&self, orig_page_index: usize) -> Vec<PdfLink> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if global_pdfium_tx()
+            .send(GlobalPdfCmd::ExtractLinks {
+                doc_id: self.doc_id,
+                page_index: orig_page_index,
                 reply: reply_tx,
             })
             .is_err()

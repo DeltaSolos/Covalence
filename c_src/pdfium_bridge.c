@@ -556,8 +556,9 @@ static void inspect_object(
     push_path(&col->paths, &col->p_count, &col->p_cap, dst);
 
     /* Decompose stroked AND filled paths into transformed H/V segments and subpaths.
-     * Skip dense opaque filled curves/artwork (non-stroked, non-light-fill, >16 segments). */
-    int skip_dense_fill = (!has_stroke && !is_light_fill && n_seg > 16);
+     * Skip dense opaque filled curves/artwork/handwriting (>64 segments), while keeping
+     * multi-column filled table rows (typically 20..60 segments) intact! */
+    int skip_dense_fill = (!has_stroke && !is_light_fill && n_seg > 64);
     if ((has_stroke || has_fill) && n_seg >= 2 && !skip_dense_fill) {
         FS_MATRIX obj_mat = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
         FPDFPageObj_GetMatrix(obj, &obj_mat);
@@ -907,6 +908,112 @@ int cov_pdfium_extract_outline(
     }
     *out_items = v.items;
     *out_count = v.count;
+    return 1;
+}
+
+typedef struct {
+    float left;
+    float top;
+    float right;
+    float bottom;
+    int target_page; /* >= 0 for internal page link, -1 for URI */
+    float target_y;  /* top-down PDF pt on destination page, or -1.0 if unspecified */
+    char uri[512];
+} CovPdfLinkObj;
+
+int cov_pdfium_extract_links(
+    void *doc_ptr,
+    int page_index,
+    CovPdfLinkObj **out_links,
+    int *out_count
+) {
+    *out_links = NULL;
+    *out_count = 0;
+    if (!doc_ptr) return 0;
+    CovPdfDoc *wrapper = (CovPdfDoc *)doc_ptr;
+    FPDF_DOCUMENT doc = wrapper->doc;
+    if (!doc) return 0;
+    FPDF_PAGE page = cov_doc_get_page(wrapper, page_index);
+    if (!page) return 0;
+
+    double page_h = FPDF_GetPageHeight(page);
+    int cap = 0;
+    int cnt = 0;
+    CovPdfLinkObj *links = NULL;
+
+    int start_pos = 0;
+    FPDF_LINK link_annot = NULL;
+    while (FPDFLink_Enumerate(page, &start_pos, &link_annot)) {
+        if (!link_annot || cnt >= 512) break;
+        FS_RECTF rect;
+        if (!FPDFLink_GetAnnotRect(link_annot, &rect)) continue;
+
+        float l = rect.left < rect.right ? rect.left : rect.right;
+        float r = rect.left < rect.right ? rect.right : rect.left;
+        float t_raw = (float)(page_h - (double)rect.top);
+        float b_raw = (float)(page_h - (double)rect.bottom);
+        float t = t_raw < b_raw ? t_raw : b_raw;
+        float b = t_raw < b_raw ? b_raw : t_raw;
+        if (r - l < 1.0f || b - t < 1.0f) continue;
+
+        int target_page = -1;
+        float target_y = -1.0f;
+        char uri[512];
+        uri[0] = '\0';
+
+        FPDF_DEST dest = FPDFLink_GetDest(doc, link_annot);
+        FPDF_ACTION act = FPDFLink_GetAction(link_annot);
+        if (!dest && act) {
+            unsigned long atype = FPDFAction_GetType(act);
+            if (atype == PDFACTION_GOTO) {
+                dest = FPDFAction_GetDest(doc, act);
+            } else if (atype == PDFACTION_URI) {
+                unsigned long ulen = FPDFAction_GetURIPath(doc, act, uri, sizeof(uri) - 1);
+                if (ulen > 0) {
+                    uri[sizeof(uri) - 1] = '\0';
+                } else {
+                    uri[0] = '\0';
+                }
+            }
+        }
+        if (dest) {
+            int pg = FPDFDest_GetDestPageIndex(doc, dest);
+            if (pg >= 0) {
+                target_page = pg;
+                FPDF_BOOL has_x = 0, has_y = 0, has_z = 0;
+                float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+                if (FPDFDest_GetLocationInPage(dest, &has_x, &has_y, &has_z, &fx, &fy, &fz) && has_y) {
+                    double dst_w = 0.0, dst_h = 0.0;
+                    if (FPDF_GetPageSizeByIndex(doc, pg, &dst_w, &dst_h) != 0 && dst_h > 0.0) {
+                        target_y = (float)(dst_h - (double)fy);
+                        if (target_y < 0.0f) target_y = 0.0f;
+                    }
+                }
+            }
+        }
+
+        if (target_page < 0 && uri[0] == '\0') continue;
+
+        if (cnt >= cap) {
+            int nc = cap == 0 ? 16 : cap * 2;
+            CovPdfLinkObj *p = (CovPdfLinkObj *)realloc(links, (size_t)nc * sizeof(CovPdfLinkObj));
+            if (!p) break;
+            links = p;
+            cap = nc;
+        }
+        CovPdfLinkObj *dst_obj = &links[cnt++];
+        dst_obj->left = l;
+        dst_obj->top = t;
+        dst_obj->right = r;
+        dst_obj->bottom = b;
+        dst_obj->target_page = target_page;
+        dst_obj->target_y = target_y;
+        strncpy(dst_obj->uri, uri, sizeof(dst_obj->uri) - 1);
+        dst_obj->uri[sizeof(dst_obj->uri) - 1] = '\0';
+    }
+
+    *out_links = links;
+    *out_count = cnt;
     return 1;
 }
 

@@ -241,9 +241,81 @@ pub struct AppConfig {
     /// Pressure sensitivity gamma curve (1.0 = linear).
     #[serde(default = "default_pressure_gamma")]
     pub pressure_gamma: f32,
+    /// Automatically restore previously open document tabs & viewport positions on relaunch.
+    #[serde(default)]
+    pub restore_session: bool,
     /// Optional `:ask` OpenAI-compatible HTTP endpoint configuration (Spec §9).
     #[serde(default)]
     pub ask: AskConfig,
+}
+
+/// Persisted open-tab entry for crash-safe session restore (`:mksession` / `restore_session`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionTab {
+    pub pdf_path: PathBuf,
+    #[serde(default)]
+    pub page_index: usize,
+    #[serde(default = "default_session_zoom")]
+    pub zoom: f32,
+    #[serde(default)]
+    pub pan_x: f32,
+    #[serde(default)]
+    pub pan_y: f32,
+}
+
+fn default_session_zoom() -> f32 {
+    1.0
+}
+
+/// Persisted multi-tab workspace session stored in `$XDG_STATE_HOME/covalence/session.toml`
+/// (fallback `$XDG_CONFIG_HOME/covalence/session.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionState {
+    #[serde(default)]
+    pub active_tab: usize,
+    #[serde(default)]
+    pub tabs: Vec<SessionTab>,
+}
+
+impl SessionState {
+    pub fn default_path() -> PathBuf {
+        dirs::state_dir()
+            .or_else(dirs::config_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("covalence")
+            .join("session.toml")
+    }
+
+    pub fn load_default() -> Option<Self> {
+        Self::load_from(&Self::default_path())
+    }
+
+    pub fn load_from(path: &Path) -> Option<Self> {
+        let content = fs::read_to_string(path).ok()?;
+        let mut s: Self = toml::from_str(&content).ok()?;
+        s.tabs.retain(|t| t.pdf_path.exists());
+        if s.tabs.is_empty() {
+            return None;
+        }
+        s.active_tab = s.active_tab.min(s.tabs.len() - 1);
+        Some(s)
+    }
+
+    pub fn save_default(&self) -> Result<(), String> {
+        self.save_to(&Self::default_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create session dir: {e}"))?;
+        }
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize session: {e}"))?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, body).map_err(|e| format!("failed to write session: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| format!("failed to rename session: {e}"))?;
+        Ok(())
+    }
 }
 
 fn default_ocr_languages() -> Vec<String> {
@@ -267,63 +339,127 @@ const PALETTE_SLOTS: usize = 144;
 const PEN_WHITE_PAD: [u8; 4] = [255, 255, 255, 255];
 const HL_WHITE_PAD: [u8; 4] = [255, 255, 255, 110];
 
-/// 36 curated user-customizable ink swatches (first 9 map directly to Pen hotkeys 1..9).
-const CURATED_PEN_COLORS: [[u8; 4]; 36] = [
-    // Row 1 (classic note-taking inks — 1..9 hotkeys)
-    [22, 24, 28, 255],    // 1. Ink Black
-    [28, 113, 216, 255],  // 2. Royal Blue
-    [224, 27, 36, 255],   // 3. Crimson Red
-    [38, 162, 105, 255],  // 4. Forest Green
-    [230, 97, 0, 255],    // 5. Vivid Orange
-    [145, 65, 172, 255],  // 6. Purple
-    [0, 152, 166, 255],   // 7. Teal
-    [198, 146, 0, 255],   // 8. Ochre Gold
-    [108, 114, 128, 255], // 9. Slate Gray
-    // Row 2 (extended vivid inks)
-    [62, 66, 76, 255],    // 10. Charcoal
-    [16, 68, 160, 255],   // 11. Navy Blue
-    [64, 160, 255, 255],  // 12. Sky Blue
-    [165, 29, 45, 255],   // 13. Dark Burgundy
-    [246, 97, 81, 255],   // 14. Coral Red
-    [214, 51, 132, 255],  // 15. Magenta Rose
-    [26, 115, 64, 255],   // 16. Pine Green
-    [94, 198, 120, 255],  // 17. Mint Green
-    [134, 168, 46, 255],  // 18. Olive Lime
-    // Row 3 (warm & cool creative inks)
-    [245, 194, 17, 255],  // 19. Amber Yellow
-    [181, 131, 90, 255],  // 20. Warm Brown
-    [134, 94, 60, 255],   // 21. Espresso
-    [98, 60, 180, 255],   // 22. Indigo
-    [192, 97, 203, 255],  // 23. Orchid
-    [38, 198, 218, 255],  // 24. Cyan
-    // Row 4 (Kanagawa Dragon & muted editorial palette)
-    [196, 178, 138, 255], // 25. Dragon Yellow
-    [196, 116, 110, 255], // 26. Dragon Red
-    [138, 154, 123, 255], // 27. Dragon Green
-    [139, 164, 176, 255], // 28. Dragon Blue
-    [162, 146, 163, 255], // 29. Dragon Magenta
-    [142, 164, 162, 255], // 30. Dragon Cyan
-    [228, 104, 118, 255], // 31. Bright Dragon Red
-    [230, 195, 132, 255], // 32. Bright Dragon Gold
-    [127, 180, 202, 255], // 33. Bright Dragon Sky
-    [147, 138, 169, 255], // 34. Muted Lavender
-    [166, 166, 156, 255], // 35. Warm Stone
-    [242, 240, 236, 255], // 36. Chalk White
+/// 50 curated annotation & PDF-appending ink swatches (first 9 map directly to Pen hotkeys 1..9).
+/// Chosen for crisp legibility on both white paper and dark-inverted paper: ink neutrals, fountain
+/// blues, editorial reds, botanical greens, warm earths, and muted study accents. Slots 51..144
+/// remain blank white (`PEN_WHITE_PAD`) for the user to customize freely.
+const CURATED_PEN_COLORS: [[u8; 4]; 50] = [
+    // 1..9 — Core daily annotation inks (Pen hotkeys 1..9)
+    [20, 22, 26, 255],    // 1. Deep Ink Black
+    [29, 78, 216, 255],   // 2. Classic Fountain Blue
+    [198, 40, 40, 255],   // 3. Editorial Correction Red
+    [27, 127, 75, 255],   // 4. Study Forest Green
+    [217, 95, 2, 255],    // 5. Warm Rust Orange
+    [124, 58, 173, 255],  // 6. Deep Plum Purple
+    [13, 126, 138, 255],  // 7. Deep Ocean Teal
+    [161, 98, 7, 255],    // 8. Rich Ochre Gold
+    [82, 90, 102, 255],   // 9. Graphite Gray
+    // 10..17 — Neutrals, pencil tones & archival browns (notes, sketching, margin labels)
+    [46, 52, 64, 255],    // 10. Polar Charcoal
+    [113, 121, 134, 255], // 11. Cool Pencil Gray
+    [156, 163, 175, 255], // 12. Silver Lead
+    [92, 64, 51, 255],    // 13. Sepia Espresso
+    [138, 90, 68, 255],   // 14. Chestnut Brown
+    [176, 125, 86, 255],  // 15. Warm Sienna
+    [107, 102, 91, 255],  // 16. Warm Taupe
+    [236, 234, 228, 255], // 17. Chalk Off-White (for dark figures)
+    // 18..25 — Academic blues & indigos (equations, derivations, references)
+    [18, 43, 94, 255],    // 18. Midnight Navy
+    [37, 99, 235, 255],   // 19. Ballpoint Blue
+    [2, 119, 189, 255],   // 20. Cerulean Blue
+    [56, 146, 212, 255],  // 21. Blueprint Sky
+    [55, 48, 163, 255],   // 22. Deep Indigo
+    [79, 70, 229, 255],   // 23. Royal Periwinkle
+    [68, 108, 140, 255],  // 24. Steel Slate Blue
+    [14, 154, 167, 255],  // 25. Cyan Ink
+    // 26..33 — Reds, terracottas & berries (grading, warnings, key definitions)
+    [136, 19, 55, 255],   // 26. Deep Bordeaux
+    [185, 28, 28, 255],   // 27. Cardinal Red
+    [225, 73, 62, 255],   // 28. Vermilion Coral
+    [180, 68, 52, 255],   // 29. Terracotta Brick
+    [190, 24, 93, 255],   // 30. Berry Crimson
+    [219, 68, 128, 255],  // 31. Dusty Rose
+    [147, 51, 134, 255],  // 32. Mulberry
+    [159, 86, 114, 255],  // 33. Muted Mauve
+    // 34..41 — Greens, olives & jades (theorems, verified steps, diagrams)
+    [20, 83, 45, 255],    // 34. Deep Pine
+    [21, 128, 61, 255],   // 35. Emerald Ink
+    [46, 158, 92, 255],   // 36. Viridian Green
+    [77, 124, 15, 255],   // 37. Moss Olive
+    [107, 142, 35, 255],  // 38. Sage Olive
+    [15, 118, 110, 255],  // 39. Spruce Teal
+    [45, 138, 124, 255],  // 40. Jade Ink
+    [96, 130, 110, 255],  // 41. Muted Eucalyptus
+    // 42..50 — Ambers, violets & editorial accents (callouts, categories)
+    [194, 65, 12, 255],   // 42. Burnt Orange
+    [234, 120, 24, 255],  // 43. Marigold Amber
+    [202, 138, 4, 255],   // 44. Mustard Gold
+    [180, 148, 88, 255],  // 45. Antique Brass
+    [88, 28, 135, 255],   // 46. Imperial Violet
+    [139, 92, 206, 255],  // 47. Soft Amethyst
+    [118, 108, 156, 255], // 48. Dusty Lavender
+    [114, 148, 166, 255], // 49. Nordic Slate Cyan
+    [196, 116, 110, 255], // 50. Editorial Rose Clay
 ];
 
-const CURATED_HL_COLORS: [[u8; 4]; 12] = [
-    [255, 232, 72, 110],  // Yellow
-    [120, 235, 140, 110], // Green
-    [125, 200, 255, 110], // Cyan
-    [255, 155, 190, 110], // Pink
-    [255, 190, 110, 110], // Peach
-    [195, 160, 255, 110], // Lavender
-    [196, 178, 138, 110], // Kanagawa Gold
-    [138, 154, 123, 110], // Sage
-    [142, 164, 162, 110], // Seafoam
-    [246, 130, 130, 110], // Coral
-    [180, 230, 100, 110], // Lime
-    [160, 180, 210, 110], // Periwinkle
+/// 50 curated soft translucent highlighter tints (designed not to obscure underlying PDF text).
+const CURATED_HL_COLORS: [[u8; 4]; 50] = [
+    // Classic study highlighters (1..9)
+    [255, 235, 92, 110],  // 1. Classic Lemon Yellow
+    [134, 239, 172, 110], // 2. Mint Green
+    [125, 211, 252, 110], // 3. Sky Blue
+    [251, 182, 206, 110], // 4. Soft Pink
+    [253, 186, 116, 110], // 5. Warm Peach
+    [216, 180, 254, 110], // 6. Soft Lavender
+    [94, 234, 212, 110],  // 7. Aqua Teal
+    [252, 211, 77, 110],  // 8. Honey Amber
+    [203, 213, 225, 110], // 9. Cool Mist Gray
+    // Warm yellows, creams & golds (10..17)
+    [254, 240, 138, 110], // 10. Buttercup
+    [253, 224, 71, 110],  // 11. Sunflower
+    [245, 208, 122, 110], // 12. Warm Sand
+    [232, 213, 163, 110], // 13. Parchment Gold
+    [254, 215, 170, 110], // 14. Apricot Cream
+    [251, 146, 60, 105],  // 15. Tangerine Tint
+    [235, 188, 142, 110], // 16. Soft Caramel
+    [224, 204, 184, 110], // 17. Warm Linen
+    // Soft greens & botanicals (18..25)
+    [187, 247, 208, 110], // 18. Pale Mint
+    [167, 243, 208, 110], // 19. Seafoam
+    [190, 242, 100, 105], // 20. Spring Lime
+    [217, 249, 157, 110], // 21. Pastel Pear
+    [163, 217, 165, 110], // 22. Soft Sage
+    [153, 213, 198, 110], // 23. Eucalyptus
+    [134, 212, 196, 110], // 24. Pale Jade
+    [186, 218, 181, 110], // 25. Pistachio
+    // Blues, cyans & periwinkles (26..33)
+    [186, 230, 253, 110], // 26. Ice Blue
+    [165, 243, 252, 110], // 27. Pale Cyan
+    [147, 197, 253, 110], // 28. Cornflower
+    [165, 180, 252, 110], // 29. Periwinkle
+    [156, 194, 219, 110], // 30. Dusty Steel Blue
+    [148, 188, 204, 110], // 31. Nordic Mist
+    [174, 214, 220, 110], // 32. Glacier Teal
+    [191, 219, 254, 110], // 33. Powder Blue
+    // Pinks, corals & roses (34..41)
+    [254, 202, 202, 110], // 34. Blush Red
+    [252, 165, 165, 110], // 35. Soft Coral
+    [253, 164, 175, 110], // 36. Rose Quartz
+    [249, 168, 212, 110], // 37. Blossom Pink
+    [245, 194, 203, 110], // 38. Dusty Rose
+    [240, 171, 252, 105], // 39. Orchid Mist
+    [232, 180, 184, 110], // 40. Muted Clay Pink
+    [254, 205, 211, 110], // 41. Sakura
+    // Violets, lilacs & neutrals (42..50)
+    [221, 214, 254, 110], // 42. Pale Lilac
+    [196, 181, 253, 110], // 43. Wisteria
+    [233, 213, 255, 110], // 44. Soft Violet
+    [206, 190, 218, 110], // 45. Muted Mauve
+    [196, 178, 138, 110], // 46. Editorial Gold
+    [176, 190, 197, 110], // 47. Blue Gray
+    [214, 211, 209, 110], // 48. Warm Stone
+    [186, 194, 204, 110], // 49. Slate Mist
+    [226, 232, 240, 110], // 50. Cloud Silver
 ];
 
 fn is_default_palette(colors: &[[u8; 4]], curated: &[[u8; 4]], pad: [u8; 4]) -> bool {
@@ -460,6 +596,7 @@ impl Default for AppConfig {
             highlighter_widths: default_highlighter_widths(),
             eraser_radii: default_eraser_radii(),
             pressure_gamma: default_pressure_gamma(),
+            restore_session: false,
             ask: AskConfig::default(),
         }
     }

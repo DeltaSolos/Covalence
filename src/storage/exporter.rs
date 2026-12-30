@@ -11,10 +11,10 @@ use tiny_skia::Pixmap;
 
 use crate::engine::{PdfEngine, PdfiumEngine};
 use crate::model::{
-    Document, FieldType, FontFamilyHint, PageGuide, PageKind, PageState, Rect, Shape, ShapeKind,
-    StrokeTool,
+    Document, FieldType, FillableField, FontFamilyHint, PageGuide, PageKind, PageState, Rect,
+    Shape, ShapeKind, StrokeTool,
 };
-use crate::render::math::draw_latex_field_rendered;
+use crate::render::math::draw_latex_field_rendered_styled;
 use crate::render::text::{fit_font_size, measure_text_width, wrap_lines, FontAtlas};
 use crate::render::{
     draw_rich_field_content, fit_wrapped_field_text, invert_ink_color_for_dark_theme,
@@ -106,6 +106,12 @@ pub struct ExportOptions {
     pub dark_paper_bg: [u8; 4],
     pub dark_paper_fg: [u8; 4],
     pub force_default_font: bool,
+    /// Optional ordered list of 0-based page indices to include (e.g. from `:export 1-5,8 out.pdf`).
+    /// When `None`, exports all pages in `doc.pages`.
+    pub page_range: Option<Vec<usize>>,
+    /// When `true` (`--clean`), strips user fields, ink strokes, shapes, and placed images so a
+    /// clean copy of the pages is exported.
+    pub clean_copy: bool,
 }
 
 impl Default for ExportOptions {
@@ -119,8 +125,61 @@ impl Default for ExportOptions {
             dark_paper_bg: dark.paper_dark_bg(),
             dark_paper_fg: dark.paper_dark_fg(),
             force_default_font: false,
+            page_range: None,
+            clean_copy: false,
         }
     }
+}
+
+/// Parses a 1-based page range specification like `"1-5,8"` or `"2,4-6"` into validated 0-based
+/// page indices (preserving user-specified order, deduplicating nothing unless identical adjacent).
+pub fn parse_export_page_range(spec: &str, total_pages: usize) -> Result<Vec<usize>, String> {
+    if total_pages == 0 {
+        return Err("document has no pages".to_string());
+    }
+    let mut out = Vec::new();
+    for raw_part in spec.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a_s, b_s)) = part.split_once('-') {
+            let a: usize = a_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid page number '{a_s}'"))?;
+            let b: usize = b_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid page number '{b_s}'"))?;
+            if a == 0 || b == 0 || a > total_pages || b > total_pages {
+                return Err(format!(
+                    "page range '{part}' out of bounds (1..={total_pages})"
+                ));
+            }
+            if a <= b {
+                for p in a..=b {
+                    out.push(p - 1);
+                }
+            } else {
+                for p in (b..=a).rev() {
+                    out.push(p - 1);
+                }
+            }
+        } else {
+            let p: usize = part
+                .parse()
+                .map_err(|_| format!("invalid page number '{part}'"))?;
+            if p == 0 || p > total_pages {
+                return Err(format!("page {p} out of bounds (1..={total_pages})"));
+            }
+            out.push(p - 1);
+        }
+    }
+    if out.is_empty() {
+        return Err("empty page range".to_string());
+    }
+    Ok(out)
 }
 
 /// Rebuilds a standard, universally readable shareable PDF cleanly from `.covalence/<name>.orig.pdf`.
@@ -237,9 +296,41 @@ pub fn export_shareable_pdf_full(
         })
     };
 
-    let mut new_kids: Vec<Object> = Vec::with_capacity(doc.pages.len());
+    let page_indices: Vec<usize> = match &opts.page_range {
+        Some(indices) => {
+            if indices.is_empty() {
+                return Err(ExportError::Structure("empty export page range".into()));
+            }
+            for &idx in indices {
+                if idx >= doc.pages.len() {
+                    return Err(ExportError::Structure(format!(
+                        "export page index {} out of bounds (len {})",
+                        idx,
+                        doc.pages.len()
+                    )));
+                }
+            }
+            indices.clone()
+        }
+        None => (0..doc.pages.len()).collect(),
+    };
 
-    for page_state in &doc.pages {
+    let mut new_kids: Vec<Object> = Vec::with_capacity(page_indices.len());
+
+    for &pidx in &page_indices {
+        let raw_page = &doc.pages[pidx];
+        let clean_page_owned;
+        let page_state: &PageState = if opts.clean_copy {
+            let mut cp = raw_page.clone();
+            cp.fields.clear();
+            cp.strokes.clear();
+            cp.shapes.clear();
+            cp.placed_images.clear();
+            clean_page_owned = cp;
+            &clean_page_owned
+        } else {
+            raw_page
+        };
         let page_id = match page_state.kind {
             PageKind::Original { orig_page_index } => {
                 let id = *orig_page_ids.get(orig_page_index).ok_or_else(|| {
@@ -318,7 +409,68 @@ struct OverflowNote {
     contents: String,
 }
 
+/// Smart light/white/gray ink inversion for exporting annotations drawn on dark GTK dynamic note
+/// pages onto a default white PDF page:
+/// - Pure white (`[255, 255, 255]`) and light grays (`sat <= 0.22 && luma >= 0.56`) invert cleanly
+///   to crisp black / dark charcoal so handwriting & sketches drawn on a dark GTK canvas are
+///   razor-sharp on white paper.
+/// - Very pale tinted colors (`luma >= 0.78 && sat > 0.22`) darken proportionally while preserving
+///   their hue.
+/// - Saturated colors (red, blue, green, orange, purple) and already-dark colors stay untouched.
+pub fn invert_light_ink_for_white_export(raw: [u8; 4]) -> [u8; 4] {
+    let r = raw[0] as f32 / 255.0;
+    let g = raw[1] as f32 / 255.0;
+    let b = raw[2] as f32 / 255.0;
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let sat = if max_c > 1e-4 {
+        (max_c - min_c) / max_c
+    } else {
+        0.0
+    };
+    if sat <= 0.22 && luma >= 0.56 {
+        // White / near-white / light gray -> crisp black / dark charcoal
+        let inv_r = (255u8.saturating_sub(raw[0])).max(18);
+        let inv_g = (255u8.saturating_sub(raw[1])).max(18);
+        let inv_b = (255u8.saturating_sub(raw[2])).max(22);
+        [inv_r, inv_g, inv_b, raw[3]]
+    } else if luma >= 0.78 {
+        // Very pale tint (e.g. chalky cyan/yellow/pink on dark theme) -> darken preserving hue
+        let scale = (0.42 / luma).clamp(0.25, 0.75);
+        [
+            (raw[0] as f32 * scale).round().clamp(16.0, 220.0) as u8,
+            (raw[1] as f32 * scale).round().clamp(16.0, 220.0) as u8,
+            (raw[2] as f32 * scale).round().clamp(16.0, 220.0) as u8,
+            raw[3],
+        ]
+    } else {
+        raw
+    }
+}
+
 #[inline]
+fn resolve_export_color_for_page(
+    raw: [u8; 4],
+    page: &PageState,
+    opts: &ExportOptions,
+    dark_theme: &Theme,
+) -> [u8; 4] {
+    if opts.invert_dark {
+        if page.is_dynamic_note {
+            raw
+        } else {
+            invert_ink_color_for_dark_theme(raw, dark_theme)
+        }
+    } else if page.is_dynamic_note {
+        invert_light_ink_for_white_export(raw)
+    } else {
+        raw
+    }
+}
+
+#[inline]
+#[allow(dead_code)]
 fn resolve_export_color(raw: [u8; 4], opts: &ExportOptions, dark_theme: &Theme) -> [u8; 4] {
     if opts.invert_dark {
         invert_ink_color_for_dark_theme(raw, dark_theme)
@@ -916,7 +1068,7 @@ fn write_highlighters(
         if stroke.tool != StrokeTool::Highlighter || stroke.points.is_empty() {
             continue;
         }
-        let col = resolve_export_color(stroke.color, opts, dark_theme);
+        let col = resolve_export_color_for_page(stroke.color, page, opts, dark_theme);
         let wq = (stroke.base_width * 20.0).round() as u32;
         if last_col != Some(col) {
             let (r, g, b) = rgb_f32(col);
@@ -941,7 +1093,7 @@ fn write_highlighters(
             continue;
         }
         if let ShapeKind::Highlight { rect } = shape.kind {
-            let col = resolve_export_color(shape.stroke_color, opts, dark_theme);
+            let col = resolve_export_color_for_page(shape.stroke_color, page, opts, dark_theme);
             let (r, g, b) = rgb_f32(col);
             let (x0, y_top) = to_pdf_xy(page, rect.x, rect.y);
             let y_bot = y_top - rect.h;
@@ -1194,6 +1346,12 @@ fn write_accepted_fields(
     let (ir, ig, ib) = rgb_f32(default_ink);
     let _ = writeln!(out, "q {:.3} {:.3} {:.3} rg {:.3} {:.3} {:.3} RG", ir, ig, ib, ir, ig, ib);
 
+    let primary_note_id = if page.is_dynamic_note {
+        page.fields.iter().find(|f| !f.deleted).map(|f| f.id.clone())
+    } else {
+        None
+    };
+
     for (fidx, field) in page.fields.iter().enumerate() {
         if field.deleted {
             continue;
@@ -1216,6 +1374,7 @@ fn write_accepted_fields(
                 if field.value.trim().is_empty() {
                     continue;
                 }
+                let is_primary_md_note = primary_note_id.as_ref() == Some(&field.id);
                 let family = if opts.force_default_font {
                     FontFamilyHint::Sans
                 } else {
@@ -1231,15 +1390,16 @@ fn write_accepted_fields(
                     .map(|h| h.size_pt)
                     .unwrap_or_else(|| (field.rect.h * 0.65).clamp(8.0, 14.0));
 
-                let needs_wysiwyg_xobj = field.has_math_content()
+                let needs_wysiwyg_xobj = is_primary_md_note
+                    || field.has_math_content()
                     || field.has_rich_formatting()
                     || !is_winansi_safe(&field.value);
 
                 let mut overflowed = false;
 
                 if needs_wysiwyg_xobj {
-                    // Render LaTeX / rich formatted / custom native font / Unicode fields using the EXACT
-                    // same tiny-skia + fontdue + math renderer as the live canvas at crisp 300 DPI!
+                    // Render Markdown note / LaTeX / rich formatted / custom native font / Unicode fields
+                    // using the EXACT same tiny-skia + fontdue + math renderer as the live canvas at 300 DPI!
                     let max_dim = field.rect.w.max(field.rect.h).max(1.0);
                     let dpi_scale = (300.0 / 72.0_f32).min(2400.0 / max_dim).max(1.5);
                     let pw = (field.rect.w * dpi_scale).ceil().clamp(8.0, 2400.0) as u32;
@@ -1248,8 +1408,42 @@ fn write_accepted_fields(
                         let local_rect = Rect::new(0.0, 0.0, pw as f32, ph as f32);
                         let pad_x = (2.5 * dpi_scale).clamp(1.5, 24.0);
                         let inner_h = (ph as f32 - 4.0 * dpi_scale).max(4.0);
-                        if field.has_math_content() {
-                            draw_latex_field_rendered(
+                        if is_primary_md_note {
+                            // Export Obsidian dynamic note with crisp WYSIWYG Markdown (black text on white paper by default)
+                            let mut print_theme = if opts.invert_dark {
+                                dark_theme.clone()
+                            } else {
+                                Theme::light_default()
+                            };
+                            if !opts.invert_dark {
+                                print_theme.fg = [20, 24, 32, 255];
+                                print_theme.fg_muted = [92, 96, 108, 255];
+                                print_theme.surface = [238, 240, 244, 255];
+                                print_theme.accent = [28, 92, 184, 255];
+                            }
+                            crate::render::canvas::draw_obsidian_markdown_note(
+                                &mut pm,
+                                font_atlas,
+                                field,
+                                local_rect,
+                                dpi_scale,
+                                dpi_scale,
+                                &print_theme,
+                                opts.invert_dark,
+                                false,
+                                false,
+                                0,
+                                None,
+                                None,
+                            );
+                        } else if field.has_math_content() {
+                            let math_col = field
+                                .font_hint
+                                .as_ref()
+                                .and_then(|h| h.color)
+                                .map(|c| resolve_export_color_for_page(c, page, opts, dark_theme))
+                                .unwrap_or(default_ink);
+                            draw_latex_field_rendered_styled(
                                 &mut pm,
                                 font_atlas,
                                 &field.value,
@@ -1257,13 +1451,33 @@ fn write_accepted_fields(
                                 pad_x,
                                 (base_pt * dpi_scale).max(5.0),
                                 (min_pt * dpi_scale).max(4.0),
-                                default_ink,
+                                math_col,
+                                field.is_handwritten_math_style(),
                             );
                         } else {
+                            // If a dynamic note field had custom light/white text color, invert for white export
+                            let mut patched_field;
+                            let field_ref: &FillableField =
+                                if page.is_dynamic_note && !opts.invert_dark {
+                                    patched_field = field.clone();
+                                    if let Some(fh) = patched_field.font_hint.as_mut() {
+                                        if let Some(c) = fh.color {
+                                            fh.color = Some(invert_light_ink_for_white_export(c));
+                                        }
+                                    }
+                                    for sp in &mut patched_field.style_spans {
+                                        if let Some(c) = sp.color {
+                                            sp.color = Some(invert_light_ink_for_white_export(c));
+                                        }
+                                    }
+                                    &patched_field
+                                } else {
+                                    field
+                                };
                             let (did_ov, _) = draw_rich_field_content(
                                 &mut pm,
                                 font_atlas,
-                                field,
+                                field_ref,
                                 local_rect,
                                 pad_x,
                                 inner_h,
@@ -1493,7 +1707,7 @@ fn write_pen_strokes(
         if stroke.tool != StrokeTool::Pen || stroke.points.is_empty() {
             continue;
         }
-        let col = resolve_export_color(stroke.color, opts, dark_theme);
+        let col = resolve_export_color_for_page(stroke.color, page, opts, dark_theme);
         if last_col != Some(col) {
             let (r, g, b) = rgb_f32(col);
             let _ = writeln!(out, "{:.3} {:.3} {:.3} RG", r, g, b);
@@ -1579,7 +1793,7 @@ fn write_single_shape(
     opts: &ExportOptions,
     dark_theme: &Theme,
 ) {
-    let col = resolve_export_color(shape.stroke_color, opts, dark_theme);
+    let col = resolve_export_color_for_page(shape.stroke_color, page, opts, dark_theme);
     let (r, g, b) = rgb_f32(col);
     let _ = writeln!(
         out,
@@ -1638,7 +1852,7 @@ fn write_single_shape(
             let (x0, y_top) = to_pdf_xy(page, rect.x, rect.y);
             let y_bot = y_top - rect.h;
             if let Some(fc) = fill {
-                let (fr, fg, fb) = rgb_f32(resolve_export_color(*fc, opts, dark_theme));
+                let (fr, fg, fb) = rgb_f32(resolve_export_color_for_page(*fc, page, opts, dark_theme));
                 let _ = writeln!(
                     out,
                     "{:.3} {:.3} {:.3} rg {:.2} {:.2} {:.2} {:.2} re B",
@@ -1682,7 +1896,7 @@ fn write_single_shape(
                 pcx + kx, pcy - ry, pcx + rx, pcy - ky, pcx + rx, pcy,
             );
             if let Some(fc) = fill {
-                let (fr, fg, fb) = rgb_f32(resolve_export_color(*fc, opts, dark_theme));
+                let (fr, fg, fb) = rgb_f32(resolve_export_color_for_page(*fc, page, opts, dark_theme));
                 let _ = writeln!(out, "{:.3} {:.3} {:.3} rg B", fr, fg, fb);
             } else {
                 out.push_str("S\n");
@@ -1802,7 +2016,7 @@ fn write_single_shape(
                     out.push_str("h\n");
                 }
                 if let Some(fc) = fill {
-                    let (fr, fg, fb) = rgb_f32(resolve_export_color(*fc, opts, dark_theme));
+                    let (fr, fg, fb) = rgb_f32(resolve_export_color_for_page(*fc, page, opts, dark_theme));
                     let _ = writeln!(out, "{:.3} {:.3} {:.3} rg B", fr, fg, fb);
                 } else {
                     out.push_str("S\n");

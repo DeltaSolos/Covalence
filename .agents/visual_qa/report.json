@@ -1,0 +1,68 @@
+{
+  "checks": [
+    {
+      "detail": "lr∩ri=0.0, lr∩status=0.0, ri∩status=0.0",
+      "id": "01_main_casual_ui_chrome",
+      "passed": true,
+      "screenshot": "01_main_casual_ui.png"
+    },
+    {
+      "detail": "qa∩hw=0.0, qa∩move=0.0, qa∩del=0.0, hw∩field=0.0",
+      "id": "02_quick_action_no_collision_with_hw_preview",
+      "passed": true,
+      "screenshot": "02_math_convert_quick_actions.png"
+    },
+    {
+      "detail": "eq_detected=true, strokes_kept=6, detected=\"2 + 3\", answer=\"5\", excalifont=true",
+      "id": "03_direct_ink_equals_calculate_excalifont",
+      "passed": true,
+      "screenshot": "03_direct_ink_calculate_handwritten.png"
+    },
+    {
+      "detail": "has_handwritten_font(Excalifont)=true",
+      "id": "04_handwritten_math_font_loaded",
+      "passed": true,
+      "screenshot": "04_handwritten_math_showcase.png"
+    },
+    {
+      "detail": "qa=Rect { x: 486.5, y: 149.0, w: 252.0, h: 76.0 }, move=Rect { x: 600.5, y: 232.0, w: 24.0, h: 12.0 }, del=Rect { x: 759.5, y: 231.0, w: 13.0, h: 13.0 }",
+      "id": "05_formatting_qa_clears_handles",
+      "passed": true,
+      "screenshot": "05_text_selection_formatting_bar.png"
+    },
+    {
+      "detail": "gap_rect=Some(Rect { x: 387.125, y: 496.10004, w: 505.75, h: 32.3 }), hit_test_page_gap=Some(0)",
+      "id": "06_post_last_page_gap_hit",
+      "passed": true,
+      "screenshot": "06_after_last_page_gap_pill.png"
+    },
+    {
+      "detail": "sample_rgb=(15,15,15) inside dynamic note page (expected dark GTK)",
+      "id": "07_dynamic_note_matches_gtk_dark_bg",
+      "passed": true,
+      "screenshot": "07_dynamic_note_gtk_dark.png"
+    },
+    {
+      "detail": "corner_rgb=(255,255,255), dark_inverted_stroke_pixels=5962",
+      "id": "08_dynamic_note_export_white_bg_inverted_ink",
+      "passed": true,
+      "screenshot": "08_dynamic_note_export_white_inverted.png"
+    },
+    {
+      "detail": "light_theme_note_rgb=(123,123,122), inverted_dark_stroke_pixels=1458",
+      "id": "09_dynamic_note_light_gtk_theme",
+      "passed": true,
+      "screenshot": "09_light_theme_dynamic_note.png"
+    },
+    {
+      "detail": "qa_panel=Rect { x: 387.2, y: 197.877, w: 269.0, h: 30.0 }, ink_anchor=Rect { x: 462.802, y: 233.877, w: 117.79602, h: 30.820969 }",
+      "id": "10_ink_selection_direct_calculate_bar",
+      "passed": true,
+      "screenshot": "10_ink_selection_direct_calculate_bar.png"
+    }
+  ],
+  "elapsed_ms": 685,
+  "failures": 0,
+  "screenshots_dir": ".agents/visual_qa/screenshots",
+  "total_checks": 10
+}

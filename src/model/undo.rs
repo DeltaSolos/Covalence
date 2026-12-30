@@ -136,6 +136,11 @@ pub enum UndoAction {
         removed_strokes: Vec<Stroke>,
         added_field: FillableField,
     },
+    RevertFieldToInk {
+        page_index: usize,
+        removed_field: FillableField,
+        restored_strokes: Vec<Stroke>,
+    },
     Batch(Vec<UndoAction>),
 }
 

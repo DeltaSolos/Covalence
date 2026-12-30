@@ -520,8 +520,10 @@ fn vim_modal_workflow_proposals_page_safety_and_unified_undo() {
     for ch in "Ada Lovelace ".chars() {
         ctrl.handle_key(&mut doc, &mut config, KeyInput::Char(ch), Modifiers::default());
     }
+    // 1st Esc enters Text-Box Normal mode; 2nd Esc exits the text box to Document Normal mode!
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
     assert_eq!(ctrl.mode, AppMode::Normal);
+    assert!(ctrl.text_box_normal);
     assert_eq!(doc.pages[0].find_field(&id1).unwrap().value, "Ada Lovelace ");
 
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('u'), Modifiers::default());
@@ -533,6 +535,11 @@ fn vim_modal_workflow_proposals_page_safety_and_unified_undo() {
         Modifiers { ctrl: true, ..Default::default() },
     );
     assert_eq!(doc.pages[0].find_field(&id1).unwrap().value, "Ada Lovelace ");
+
+    // 2nd Esc exits Text-Box Normal mode -> Document Normal mode (unfocused)
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
+    assert!(!ctrl.text_box_normal);
+    assert!(ctrl.focused_field.is_none());
 
     // Hint jump `f` -> jump straight to checkbox
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('f'), Modifiers::default());
@@ -2774,6 +2781,8 @@ fn text_field_selection_cut_copy_paste_picker_cancel_rollback_and_direct_highlig
     assert_eq!(c_end, "Physics 101".chars().count());
 
     // 2. Color picker live preview + Cancel rollback vs Save commit!
+    // 1st Esc -> Text-Box Normal, 2nd Esc -> Document Normal (unfocused), then `p` -> Pen mode!
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('p'), Modifiers::default());
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('2'), Modifiers::default());
@@ -2918,10 +2927,14 @@ fn request4_all_features_and_ux_fixes() {
     for ch in r"$\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$".chars() {
         ctrl.handle_key(&mut doc, &mut config, KeyInput::Char(ch), Modifiers::default());
     }
+    // 1st Esc -> Text-Box Normal; 2nd Esc -> exits text field back to Casual Pen + Cursor!
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
-    // In Casual Mode, Esc exits Insert back to Pen + Cursor!
+    assert_eq!(ctrl.mode, AppMode::Normal);
+    assert!(ctrl.text_box_normal);
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
     assert_eq!(ctrl.mode, AppMode::Pen);
     assert_eq!(ctrl.pen_tool, PenToolKind::Cursor);
+    assert!(ctrl.focused_field.is_none());
     assert!(doc.pages[0].find_field(&math_fid).unwrap().has_math_content());
 
     // 7. Offline multi-language grammar & spell checker + per-doc `:lang` persistence in sidecar v3!
@@ -3305,10 +3318,15 @@ fn request5_photoshop_ui_find_stamps_offline_ink_and_split() {
     }
     assert_eq!(doc.pages[0].find_field(&placed_fid).unwrap().value, "Hello");
 
-    // Exit Insert -> Casual Cursor; typing '!' directly with focused field must auto-enter Insert & append '!'!
+    // 1st Esc -> Text-Box Normal; 2nd Esc -> Casual Cursor (unfocused); clicking/focusing again + '!' appends '!'!
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
+    assert_eq!(ctrl.mode, AppMode::Normal);
+    assert!(ctrl.text_box_normal);
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
     assert_eq!(ctrl.mode, AppMode::Pen);
     assert_eq!(ctrl.pen_tool, PenToolKind::Cursor);
+    assert!(ctrl.focused_field.is_none());
+    ctrl.focused_field = Some(placed_fid.clone());
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('!'), Modifiers::default());
     assert_eq!(ctrl.mode, AppMode::Insert);
     assert_eq!(doc.pages[0].find_field(&placed_fid).unwrap().value, "Hello!");
@@ -4195,9 +4213,10 @@ fn request7_hints_full_colors_math_ocr_vsplit_fuzzy_spacing_visual_nav_ink_inver
     let (mut doc, engine) = open_document(&pdf_path, &config).expect("open worksheet");
     let mut ctrl = AppController::new(&config);
 
-    // 1. Full Colors grid: 144 slots padded with customizable white; Right Inspector fills every slot!
+    // 1. Full Colors grid: 50 curated annotation colors + customizable white slots up to 144!
     assert_eq!(config.pen_colors.len(), 144);
-    assert_eq!(config.pen_colors[40], [255, 255, 255, 255]);
+    assert!(config.pen_colors[..50].iter().all(|&c| c != [255, 255, 255, 255]));
+    assert_eq!(config.pen_colors[50], [255, 255, 255, 255]);
     let (_, _, ri_hits) = right_inspector_hit_rects(
         1280.0,
         900.0,
@@ -4289,7 +4308,10 @@ fn request7_hints_full_colors_math_ocr_vsplit_fuzzy_spacing_visual_nav_ink_inver
         "Hello brave world\nSecond line here"
     );
 
-    // 5. Document Navigation Mode (`b` / `gn` / `:nav`): `5j`, `2k`, `J`, `}`, `{`, `3h`, `Esc`!
+    // 5. Document Navigation Mode (`b` / `gn` / `:nav`): exit Text-Box Normal first with Esc, then `b` -> Navigate!
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
+    assert!(!ctrl.text_box_normal);
+    assert!(ctrl.focused_field.is_none());
     ctrl.pan_x = 0.0;
     ctrl.pan_y = 0.0;
     ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('b'), Modifiers::default());
@@ -4914,4 +4936,1581 @@ fn request8_inverted_inspector_colors_native_fonts_rich_selection_and_wysiwyg_ex
     )
     .unwrap();
     dark_pm.save_png("/tmp/shot18_exported_dark_pdf.png").unwrap();
+}
+
+#[test]
+fn request9_system_transparent_bars_no_holes_f_textbox_ctrl_d_and_50_colors() {
+    use covalence::app::PointerButton;
+    use covalence::model::{Document, Stroke, StrokePoint, StrokeTool, UndoAction};
+    use covalence::render::{
+        RenderExtras, RenderMode, RenderState, TinySkiaCanvas, ViewportTransform,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let pdf_path = copy_worksheet(&tmp);
+    let mut config = AppConfig::default();
+    let (mut doc, _engine) = open_document(&pdf_path, &config).expect("open worksheet");
+
+    // 1. First 50 pen & highlighter colors are curated non-white annotation colors; 50..144 are white
+    assert_eq!(config.pen_colors.len(), 144);
+    assert!(config.pen_colors[..50].iter().all(|&c| c != [255, 255, 255, 255]));
+    assert!(config.pen_colors[50..].iter().all(|&c| c == [255, 255, 255, 255]));
+    assert!(config.highlighter_colors[..50].iter().all(|&c| c != [255, 255, 255, 110]));
+    assert!(config.highlighter_colors[50..].iter().all(|&c| c == [255, 255, 255, 110]));
+
+    // 2. Left bar, Bottom statusline, and Right Inspector ALL share exact system-wide canvas_bg alpha
+    //    (even when a zoomed-in white PDF page sits directly behind them!)
+    let mut theme = Theme::dark_default();
+    theme.set_canvas_alpha(0.5);
+    assert_eq!(theme.canvas_bg[3], 128);
+
+    let w = 1000u32;
+    let h = 760u32;
+    let mut canvas = TinySkiaCanvas::new();
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+
+    let render_one = |canvas: &mut TinySkiaCanvas,
+                      buf: &mut [u8],
+                      doc_ref: &Document,
+                      active_stroke: Option<&Stroke>| {
+        let st = RenderState {
+            doc: doc_ref,
+            page_index: 0,
+            zoom: 2.2, // zoomed in so white PDF page spans behind left, bottom, and right bars!
+            pan_x: 0.0,
+            pan_y: 0.0,
+            scale_factor: 1.0,
+            mode: RenderMode::Pen,
+            pen_tool: covalence::render::PenToolKind::Pen,
+            pen_color: [220, 40, 40, 255],
+            pen_width: 4.0,
+            highlighter_color: [255, 235, 92, 110],
+            highlighter_width: 16.0,
+            eraser_radius: 14.0,
+            pressure_gamma: 1.0,
+            min_font_size_pt: 7.0,
+            page_tiles: &[],
+            focused_field: None,
+            insert_cursor_char: 0,
+            insert_selection: None,
+            ime_preedit: None,
+            text_selection_page: None,
+            text_selection_rects: &[],
+            hint_labels: &[],
+            search_matches: &[],
+            active_stroke,
+            draft_shape: None,
+            selection_rect: None,
+            selected_strokes: &[],
+            selected_shapes: &[],
+            hover_page_index: 0,
+            hover_pos: None,
+            hover_screen_pos: None,
+            pan_grab_active: false,
+            toolbar_folded: false,
+            toolbar_cols: 3,
+            toolbar_color_rows: 4,
+            toolbar_y_offset: 0.0,
+            active_color_idx: 0,
+            palette_colors: &config.pen_colors,
+            color_picker_open: false,
+            picker_hsv: (0.0, 1.0, 1.0),
+            active_margin_drag: None,
+            quick_actions_anchor: None,
+            quick_actions: &[],
+            command_line: None,
+            command_suggestions: &[],
+            command_suggest_selected: 0,
+            command_autofill: None,
+            status_toast: None,
+            scan_status: "Ready",
+            copen_open: false,
+            copen_selected: 0,
+            settings_open: false,
+            settings_selected: 0,
+            settings_rows: &[],
+            help_open: false,
+            help_scroll: 0,
+            help_lines: &[],
+            pinned_popover_field: None,
+            force_default_font: false,
+            theme: &theme,
+            extras: RenderExtras {
+                show_right_bar: true,
+                use_docked_chrome: true,
+                show_left_rail: true,
+                right_panel_width: 228.0,
+                ..RenderExtras::default()
+            },
+        };
+        canvas.render_frame(buf, w, h, &st);
+    };
+
+    render_one(&mut canvas, &mut buf, &doc, None);
+
+    // Sample bare background pixels on Left Rail (x=2, y=4), Right Inspector (x=w-4, y=4), Bottom Bar (x=w/2, y=h-4)
+    let px_at = |b: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [b[i], b[i + 1], b[i + 2], b[i + 3]]
+    };
+    let left_px = px_at(&buf, 2, 4);
+    let right_px = px_at(&buf, w - 4, 4);
+    let bottom_px = px_at(&buf, w / 2, h - 4);
+    assert_eq!(left_px[3], 128, "Left rail must be system-wide transparent (alpha 128), got {left_px:?}");
+    assert_eq!(right_px[3], 128, "Right bar must be system-wide transparent (alpha 128), got {right_px:?}");
+    assert_eq!(bottom_px[3], 128, "Bottom bar must be system-wide transparent (alpha 128), got {bottom_px:?}");
+    assert_eq!(left_px, right_px, "Left rail and right bar backgrounds must match identically");
+    assert_eq!(bottom_px, right_px, "Bottom bar and right bar backgrounds must match identically");
+
+    // 3. Drawing / committing ink right underneath the Left Rail and Right Inspector (Fast Path B)
+    //    must NOT punch a hole OR draw the deleted old floating Pen palette!
+    let before_left_rail: Vec<u8> = (0..700)
+        .flat_map(|y| {
+            let start = (y * w * 4) as usize;
+            buf[start..start + 38 * 4].iter().copied()
+        })
+        .collect();
+    let before_right_bar: Vec<u8> = (0..700)
+        .flat_map(|y| {
+            let start = ((y * w + (w - 228)) * 4) as usize;
+            buf[start..start + 228 * 4].iter().copied()
+        })
+        .collect();
+
+    let vp = ViewportTransform::new(w, h, 2.2, 0.0, 0.0);
+    let p_left = vp.screen_to_page_in_doc(&doc, 0, Point::new(18.0, 260.0));
+    let p_mid = vp.screen_to_page_in_doc(&doc, 0, Point::new(500.0, 260.0));
+    let p_right = vp.screen_to_page_in_doc(&doc, 0, Point::new(w as f32 - 60.0, 260.0));
+    let wide_stroke = Stroke {
+        id: doc.alloc_id(),
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        color: [220, 30, 30, 255],
+        base_width: 8.0,
+        points: vec![
+            StrokePoint::new(p_left.x, p_left.y, 0.8, 0.0, 0.0),
+            StrokePoint::new(p_mid.x, p_mid.y, 0.8, 0.0, 0.0),
+            StrokePoint::new(p_right.x, p_right.y, 0.8, 0.0, 0.0),
+        ],
+    };
+
+    // Active stroke live frame
+    render_one(&mut canvas, &mut buf, &doc, Some(&wide_stroke));
+    let live_left: Vec<u8> = (0..700)
+        .flat_map(|y| {
+            let start = (y * w * 4) as usize;
+            buf[start..start + 38 * 4].iter().copied()
+        })
+        .collect();
+    let live_right: Vec<u8> = (0..700)
+        .flat_map(|y| {
+            let start = ((y * w + (w - 228)) * 4) as usize;
+            buf[start..start + 228 * 4].iter().copied()
+        })
+        .collect();
+    assert_eq!(live_left, before_left_rail, "Active stroke under left rail must not touch left rail!");
+    assert_eq!(live_right, before_right_bar, "Active stroke under right bar must not touch right bar!");
+
+    // Commit stroke (triggers Fast Path B localized ink patch!)
+    doc.execute(UndoAction::AddStroke {
+        page_index: 0,
+        stroke: wide_stroke,
+    });
+    render_one(&mut canvas, &mut buf, &doc, None);
+    let after_left: Vec<u8> = (0..700)
+        .flat_map(|y| {
+            let start = (y * w * 4) as usize;
+            buf[start..start + 38 * 4].iter().copied()
+        })
+        .collect();
+    let after_right: Vec<u8> = (0..700)
+        .flat_map(|y| {
+            let start = ((y * w + (w - 228)) * 4) as usize;
+            buf[start..start + 228 * 4].iter().copied()
+        })
+        .collect();
+    assert_eq!(after_left, before_left_rail, "Fast Path B must leave left rail intact (no hole, no old palette!)");
+    assert_eq!(after_right, before_right_bar, "Fast Path B must leave right bar intact (no hole!)");
+
+    // 4. Clicking `f` shows hint markings AND arms text box at cursor; placing text box clears hints!
+    let existing_f = FillableField::new(
+        0,
+        Rect::new(80.0, 80.0, 120.0, 22.0),
+        FieldType::SingleLineText,
+        FieldSource::Manual,
+    );
+    doc.execute(UndoAction::AddField {
+        page_index: 0,
+        field: existing_f,
+    });
+    let mut ctrl = AppController::new(&config);
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('f'), Modifiers::default());
+    assert!(ctrl.hint_mode, "`f` must activate hint labels on existing fields");
+    assert!(!ctrl.hint_labels.is_empty());
+    assert_eq!(
+        ctrl.pen_tool,
+        covalence::app::PenToolKind::TextField,
+        "`f` must also arm text box placement at cursor"
+    );
+
+    // Click to place new text box -> hints immediately disappear & new text box enters Insert mode!
+    let click_pt = Point::new(260.0, 200.0);
+    ctrl.handle_pointer_down(&mut doc, &config, click_pt, PointerButton::Left, Modifiers::default());
+    ctrl.handle_pointer_up(&mut doc);
+    assert!(!ctrl.hint_mode, "Placing text box must dismiss hint mode");
+    assert!(ctrl.hint_labels.is_empty(), "Hint markings must disappear from other boxes after placing");
+    assert_eq!(ctrl.mode, AppMode::Insert);
+    let placed_id = ctrl.focused_field.clone().expect("placed field focused");
+    assert_eq!(doc.pages[0].active_fields().len(), 2);
+
+    // 5. Ctrl+D while inside the text box deletes it cleanly (undoable with Ctrl+Z)!
+    let ctrl_mod = Modifiers { ctrl: true, alt: false, shift: false };
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('d'), ctrl_mod);
+    assert!(ctrl.focused_field.is_none(), "Ctrl+D must delete and unfocus the text box");
+    assert!(
+        doc.pages[0].find_field(&placed_id).is_none(),
+        "Deleted text box must be removed from active fields"
+    );
+    assert_eq!(doc.pages[0].active_fields().len(), 1);
+    assert!(doc.undo(), "Ctrl+D deletion must be undoable");
+    assert_eq!(doc.pages[0].active_fields().len(), 2);
+
+    // 6. Left Tool Rail restores separate Select tool; Cursor strictly selects PDF text,
+    //    while Select tool handles marquee selection, drag-move, and Snip capture!
+    let (_, _, lr_hits) = covalence::render::left_rail_hit_rects(1000.0, 760.0, false);
+    assert!(
+        lr_hits.iter().any(|h| matches!(
+            h.action,
+            covalence::render::LeftRailAction::Tool(covalence::render::PenToolKind::Select)
+        )),
+        "Select icon must be present on Left Tool Rail"
+    );
+
+    // Add OCR words so we can verify Cursor selects text and exact character search works!
+    doc.pages[0].ocr_words.push(covalence::model::OcrWord {
+        text: "Paper".into(),
+        rect: Rect::new(100.0, 120.0, 40.0, 12.0),
+        confidence: 0.99,
+        font_name: None,
+        font_size: None,
+    });
+    doc.pages[0].ocr_words.push(covalence::model::OcrWord {
+        text: "part".into(),
+        rect: Rect::new(148.0, 120.0, 32.0, 12.0),
+        confidence: 0.99,
+        font_name: None,
+        font_size: None,
+    });
+
+    let mut ctrl2 = AppController::new(&config);
+    assert_eq!(ctrl2.pen_tool, covalence::app::PenToolKind::Cursor);
+    let sel_stroke = Stroke {
+        id: doc.alloc_id(),
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        color: [20, 22, 26, 255],
+        base_width: 2.5,
+        points: vec![
+            StrokePoint::new(320.0, 320.0, 0.7, 0.0, 0.0),
+            StrokePoint::new(360.0, 350.0, 0.7, 0.0, 0.0),
+        ],
+    };
+    let sel_sid = sel_stroke.id;
+    doc.execute(UndoAction::AddStroke {
+        page_index: 0,
+        stroke: sel_stroke,
+    });
+
+    // Drag with Cursor across OCR text -> selects PDF text ONLY (never strokes or Snip!)
+    ctrl2.handle_pointer_down(&mut doc, &config, Point::new(98.0, 125.0), PointerButton::Left, Modifiers::default());
+    ctrl2.handle_pointer_motion(&mut doc, &config, Point::new(182.0, 125.0), true, Modifiers::default());
+    let cur_up = ctrl2.handle_pointer_up(&mut doc);
+    assert!(!matches!(cur_up, AppCommand::CaptureSnip { .. }), "Cursor drag must NOT capture Snip");
+    assert!(ctrl2.selected_strokes.is_empty(), "Cursor drag must NOT select strokes");
+    assert!(
+        ctrl2.text_selection.as_ref().is_some_and(|s| s.text.contains("Paper") && s.text.contains("part")),
+        "Cursor drag must select PDF/OCR text cleanly"
+    );
+
+    // Switch to Select tool: drag around stroke -> selects stroke AND captures Snip!
+    ctrl2.set_pen_tool(covalence::app::PenToolKind::Select);
+    ctrl2.handle_pointer_down(&mut doc, &config, Point::new(300.0, 300.0), PointerButton::Left, Modifiers::default());
+    ctrl2.handle_pointer_motion(&mut doc, &config, Point::new(390.0, 380.0), true, Modifiers::default());
+    let up_cmd = ctrl2.handle_pointer_up(&mut doc);
+    assert!(matches!(up_cmd, AppCommand::CaptureSnip { page_index: 0, .. }));
+    assert!(ctrl2.selected_strokes.contains(&sel_sid), "Select drag must select strokes inside marquee");
+
+    // Drag inside the selected stroke bbox with Select -> moves the selected stroke!
+    let orig_x0 = doc.pages[0].strokes.iter().find(|s| s.id == sel_sid).unwrap().points[0].x;
+    ctrl2.handle_pointer_down(&mut doc, &config, Point::new(340.0, 335.0), PointerButton::Left, Modifiers::default());
+    ctrl2.handle_pointer_motion(&mut doc, &config, Point::new(370.0, 355.0), true, Modifiers::default());
+    ctrl2.handle_pointer_up(&mut doc);
+    let moved_x0 = doc.pages[0].strokes.iter().find(|s| s.id == sel_sid).unwrap().points[0].x;
+    assert!((moved_x0 - (orig_x0 + 30.0)).abs() < 0.5, "Select drag on selection must move selected stroke");
+
+    // 7. Split-view `<|>` resize lever + UNIFIED full-width bottom statusline with zero seam at split_x!
+    let lever = covalence::render::split_divider_handle_rect(500.0, 760.0);
+    assert!((lever.center().x - 500.0).abs() < 0.5);
+    assert!(lever.w >= 20.0 && lever.h >= 40.0);
+    let mut split_buf = vec![0u8; (1000 * 760 * 4) as usize];
+    covalence::render::draw_split_divider_bgra(&mut split_buf, 1000, 760, 760.0, 500.0, 1.0, true, &theme);
+    let mid_px = px_at(&split_buf, 500, 367);
+    assert!(mid_px[3] > 0, "Split divider lever must render visible pixels at center");
+    let split_status_state = RenderState {
+        doc: &doc,
+        page_index: 0,
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        scale_factor: 1.0,
+        mode: RenderMode::Pen,
+        pen_tool: covalence::render::PenToolKind::Cursor,
+        pen_color: [22, 24, 28, 255],
+        pen_width: 2.0,
+        highlighter_color: [255, 235, 92, 110],
+        highlighter_width: 16.0,
+        eraser_radius: 14.0,
+        pressure_gamma: 1.0,
+        min_font_size_pt: 7.0,
+        page_tiles: &[],
+        focused_field: None,
+        insert_cursor_char: 0,
+        insert_selection: None,
+        ime_preedit: None,
+        text_selection_page: None,
+        text_selection_rects: &[],
+        hint_labels: &[],
+        search_matches: &[],
+        active_stroke: None,
+        draft_shape: None,
+        selection_rect: None,
+        selected_strokes: &[],
+        selected_shapes: &[],
+        hover_page_index: 0,
+        hover_pos: None,
+        hover_screen_pos: None,
+        pan_grab_active: false,
+        toolbar_folded: false,
+        toolbar_cols: 3,
+        toolbar_color_rows: 4,
+        toolbar_y_offset: 0.0,
+        active_color_idx: 0,
+        palette_colors: &config.pen_colors,
+        color_picker_open: false,
+        picker_hsv: (0.0, 1.0, 1.0),
+        active_margin_drag: None,
+        quick_actions_anchor: None,
+        quick_actions: &[],
+        command_line: None,
+        command_suggestions: &[],
+        command_suggest_selected: 0,
+        command_autofill: None,
+        status_toast: None,
+        scan_status: "",
+        copen_open: false,
+        copen_selected: 0,
+        settings_open: false,
+        settings_selected: 0,
+        settings_rows: &[],
+        help_open: false,
+        help_scroll: 0,
+        help_lines: &[],
+        pinned_popover_field: None,
+        force_default_font: false,
+        theme: &theme,
+        extras: RenderExtras {
+            split_active: true,
+            use_docked_chrome: true,
+            ..RenderExtras::default()
+        },
+    };
+    covalence::render::draw_statusline_full_width_bgra(
+        &mut split_buf,
+        1000,
+        760,
+        1000.0,
+        760.0,
+        1.0,
+        &canvas.font_atlas,
+        &split_status_state,
+    );
+    // At y=747 (inside bottom statusline) right at the split seam x=500, there must be NO divider line!
+    let seam_px = px_at(&split_buf, 500, 747);
+    assert_eq!(
+        seam_px[3], theme.canvas_bg[3],
+        "Unified split statusline must span full width across split_x with uniform transparent alpha"
+    );
+
+    // 8. Browser-style exact character & multi-word Ctrl+F search!
+    let mut sctrl = AppController::new(&config);
+    sctrl.handle_key(&mut doc, &mut config, KeyInput::Char('f'), ctrl_mod);
+    assert!(sctrl.search_input_active);
+    sctrl.handle_key(&mut doc, &mut config, KeyInput::Char('p'), Modifiers::default());
+    // "Paper" has TWO 'p's and "part" has ONE 'p' -> must find 3 separate exact-character hits!
+    assert_eq!(
+        sctrl.search_hits.len(),
+        3,
+        "Searching 'p' in 'Paper part' must find 3 character-level hits, got {:?}",
+        sctrl.search_hits
+    );
+    assert!(
+        sctrl.search_hits[0].rect.w < 14.0 && sctrl.search_hits[2].rect.w < 14.0,
+        "Searching 'p' must highlight ONLY 'p' (< 14pt), NOT whole words (40pt / 32pt): {:?}",
+        sctrl.search_hits
+    );
+    assert!(
+        sctrl.search_hits[1].rect.x > sctrl.search_hits[0].rect.right() + 2.0,
+        "Two 'p' hits inside 'Paper' must have distinct horizontal character bounds"
+    );
+    // Enter steps 0 -> 1 -> 2 -> 0 WITHOUT closing the Find bar; Shift+Enter steps backward!
+    assert_eq!(sctrl.search_hit_idx, 0);
+    sctrl.handle_key(&mut doc, &mut config, KeyInput::Enter, Modifiers::default());
+    assert!(sctrl.search_input_active, "Enter must keep Find bar open like a browser");
+    assert_eq!(sctrl.search_hit_idx, 1);
+    let page_matches = sctrl.search_matches_for_pages(&[0]);
+    assert_eq!(page_matches.len(), 3);
+    assert!(!page_matches[0].2 && page_matches[1].2 && !page_matches[2].2, "Only active hit is flagged active");
+    sctrl.handle_key(&mut doc, &mut config, KeyInput::Enter, Modifiers::default());
+    assert_eq!(sctrl.search_hit_idx, 2);
+    sctrl.handle_key(
+        &mut doc,
+        &mut config,
+        KeyInput::Enter,
+        Modifiers { ctrl: false, alt: false, shift: true },
+    );
+    assert_eq!(sctrl.search_hit_idx, 1, "Shift+Enter must step to previous match");
+
+    // Multi-word phrase search: "paper part" spans both words seamlessly
+    sctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
+    assert!(!sctrl.search_input_active && sctrl.search_hits.is_empty());
+    sctrl.handle_key(&mut doc, &mut config, KeyInput::Char('f'), ctrl_mod);
+    for ch in "paper part".chars() {
+        sctrl.handle_key(&mut doc, &mut config, KeyInput::Char(ch), Modifiers::default());
+    }
+    assert_eq!(sctrl.search_hits.len(), 1, "Multi-word phrase 'paper part' must match across consecutive words");
+    assert!(
+        sctrl.search_hits[0].rect.x <= 101.0 && sctrl.search_hits[0].rect.right() >= 179.0,
+        "Multi-word phrase match must span both words"
+    );
+}
+
+#[test]
+fn request10_unfocus_text_color_handles_math_calc_shapes_and_ocr() {
+    use covalence::app::{AppConfig, AppController, AppMode, Modifiers, PenToolKind, PointerButton};
+    use covalence::engine::math_eval::{
+        evaluate_field_ending_with_equals, evaluate_math_expression, expression_ends_with_equals,
+    };
+    use covalence::engine::pdf::{DigitalPageObjects, DigitalPath};
+    use covalence::engine::{HybridOcrBackend, OcrBackend};
+    use covalence::model::{
+        field_control_rects_full, Document, FieldSource, FieldType, FillableField, PageState,
+        Point, Rect, UndoAction,
+    };
+    use covalence::render::{quick_action_bar_hit_rects, QuickActionKind};
+
+    let mut config = AppConfig::default();
+    let mut doc = Document::new(
+        std::path::PathBuf::from("/tmp/req10.pdf"),
+        std::path::PathBuf::from("/tmp/req10.orig.pdf"),
+        std::path::PathBuf::from("/tmp/req10.cov"),
+        vec![PageState::new_original(0, 595.0, 842.0)],
+        [0u8; 32],
+    );
+
+    // 1. Auto-unfocus text field on margin expansion & tool switch, while staying focused on text color!
+    let mut f = FillableField::new(
+        0,
+        Rect::new(120.0, 140.0, 200.0, 40.0),
+        FieldType::MultiLineText,
+        FieldSource::Manual,
+    );
+    f.value = "Hello World".to_string();
+    let fid = f.id.clone();
+    doc.execute(UndoAction::AddField {
+        page_index: 0,
+        field: f,
+    });
+
+    let mut ctrl = AppController::new(&config);
+    // Click inside field -> enters Insert mode & focuses field
+    ctrl.handle_pointer_down(
+        &mut doc,
+        &config,
+        Point::new(150.0, 155.0),
+        PointerButton::Left,
+        Modifiers::default(),
+    );
+    ctrl.handle_pointer_up(&mut doc);
+    assert_eq!(ctrl.mode, AppMode::Insert);
+    assert_eq!(ctrl.focused_field.as_ref(), Some(&fid));
+
+    // Select "World" (chars 6..11) and color ONLY the highlighted text red!
+    ctrl.set_insert_click_pos(6, false);
+    ctrl.set_insert_click_pos(11, true);
+    let red = [220, 35, 35, 255];
+    ctrl.set_text_color(&mut doc, &mut config, red);
+    assert_eq!(ctrl.mode, AppMode::Insert, "Applying text color must keep focus in text field");
+    assert_eq!(ctrl.focused_field.as_ref(), Some(&fid));
+    let updated_f = doc.pages[0].find_field(&fid).unwrap();
+    let st_hello = updated_f.style_at_char(1, covalence::model::FontFamilyHint::Sans, 12.0, [20, 24, 32, 255]);
+    let st_world = updated_f.style_at_char(7, covalence::model::FontFamilyHint::Sans, 12.0, [20, 24, 32, 255]);
+    assert_ne!(st_hello.color, red, "Unselected 'Hello' must keep default color");
+    assert_eq!(st_world.color, red, "Selected 'World' must turn red");
+
+    // Quick Action Bar must lay out 1-row quick color selector cleanly alongside font controls!
+    let qa_acts = vec![
+        QuickActionKind::FontDropdown,
+        QuickActionKind::FontSizeDec,
+        QuickActionKind::FontSizeInc,
+        QuickActionKind::FormatBold,
+        QuickActionKind::FormatItalic,
+        QuickActionKind::FormatUnderline,
+        QuickActionKind::FormatStrike,
+        QuickActionKind::TextColor(0),
+        QuickActionKind::TextColor(1),
+        QuickActionKind::TextColor(2),
+        QuickActionKind::Copy,
+        QuickActionKind::Cut,
+        QuickActionKind::Paste,
+    ];
+    let (_qa_panel, qa_hits) =
+        quick_action_bar_hit_rects(1280.0, 800.0, Rect::new(200.0, 200.0, 180.0, 36.0), &qa_acts)
+            .expect("quick action bar rects");
+    let color_hits: Vec<_> = qa_hits
+        .iter()
+        .filter(|h| matches!(h.action, QuickActionKind::TextColor(_)))
+        .collect();
+    assert_eq!(color_hits.len(), 3, "1-row color selector must expose all quick color swatches");
+    assert!(
+        (color_hits[0].rect.y - color_hits[1].rect.y).abs() < 0.1
+            && (color_hits[1].rect.y - color_hits[2].rect.y).abs() < 0.1,
+        "Quick color swatches must sit on a single horizontal row"
+    );
+
+    // 2. Top-left resize handle & top-middle move handle!
+    let orig_rect = doc.pages[0].find_field(&fid).unwrap().rect;
+    let (move_tab, _del_btn, rsz_tl, _rsz_br) = field_control_rects_full(orig_rect, ctrl.zoom);
+    // Verify move tab is centered horizontally at top middle of the box!
+    let expected_mid_x = orig_rect.x + orig_rect.w * 0.5;
+    assert!(
+        (move_tab.center().x - expected_mid_x).abs() < 1.0,
+        "Move handle must sit at top middle of text box (got {}, expected {})",
+        move_tab.center().x,
+        expected_mid_x
+    );
+    assert!(move_tab.bottom() <= orig_rect.y + 0.5);
+    // Verify top-left resize handle sits on top-left corner and expands top-left while keeping bottom-right fixed!
+    assert!((rsz_tl.center().x - orig_rect.x).abs() < 1.0);
+    assert!((rsz_tl.center().y - orig_rect.y).abs() < 1.0);
+    let tl_pt = rsz_tl.center();
+    ctrl.handle_pointer_down(&mut doc, &config, tl_pt, PointerButton::Left, Modifiers::default());
+    ctrl.handle_pointer_motion(
+        &mut doc,
+        &config,
+        Point::new(tl_pt.x - 30.0, tl_pt.y - 20.0),
+        true,
+        Modifiers::default(),
+    );
+    ctrl.handle_pointer_up(&mut doc);
+    let resized_rect = doc.pages[0].find_field(&fid).unwrap().rect;
+    assert!((resized_rect.x - (orig_rect.x - 30.0)).abs() < 0.5);
+    assert!((resized_rect.y - (orig_rect.y - 20.0)).abs() < 0.5);
+    assert!(
+        (resized_rect.right() - orig_rect.right()).abs() < 0.5
+            && (resized_rect.bottom() - orig_rect.bottom()).abs() < 0.5,
+        "Top-left resize must keep bottom-right corner anchored!"
+    );
+
+    // Interacting with margin expansion edge MUST unfocus the text field cleanly!
+    ctrl.handle_pointer_down(
+        &mut doc,
+        &config,
+        Point::new(595.0, 400.0), // right page edge margin handle
+        PointerButton::Left,
+        Modifiers::default(),
+    );
+    assert!(
+        ctrl.focused_field.is_none(),
+        "Grabbing page margin expansion handle must unfocus text field"
+    );
+    assert_ne!(ctrl.mode, AppMode::Insert);
+    ctrl.handle_pointer_up(&mut doc);
+
+    // Switching tool MUST unfocus text field cleanly!
+    ctrl.handle_pointer_down(
+        &mut doc,
+        &config,
+        resized_rect.center(),
+        PointerButton::Left,
+        Modifiers::default(),
+    );
+    ctrl.handle_pointer_up(&mut doc);
+    assert!(ctrl.focused_field.is_some());
+    ctrl.set_pen_tool(PenToolKind::Pen);
+    assert!(
+        ctrl.focused_field.is_none(),
+        "Switching tool must unfocus text field"
+    );
+
+    // 3. Math Calculate feature (`= Calculate` button + arithmetic, constants, derivatives, integrals)!
+    assert!(expression_ends_with_equals("\\int_0^1 x^2 dx ="));
+    assert_eq!(
+        evaluate_field_ending_with_equals("\\frac{d}{dx}(x^3 + \\sin(2x)) =").unwrap(),
+        "\\frac{d}{dx}(x^3 + \\sin(2x)) = 3x^{2} + 2\\cos(2x)"
+    );
+    assert_eq!(
+        evaluate_field_ending_with_equals("\\int_{0}^{1} x^{2} \\, dx =").unwrap(),
+        "\\int_{0}^{1} x^{2} \\, dx = \\frac{1}{3}"
+    );
+    assert_eq!(evaluate_math_expression("2\\pi").unwrap(), "6.283185");
+    assert_eq!(evaluate_math_expression("a = 4; b = 3; \\sqrt{a^2 + b^2}").unwrap(), "5");
+    let (_, calc_hits) = quick_action_bar_hit_rects(
+        1280.0,
+        800.0,
+        Rect::new(200.0, 200.0, 120.0, 32.0),
+        &[QuickActionKind::Calculate],
+    )
+    .expect("calculate quick action rect");
+    assert_eq!(calc_hits.len(), 1);
+    assert_eq!(calc_hits[0].action, QuickActionKind::Calculate);
+
+    // 4. OCR: Vector Karopapier stacks & Rnote infinite canvas unification!
+    let mut dig = DigitalPageObjects::default();
+    // Simulate an Rnote 1123x1587 page with an embedded 561.5x794.1 sheet on the top-left
+    dig.paths.push(DigitalPath {
+        rect: Rect::new(0.0, 0.0, 561.5, 794.1),
+        segment_count: 5,
+        has_stroke: false,
+        has_fill: true,
+        is_light_fill: false,
+        line_width: 1.0,
+    });
+    // Simulate a 4-row Chemistry Karopapier writing box (419 x 14pt, 205 segs per row)
+    for r in 0..4 {
+        dig.paths.push(DigitalPath {
+            rect: Rect::new(68.0, 150.0 + r as f32 * 14.0, 419.0, 14.0),
+            segment_count: 205,
+            has_stroke: false,
+            has_fill: true,
+            is_light_fill: false,
+            line_width: 1.0,
+        });
+    }
+    let backend = HybridOcrBackend::default();
+    let scan = backend.scan_page(0, 1123.0, 1587.0, Some(&dig), None);
+    // Must detect: 1 full-width Karopapier box + 1 unified right-side Rnote Canvas + 1 unified bottom Canvas!
+    assert!(
+        scan.fields.iter().any(|f| {
+            f.field_type == FieldType::DrawingMathBox
+                && (f.rect.x - 68.0).abs() < 2.0
+                && (f.rect.w - 419.0).abs() < 2.0
+                && f.rect.h >= 54.0
+        }),
+        "Vector Karopapier row stack must be detected at full 419pt width: {:?}",
+        scan.fields
+    );
+    assert!(
+        scan.fields.iter().any(|f| {
+            f.field_type == FieldType::DrawingMathBox
+                && f.rect.x >= 560.0
+                && f.rect.w >= 500.0
+                && f.rect.h >= 1500.0
+        }),
+        "Rnote right-side infinite canvas must be unified into one full-height DrawingMathBox: {:?}",
+        scan.fields
+    );
+    assert!(
+        scan.fields.iter().any(|f| {
+            f.field_type == FieldType::DrawingMathBox
+                && f.rect.y >= 794.0
+                && f.rect.w >= 500.0
+                && f.rect.h >= 700.0
+        }),
+        "Rnote bottom infinite canvas must be unified into one DrawingMathBox: {:?}",
+        scan.fields
+    );
+}
+
+#[test]
+fn request11_textbox_vim_grammar_margins_snip_gap_revert_tabs_bg_save() {
+    let dir = TempDir::new().unwrap();
+    let pdf = copy_worksheet(&dir);
+
+    let mut config = AppConfig::default();
+    config.vim_mode = true;
+    config.default_margin_guide = PageGuide::DotGrid;
+    let (mut doc, _eng) = open_document(&pdf, &config).unwrap();
+    if doc.page_count() < 2 {
+        doc.pages.push(covalence::model::PageState::new_blank(
+            595.0,
+            842.0,
+            PageGuide::Blank,
+        ));
+    }
+    assert!(doc.page_count() >= 2);
+
+    // 1. Two-tier Text-Box Normal Mode + full composable Vim grammar + OS clipboard yank/paste!
+    let mut tb = FillableField::new(
+        0,
+        Rect::new(60.0, 100.0, 380.0, 120.0),
+        FieldType::MultiLineText,
+        FieldSource::Manual,
+    );
+    tb.value = "alpha beta gamma\nsecond \"quoted\" line\nthird line here".to_string();
+    let tb_id = tb.id.clone();
+    doc.pages[0].fields.push(tb);
+
+    let mut ctrl = AppController::new(&config);
+    ctrl.focused_field = Some(tb_id.clone());
+    ctrl.mode = AppMode::Insert;
+    ctrl.insert_cursor = 0;
+
+    // Insert + Esc -> Text-Box Normal mode (still focused in text box!)
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
+    assert_eq!(ctrl.mode, AppMode::Normal);
+    assert!(ctrl.text_box_normal);
+    assert_eq!(ctrl.focused_field.as_ref(), Some(&tb_id));
+
+    // Count + motion (`6l`) moves cursor 6 chars right (onto 'b' in "beta")
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('6'), Modifiers::default());
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('l'), Modifiers::default());
+    assert_eq!(ctrl.insert_cursor, 6);
+
+    // `d$` deletes from cursor to end of line and yanks to OS clipboard!
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('d'), Modifiers::default());
+    let d_dollar_cmd = ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('$'), Modifiers::default());
+    assert_eq!(
+        d_dollar_cmd,
+        AppCommand::CopyToClipboard {
+            text: "beta gamma".to_string()
+        }
+    );
+    assert_eq!(
+        doc.pages[0].find_field(&tb_id).unwrap().value,
+        "alpha \nsecond \"quoted\" line\nthird line here"
+    );
+
+    // `p` in Text-Box Normal mode requests OS clipboard paste (NEVER enters Pen mode!)
+    let p_cmd = ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('p'), Modifiers::default());
+    assert_eq!(p_cmd, AppCommand::RequestPaste);
+    assert_eq!(ctrl.mode, AppMode::Normal);
+    assert!(ctrl.text_box_normal);
+    ctrl.handle_ime_commit(&mut doc, "EXTERNAL");
+    assert!(
+        doc.pages[0].find_field(&tb_id).unwrap().value.contains("EXTERNAL"),
+        "p must paste OS clipboard content cleanly"
+    );
+
+    // `j` moves to line 2; `di"` deletes inside quotes!
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('j'), Modifiers::default());
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('f'), Modifiers::default());
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('q'), Modifiers::default());
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('d'), Modifiers::default());
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('i'), Modifiers::default());
+    let diq_cmd = ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('"'), Modifiers::default());
+    assert_eq!(
+        diq_cmd,
+        AppCommand::CopyToClipboard {
+            text: "quoted".to_string()
+        }
+    );
+    assert!(doc.pages[0].find_field(&tb_id).unwrap().value.contains("second \"\" line"));
+
+    // `dd` deletes current line and yanks it linewise!
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('d'), Modifiers::default());
+    let dd_cmd = ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('d'), Modifiers::default());
+    assert!(matches!(dd_cmd, AppCommand::CopyToClipboard { ref text } if text.contains("second")));
+    assert!(!doc.pages[0].find_field(&tb_id).unwrap().value.contains("second"));
+
+    // 2nd Esc exits Text-Box Normal mode -> Document Normal mode (unfocused!)
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
+    assert_eq!(ctrl.mode, AppMode::Normal);
+    assert!(!ctrl.text_box_normal);
+    assert!(ctrl.focused_field.is_none());
+
+    // 2. Upward margin expansion on page 1 (`page_index > 0`) stays locked to page 1!
+    let vp = covalence::render::ViewportTransform::new(1100, 850, 1.0, 0.0, -700.0);
+    let page1_top_screen = vp.page_to_screen_in_doc(&doc, 1, Point::new(200.0, 0.0));
+    let hit = vp.hit_test_margin_edge_screen(&doc, page1_top_screen, 20.0);
+    assert_eq!(hit, Some((1, covalence::app::MarginEdge::Top)));
+    assert!(ctrl.begin_margin_drag_screen(
+        &mut doc,
+        &config,
+        1,
+        covalence::app::MarginEdge::Top,
+        page1_top_screen
+    ));
+    ctrl.pan_y = -700.0;
+    let dragged_up = Point::new(page1_top_screen.x, page1_top_screen.y - 80.0);
+    assert!(ctrl.update_margin_drag_screen(&mut doc, dragged_up));
+    assert!(
+        (doc.pages[1].margins.top - 80.0).abs() < 1.0,
+        "Dragging page 1 top edge upward by 80px must expand top margin to 80pt, got {}",
+        doc.pages[1].margins.top
+    );
+    assert!(
+        (ctrl.pan_y - (-780.0)).abs() < 1.0,
+        "pan_y must compensate upward top-margin expansion cleanly, got {}",
+        ctrl.pan_y
+    );
+    ctrl.handle_pointer_up(&mut doc);
+
+    // 3. Snip `NewPageWith` inserts compact ~1/3-height expandable page + top-left PNG + answer box!
+    let snip_rect = Rect::new(40.0, 40.0, 220.0, 90.0);
+    let (_, snip_hits) =
+        covalence::render::snip_menu_hit_rects(vp, &doc, 0, snip_rect).unwrap();
+    assert!(
+        snip_hits.iter().any(|h| h.action == covalence::render::SnipMenuHit::NewPageWith),
+        "Snip menu must include NewPageWith action"
+    );
+    let before_pages = doc.page_count();
+    let (new_pidx, ans_fid) = covalence::app::vim::place_snip_new_page_with_answer_box(
+        &mut doc,
+        0,
+        snip_rect,
+        vec![0x89, b'P', b'N', b'G'],
+        220,
+        90,
+        PageGuide::DotGrid,
+    )
+    .unwrap();
+    assert_eq!(doc.page_count(), before_pages + 1);
+    assert_eq!(new_pidx, 1);
+    let np = &doc.pages[new_pidx];
+    assert!((np.base_width - doc.pages[0].effective_base_width()).abs() < 1.0);
+    assert!(
+        np.base_height < doc.pages[0].effective_base_height() * 0.60,
+        "Compact snip page must be ~1/3 normal height (not full page), got {}",
+        np.base_height
+    );
+    assert_eq!(np.placed_images.len(), 1);
+    let ans_field = np.find_field(&ans_fid).unwrap();
+    assert!(
+        ans_field.rect.y >= np.placed_images[0].rect.bottom(),
+        "Answer box must sit directly underneath the snipped image"
+    );
+
+    // 4. Inter-page gap click-to-insert note page + Esc cancel!
+    assert!(covalence::render::PAGE_GAP_PT >= 36.0);
+    let gap_vp = covalence::render::ViewportTransform::new(1100, 850, 1.0, 0.0, -600.0);
+    let gap_rect = gap_vp.page_gap_screen_rect(&doc, 0).unwrap();
+    let gap_mid = gap_rect.center();
+    assert_eq!(gap_vp.hit_test_page_gap(&doc, gap_mid), Some(0));
+
+    // Arm gap insertion and cancel with Esc -> zero pages added!
+    let count_before_gap = doc.page_count();
+    ctrl.pending_gap_insert_after = Some(0);
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
+    assert!(ctrl.pending_gap_insert_after.is_none());
+    assert_eq!(doc.page_count(), count_before_gap);
+
+    // Arm gap insertion and start typing 'H' -> inserts blank note page with default guide & full-page box!
+    ctrl.pending_gap_insert_after = Some(0);
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('H'), Modifiers::default());
+    assert_eq!(doc.page_count(), count_before_gap + 1);
+    assert_eq!(ctrl.page_index, 1);
+    assert_eq!(ctrl.mode, AppMode::Insert);
+    assert!(matches!(
+        doc.pages[1].kind,
+        PageKind::BlankInserted {
+            guide: PageGuide::DotGrid
+        }
+    ));
+    let note_fid = ctrl.focused_field.clone().unwrap();
+    assert_eq!(doc.pages[1].find_field(&note_fid).unwrap().value, "H");
+
+    // 5. Revert Ink button & UndoAction::RevertFieldToInk roundtrip!
+    let orig_stroke = Stroke {
+        id: 777,
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        color: [20, 20, 24, 255],
+        base_width: 2.0,
+        points: vec![
+            StrokePoint::new(100.0, 200.0, 0.5, 0.0, 0.0),
+            StrokePoint::new(150.0, 200.0, 0.5, 0.0, 0.0),
+        ],
+    };
+    let mut conv_field = FillableField::new(
+        0,
+        Rect::new(96.0, 190.0, 60.0, 24.0),
+        FieldType::SingleLineText,
+        FieldSource::Manual,
+    );
+    conv_field.value = "hello".to_string();
+    conv_field.handwritten_source = Some(vec![orig_stroke.clone()]);
+    let conv_id = conv_field.id.clone();
+    doc.pages[0].fields.push(conv_field.clone());
+    doc.execute(covalence::model::UndoAction::RevertFieldToInk {
+        page_index: 0,
+        removed_field: conv_field,
+        restored_strokes: vec![orig_stroke.clone()],
+    });
+    assert!(doc.pages[0].find_field(&conv_id).is_none());
+    assert!(doc.pages[0].strokes.iter().any(|s| s.id == 777));
+    assert!(doc.undo());
+    assert!(doc.pages[0].find_field(&conv_id).is_some());
+    assert!(!doc.pages[0].strokes.iter().any(|s| s.id == 777));
+
+    // 6. Waybar-style Document Tabs / Buffers + Vim commands + Background Save snapshot!
+    assert_eq!(
+        ctrl.execute_command_line_with_config(&mut doc, &mut config, "bn"),
+        AppCommand::SwitchTabDelta { delta: 1 }
+    );
+    assert_eq!(
+        ctrl.execute_command_line_with_config(&mut doc, &mut config, "bp"),
+        AppCommand::SwitchTabDelta { delta: -1 }
+    );
+    assert_eq!(
+        ctrl.execute_command_line_with_config(&mut doc, &mut config, "b 2"),
+        AppCommand::SwitchTabIndex { index: 1 }
+    );
+    assert_eq!(
+        ctrl.execute_command_line_with_config(&mut doc, &mut config, "bd!"),
+        AppCommand::CloseTab { force: true }
+    );
+    assert_eq!(
+        ctrl.execute_command_line_with_config(&mut doc, &mut config, "ls"),
+        AppCommand::ListTabs
+    );
+    let tabs = vec![
+        covalence::render::DocTabDisplay {
+            index: 0,
+            title: "analysis.pdf".to_string(),
+            active: true,
+            dirty: false,
+        },
+        covalence::render::DocTabDisplay {
+            index: 1,
+            title: "chemistry.pdf".to_string(),
+            active: false,
+            dirty: true,
+        },
+    ];
+    let atlas = covalence::render::FontAtlas::default();
+    let tab_hits = covalence::render::statusline_tab_hit_rects(
+        &atlas,
+        1100.0,
+        850.0,
+        RenderMode::Normal,
+        true,
+        "Saving...",
+        &tabs,
+    );
+    assert_eq!(tab_hits.len(), 2);
+    assert!(tab_hits[1].rect.x > tab_hits[0].rect.right());
+
+    // Modal masking + Waybar statusline rendering smoke test (`stamps_open == true` masks margin handles)
+    let mut canvas = TinySkiaCanvas::new();
+    let theme = Theme::default();
+    let mut buf = vec![0u8; 800 * 600 * 4];
+    let state = RenderState {
+        doc: &doc,
+        page_index: 0,
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        scale_factor: 1.0,
+        page_tiles: &[],
+        mode: RenderMode::Normal,
+        focused_field: None,
+        insert_cursor_char: 0,
+        insert_selection: None,
+        pen_tool: covalence::render::PenToolKind::Cursor,
+        pen_color: [22, 24, 28, 255],
+        pen_width: 2.0,
+        highlighter_color: [255, 224, 60, 128],
+        highlighter_width: 14.0,
+        eraser_radius: 12.0,
+        pressure_gamma: 1.0,
+        active_stroke: None,
+        draft_shape: None,
+        selection_rect: None,
+        selected_strokes: &[],
+        selected_shapes: &[],
+        hover_page_index: 0,
+        hover_pos: Some(Point::new(100.0, 0.0)),
+        hover_screen_pos: Some(Point::new(400.0, 24.0)),
+        min_font_size_pt: 7.0,
+        hint_labels: &[],
+        search_matches: &[],
+        text_selection_page: None,
+        text_selection_rects: &[],
+        ime_preedit: None,
+        pan_grab_active: false,
+        palette_colors: &[],
+        active_color_idx: 0,
+        toolbar_folded: false,
+        toolbar_cols: 1,
+        toolbar_color_rows: 1,
+        toolbar_y_offset: 0.0,
+        color_picker_open: false,
+        picker_hsv: (0.0, 0.0, 0.0),
+        active_margin_drag: None,
+        quick_actions_anchor: None,
+        quick_actions: &[],
+        command_line: None,
+        command_suggestions: &[],
+        command_suggest_selected: 0,
+        command_autofill: None,
+        status_toast: None,
+        scan_status: "",
+        copen_open: false,
+        copen_selected: 0,
+        settings_open: false,
+        settings_selected: 0,
+        settings_rows: &[],
+        help_open: false,
+        help_scroll: 0,
+        help_lines: &[],
+        pinned_popover_field: None,
+        force_default_font: false,
+        theme: &theme,
+        extras: covalence::render::RenderExtras {
+            stamps_open: true,
+            text_box_normal: true,
+            pending_vim_cmd: "2d",
+            save_status: "Saved",
+            doc_tabs: &tabs,
+            ..covalence::render::RenderExtras::default()
+        },
+    };
+    canvas.render_frame(&mut buf, 800, 600, &state);
+
+    // Non-blocking background export snapshot works off-thread without mutating live doc!
+    let mut snap = doc.snapshot_for_export();
+    let out_pdf = dir.path().join("req11_bg_saved.pdf");
+    let sha = covalence::storage::export_shareable_pdf_with_options(&mut snap, &out_pdf, true, 1.0, 7.0)
+        .unwrap();
+    assert_ne!(sha, [0u8; 32]);
+    assert!(out_pdf.exists());
+}
+
+#[test]
+fn request12_single_instance_session_links_dot_sub_export_obsidian_note() {
+    let dir = TempDir::new().unwrap();
+    let pdf = copy_worksheet(&dir);
+    let mut config = AppConfig::default();
+    config.vim_mode = true;
+    config.default_margin_guide = PageGuide::Blank;
+    let (mut doc, _eng) = open_document(&pdf, &config).unwrap();
+    // Ensure at least 3 pages for page-range export & jump list tests
+    while doc.page_count() < 3 {
+        doc.pages.push(covalence::model::PageState::new_blank(
+            595.0,
+            842.0,
+            PageGuide::Blank,
+        ));
+    }
+
+    // 1. Single-Instance IPC tab forwarding (`try_forward_open_tabs` -> `IpcServer`)
+    let sock = dir.path().join("single_instance.sock");
+    let server = covalence::mcp::IpcServer::bind(&sock).unwrap();
+    let pdf_for_client = pdf.clone();
+    let sock_for_client = sock.clone();
+    let client_thread = std::thread::spawn(move || {
+        covalence::mcp::try_forward_open_tabs(&sock_for_client, &[pdf_for_client])
+    });
+    let mut received_paths: Vec<String> = Vec::new();
+    for _ in 0..50 {
+        let handled = server
+            .accept_and_handle(|req| {
+                if req.tool == "covalence/open_tabs" {
+                    if let Some(arr) = req.args.get("paths").and_then(|v| v.as_array()) {
+                        for p in arr {
+                            if let Some(s) = p.as_str() {
+                                received_paths.push(s.to_string());
+                            }
+                        }
+                    }
+                    covalence::mcp::IpcResponse::ok(serde_json::json!({ "opened": received_paths.len() }))
+                } else {
+                    covalence::mcp::IpcResponse::err("unexpected")
+                }
+            })
+            .unwrap();
+        if handled > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(client_thread.join().unwrap(), "try_forward_open_tabs must succeed");
+    assert_eq!(received_paths.len(), 1);
+
+    // 2. Session Restore roundtrip (`SessionState::save_to` / `load_from`)
+    let sess_path = dir.path().join("session.toml");
+    let session = covalence::app::SessionState {
+        active_tab: 0,
+        tabs: vec![covalence::app::SessionTab {
+            pdf_path: pdf.clone(),
+            page_index: 2,
+            zoom: 1.5,
+            pan_x: -20.0,
+            pan_y: -420.0,
+        }],
+    };
+    session.save_to(&sess_path).unwrap();
+    let loaded = covalence::app::SessionState::load_from(&sess_path).unwrap();
+    assert_eq!(loaded.tabs.len(), 1);
+    assert_eq!(loaded.tabs[0].page_index, 2);
+    assert!((loaded.tabs[0].zoom - 1.5).abs() < 1e-4);
+
+    // 3. Interactive PDF Hyperlinks + Vim Jump List (`Ctrl+O` / `Ctrl+I`)
+    doc.pages[0].links.push(covalence::model::PdfLink {
+        rect: Rect::new(40.0, 60.0, 120.0, 18.0),
+        target: covalence::model::PdfLinkTarget::InternalPage {
+            page_index: 2,
+            y_pt: Some(120.0),
+        },
+    });
+    doc.pages[0].links.push(covalence::model::PdfLink {
+        rect: Rect::new(40.0, 90.0, 160.0, 18.0),
+        target: covalence::model::PdfLinkTarget::ExternalUri("https://example.org".to_string()),
+    });
+    assert!(doc.pages[0].link_at(Point::new(80.0, 68.0)).is_some());
+
+    let mut ctrl = AppController::new(&config);
+    ctrl.page_index = 0;
+    ctrl.pan_y = -10.0;
+    let internal_target = doc.pages[0].links[0].target.clone();
+    let jump_cmd = ctrl.activate_pdf_link(&doc, &internal_target);
+    assert_eq!(
+        jump_cmd,
+        AppCommand::JumpToPageY {
+            page_index: 2,
+            y_pt: Some(120.0)
+        }
+    );
+    assert_eq!(ctrl.page_index, 2);
+    // Ctrl+O jumps back to page 0!
+    ctrl.handle_key(
+        &mut doc,
+        &mut config,
+        KeyInput::Char('o'),
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(ctrl.page_index, 0);
+    // Ctrl+I jumps forward back to page 2!
+    ctrl.handle_key(
+        &mut doc,
+        &mut config,
+        KeyInput::Char('i'),
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(ctrl.page_index, 2);
+
+    let ext_target = doc.pages[0].links[1].target.clone();
+    assert_eq!(
+        ctrl.activate_pdf_link(&doc, &ext_target),
+        AppCommand::OpenExternalUri {
+            uri: "https://example.org".to_string()
+        }
+    );
+
+    // 4. Dot-Repeat (`.`) + `:s/old/new/g` & `:%s/old/new/gi` inside Text-Box Normal mode!
+    ctrl.page_index = 0;
+    let mut tb = FillableField::new(
+        0,
+        Rect::new(50.0, 140.0, 360.0, 120.0),
+        FieldType::MultiLineText,
+        FieldSource::Manual,
+    );
+    tb.value = "foo bar foo\nFOO baz\nalpha beta".to_string();
+    let tb_id = tb.id.clone();
+    doc.pages[0].fields.push(tb);
+    ctrl.focused_field = Some(tb_id.clone());
+    ctrl.mode = AppMode::Normal;
+    ctrl.text_box_normal = true;
+    ctrl.insert_cursor = 0;
+
+    // `:s/foo/qux/g` replaces only on line 1
+    ctrl.execute_command_line_with_config(&mut doc, &mut config, "s/foo/qux/g");
+    assert_eq!(
+        doc.pages[0].find_field(&tb_id).unwrap().value,
+        "qux bar qux\nFOO baz\nalpha beta"
+    );
+    // `:%s/qux/cat/gi` + case-insensitive `:%s/foo/dog/gi` across entire text box
+    ctrl.execute_command_line_with_config(&mut doc, &mut config, "%s/foo/dog/gi");
+    assert_eq!(
+        doc.pages[0].find_field(&tb_id).unwrap().value,
+        "qux bar qux\ndog baz\nalpha beta"
+    );
+
+    // `ciw` + type "one" + Esc -> then move to "bar" and press `.` to repeat `ciw` -> "one"!
+    ctrl.insert_cursor = 0;
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('c'), Modifiers::default());
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('i'), Modifiers::default());
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('w'), Modifiers::default());
+    assert_eq!(ctrl.mode, AppMode::Insert);
+    for ch in "one".chars() {
+        ctrl.handle_key(&mut doc, &mut config, KeyInput::Char(ch), Modifiers::default());
+    }
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Escape, Modifiers::default());
+    assert!(ctrl.text_box_normal);
+    assert!(doc.pages[0].find_field(&tb_id).unwrap().value.starts_with("one bar qux"));
+
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('w'), Modifiers::default());
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('.'), Modifiers::default());
+    assert!(
+        doc.pages[0].find_field(&tb_id).unwrap().value.starts_with("one one qux"),
+        "dot-repeat must replay ciw with 'one', got {:?}",
+        doc.pages[0].find_field(&tb_id).unwrap().value
+    );
+
+    // `dd` deletes line 1, then `.` deletes line 2!
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('d'), Modifiers::default());
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('d'), Modifiers::default());
+    assert_eq!(doc.pages[0].find_field(&tb_id).unwrap().value, "dog baz\nalpha beta");
+    ctrl.handle_key(&mut doc, &mut config, KeyInput::Char('.'), Modifiers::default());
+    assert_eq!(doc.pages[0].find_field(&tb_id).unwrap().value, "alpha beta");
+
+    // 5. Page-Range & `--clean` Export (`:export 1,3 --clean out.pdf`)
+    let range = covalence::storage::parse_export_page_range("1,3", doc.page_count()).unwrap();
+    assert_eq!(range, vec![0, 2]);
+    let exp_cmd = ctrl.execute_command_line_with_config(
+        &mut doc,
+        &mut config,
+        "export 1,3 --clean /tmp/range_clean.pdf",
+    );
+    assert_eq!(
+        exp_cmd,
+        AppCommand::Export {
+            path: PathBuf::from("/tmp/range_clean.pdf"),
+            page_range: Some(vec![0, 2]),
+            clean_copy: true,
+        }
+    );
+    let clean_out = dir.path().join("range_clean.pdf");
+    let opts = covalence::storage::ExportOptions {
+        force_overwrite: true,
+        page_range: Some(vec![0, 2]),
+        clean_copy: true,
+        ..covalence::storage::ExportOptions::default()
+    };
+    let mut snap = doc.snapshot_for_export();
+    covalence::storage::export_shareable_pdf_full(&mut snap, &clean_out, &opts, None).unwrap();
+    let exported_eng = covalence::engine::PdfiumEngine::open(&clean_out).unwrap();
+    assert_eq!(exported_eng.page_count(), 2, "Page-range 1,3 export must produce exactly 2 pages");
+
+    // 6. Obsidian-Style Dynamic Inter-Page Markdown Note Page!
+    // Starts compact (~1 line = 54pt), grows dynamically as lines are typed, AND expands text box
+    // synchronously with Left/Right/Top/Bottom page margin drags!
+    ctrl.unfocus_text_field(&mut doc);
+    let note_fid = ctrl.materialize_gap_note_page(&mut doc, &config, 0).unwrap();
+    let note_pidx = ctrl.page_index;
+    assert!(doc.pages[note_pidx].is_dynamic_note);
+    let initial_h = doc.pages[note_pidx].base_height;
+    assert!(
+        initial_h <= 64.0,
+        "Obsidian note page must start compact (~1 line), got {initial_h}"
+    );
+    let initial_rect = doc.pages[note_pidx].find_field(&note_fid).unwrap().rect;
+
+    // Typing multi-line Markdown grows page height & note text-box height dynamically!
+    for ch in "# Summary\n- **Point one**\n- `code` item\n> Quote line\nLine 5\nLine 6".chars() {
+        if ch == '\n' {
+            ctrl.handle_key(&mut doc, &mut config, KeyInput::Enter, Modifiers::default());
+        } else {
+            ctrl.handle_key(&mut doc, &mut config, KeyInput::Char(ch), Modifiers::default());
+        }
+    }
+    let grown_h = doc.pages[note_pidx].base_height;
+    let grown_rect = doc.pages[note_pidx].find_field(&note_fid).unwrap().rect;
+    assert!(
+        grown_h > initial_h + 60.0,
+        "Dynamic note page must grow in height while typing ({initial_h} -> {grown_h})"
+    );
+    assert!(
+        grown_rect.h > initial_rect.h + 60.0,
+        "Note text box must grow synchronously with the dynamic page"
+    );
+
+    // Dragging Right AND Left AND Bottom page margins expands BOTH the page AND the note text box!
+    let width_before_drag = grown_rect.w;
+    let left_before_drag = grown_rect.x;
+    let height_before_drag = grown_rect.h;
+    assert!(ctrl.begin_margin_drag_screen(
+        &mut doc,
+        &config,
+        note_pidx,
+        covalence::app::MarginEdge::Right,
+        Point::new(800.0, 400.0),
+    ));
+    assert!(ctrl.update_margin_drag_screen(&mut doc, Point::new(920.0, 400.0)));
+    ctrl.handle_pointer_up(&mut doc);
+    let after_right_rect = doc.pages[note_pidx].find_field(&note_fid).unwrap().rect;
+    assert!(
+        after_right_rect.w > width_before_drag + 100.0,
+        "Dragging right margin must widen the note text box ({} -> {})",
+        width_before_drag,
+        after_right_rect.w
+    );
+
+    assert!(ctrl.begin_margin_drag_screen(
+        &mut doc,
+        &config,
+        note_pidx,
+        covalence::app::MarginEdge::Left,
+        Point::new(200.0, 400.0),
+    ));
+    assert!(ctrl.update_margin_drag_screen(&mut doc, Point::new(100.0, 400.0)));
+    ctrl.handle_pointer_up(&mut doc);
+    let after_left_rect = doc.pages[note_pidx].find_field(&note_fid).unwrap().rect;
+    assert!(
+        after_left_rect.x < left_before_drag - 80.0,
+        "Dragging left margin must extend the note text box leftward"
+    );
+
+    assert!(ctrl.begin_margin_drag_screen(
+        &mut doc,
+        &config,
+        note_pidx,
+        covalence::app::MarginEdge::Bottom,
+        Point::new(500.0, 500.0),
+    ));
+    assert!(ctrl.update_margin_drag_screen(&mut doc, Point::new(500.0, 620.0)));
+    ctrl.handle_pointer_up(&mut doc);
+    let after_bottom_rect = doc.pages[note_pidx].find_field(&note_fid).unwrap().rect;
+    assert!(
+        after_bottom_rect.h > height_before_drag + 100.0,
+        "Dragging bottom margin must extend the note text box downward"
+    );
+
+    // Sidecar v5 roundtrip preserves `is_dynamic_note`!
+    covalence::storage::save_sidecar(&doc, true).unwrap();
+    let sc = covalence::storage::load_sidecar(&doc.sidecar_path).unwrap();
+    assert!(sc.pages[note_pidx].is_dynamic_note);
+
+    // Render smoke test for Obsidian Markdown note page + hovered PDF link tooltip!
+    let mut canvas = TinySkiaCanvas::new();
+    let theme = Theme::default();
+    let mut buf = vec![0u8; 800 * 600 * 4];
+    let state = RenderState {
+        doc: &doc,
+        page_index: note_pidx,
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: -850.0,
+        scale_factor: 1.0,
+        page_tiles: &[],
+        mode: RenderMode::Normal,
+        focused_field: Some(&note_fid),
+        insert_cursor_char: 2,
+        insert_selection: None,
+        pen_tool: covalence::render::PenToolKind::Cursor,
+        pen_color: [22, 24, 28, 255],
+        pen_width: 2.0,
+        highlighter_color: [255, 224, 60, 128],
+        highlighter_width: 14.0,
+        eraser_radius: 12.0,
+        pressure_gamma: 1.0,
+        active_stroke: None,
+        draft_shape: None,
+        selection_rect: None,
+        selected_strokes: &[],
+        selected_shapes: &[],
+        hover_page_index: 0,
+        hover_pos: Some(Point::new(80.0, 68.0)),
+        hover_screen_pos: Some(Point::new(200.0, 100.0)),
+        min_font_size_pt: 7.0,
+        hint_labels: &[],
+        search_matches: &[],
+        text_selection_page: None,
+        text_selection_rects: &[],
+        ime_preedit: None,
+        pan_grab_active: false,
+        palette_colors: &[],
+        active_color_idx: 0,
+        toolbar_folded: false,
+        toolbar_cols: 1,
+        toolbar_color_rows: 1,
+        toolbar_y_offset: 0.0,
+        color_picker_open: false,
+        picker_hsv: (0.0, 0.0, 0.0),
+        active_margin_drag: None,
+        quick_actions_anchor: None,
+        quick_actions: &[],
+        command_line: None,
+        command_suggestions: &[],
+        command_suggest_selected: 0,
+        command_autofill: None,
+        status_toast: None,
+        scan_status: "",
+        copen_open: false,
+        copen_selected: 0,
+        settings_open: false,
+        settings_selected: 0,
+        settings_rows: &[],
+        help_open: false,
+        help_scroll: 0,
+        help_lines: &[],
+        pinned_popover_field: None,
+        force_default_font: false,
+        theme: &theme,
+        extras: covalence::render::RenderExtras {
+            text_box_normal: true,
+            hovered_link: Some((0, 0)),
+            ..covalence::render::RenderExtras::default()
+        },
+    };
+    canvas.render_frame(&mut buf, 800, 600, &state);
+}
+
+#[test]
+fn request13_collision_direct_calc_excalifont_post_page_gtk_and_export_inversion() {
+    use covalence::engine::ink_convert::ink_ends_with_equals;
+    use covalence::model::{Document, PageState};
+    use covalence::render::{
+        handwritten_source_preview_rect, quick_action_bar_hit_rects, QuickActionKind,
+        ViewportTransform,
+    };
+    use covalence::storage::exporter::invert_light_ink_for_white_export;
+
+    // 1. Quick Action Bar vs Original Handwriting Preview Card & field handles MUST NOT overlap!
+    let anchor = Rect::new(320.0, 210.0, 150.0, 34.0);
+    let acts = [QuickActionKind::Calculate, QuickActionKind::RevertInk];
+    let (qa_panel, _) = quick_action_bar_hit_rects(1280.0, 800.0, anchor, &acts).unwrap();
+    // Must clear top 13px move/delete handle zone!
+    assert!(
+        qa_panel.bottom() <= anchor.y - 14.0,
+        "Quick Action bar {qa_panel:?} must clear focused field top handles above y={}",
+        anchor.y
+    );
+    let preview = handwritten_source_preview_rect(
+        1280.0,
+        800.0,
+        anchor,
+        220.0,
+        84.0,
+        &[qa_panel],
+        48.0,
+        1020.0,
+    );
+    assert!(
+        !preview.intersects(&qa_panel),
+        "Preview card {preview:?} must NEVER overlap Quick Action bar {qa_panel:?}"
+    );
+    assert!(
+        !preview.intersects(&anchor),
+        "Preview card {preview:?} must NEVER overlap its target field {anchor:?}"
+    );
+
+    // 2. Pure-Rust trailing `=` detector triggers for `2 + 3 =` and rejects `x = 5` & standalone `=`
+    let mk = |id: u64, pts: &[(f32, f32)]| Stroke {
+        id,
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        color: [24, 24, 28, 255],
+        base_width: 2.0,
+        points: pts
+            .iter()
+            .map(|&(x, y)| StrokePoint {
+                x,
+                y,
+                pressure: 0.6,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+            })
+            .collect(),
+    };
+    let s_lhs = mk(1, &[(20.0, 20.0), (20.0, 44.0)]);
+    let s_eq1 = mk(2, &[(50.0, 28.0), (70.0, 28.0)]);
+    let s_eq2 = mk(3, &[(50.0, 36.0), (70.0, 36.0)]);
+    let s_rhs = mk(4, &[(90.0, 20.0), (90.0, 44.0)]);
+    assert!(ink_ends_with_equals(&[&s_lhs, &s_eq1, &s_eq2]));
+    assert!(!ink_ends_with_equals(&[&s_eq1, &s_eq2]), "standalone '=' must not trigger");
+    assert!(!ink_ends_with_equals(&[&s_lhs, &s_eq1, &s_eq2, &s_rhs]), "x = 5 must not trigger");
+
+    // 3. Post-last-page dynamic note gap works even on a 1-page PDF!
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pdf_path = tmp.path().join("single.pdf");
+    let orig_path = tmp.path().join("single.orig.pdf");
+    {
+        use lopdf::{dictionary, Document as PdfDoc, Object, Stream};
+        let mut pdf = PdfDoc::with_version("1.5");
+        let pages_id = pdf.new_object_id();
+        let content_id = pdf.add_object(Stream::new(dictionary! {}, b"q 1 1 1 rg 0 0 595 842 re f Q\n".to_vec()));
+        let page_id = pdf.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => content_id,
+        });
+        pdf.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }));
+        let cat_id = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        pdf.trailer.set("Root", cat_id);
+        pdf.save(&orig_path).unwrap();
+    }
+    let mut doc = Document::new(
+        pdf_path.clone(),
+        orig_path,
+        tmp.path().join("single.cov"),
+        vec![PageState::new_original(0, 595.0, 842.0)],
+        [0u8; 32],
+    );
+    let vp = ViewportTransform::new(1280, 800, 0.85, 0.0, -240.0);
+    let gap_r = vp
+        .page_gap_screen_rect(&doc, 0)
+        .expect("post-last-page gap rect must exist for 1-page PDF");
+    assert_eq!(
+        vp.hit_test_page_gap(&doc, Point::new(gap_r.center().x, gap_r.center().y)),
+        Some(0),
+        "Hovering/clicking below the last page must hit gap after page 0"
+    );
+
+    // 4. Smart white/light-gray ink inversion on white-paper PDF export!
+    let inv_white = invert_light_ink_for_white_export([255, 255, 255, 255]);
+    assert!(inv_white[0] < 30 && inv_white[1] < 30 && inv_white[2] < 30);
+    let inv_gray = invert_light_ink_for_white_export([200, 200, 200, 255]);
+    assert!(inv_gray[0] < 80 && inv_gray[1] < 80 && inv_gray[2] < 80);
+    let keep_blue = invert_light_ink_for_white_export([36, 118, 224, 255]);
+    assert_eq!(keep_blue, [36, 118, 224, 255]);
+
+    // 5. Materialize post-page note + export white PDF with inverted white stroke -> dark pixels!
+    let cfg = AppConfig::default();
+    let mut ctrl = AppController::new(&cfg);
+    let fid = ctrl.materialize_gap_note_page(&mut doc, &cfg, 0).unwrap();
+    doc.pages[1].find_field_mut(&fid).unwrap().value = "# After Page 1\nTest note".to_string();
+    doc.pages[1].sync_dynamic_note_layout();
+    doc.pages[1].margins.bottom = 80.0;
+    doc.pages[1].strokes.push(Stroke {
+        id: 77,
+        page_index: 1,
+        tool: StrokeTool::Pen,
+        color: [255, 255, 255, 255],
+        base_width: 3.0,
+        points: vec![
+            StrokePoint { x: 60.0, y: 80.0, pressure: 0.7, tilt_x: 0.0, tilt_y: 0.0 },
+            StrokePoint { x: 240.0, y: 80.0, pressure: 0.7, tilt_x: 0.0, tilt_y: 0.0 },
+        ],
+    });
+    let out_pdf = tmp.path().join("exported.pdf");
+    covalence::storage::export_shareable_pdf_full(
+        &mut doc,
+        &out_pdf,
+        &covalence::storage::ExportOptions::default(),
+        None,
+    )
+    .unwrap();
+    let eng = PdfiumEngine::open(&out_pdf).unwrap();
+    let img = eng.render_page(1, 144.0).unwrap();
+    // Top-left corner of exported note page must be white paper
+    assert!(img.rgba[0] > 245 && img.rgba[1] > 245 && img.rgba[2] > 245);
+    // White stroke must have inverted into dark pixels on the white page!
+    let dark_px = img
+        .rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] < 90 && px[1] < 90 && px[2] < 90)
+        .count();
+    assert!(dark_px > 100, "Inverted white stroke must produce dark pixels on exported white PDF (got {dark_px})");
 }

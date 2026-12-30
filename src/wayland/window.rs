@@ -1,7 +1,8 @@
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use smithay_client_toolkit::reexports::calloop::channel::{
     self as calloop_channel, Sender as LoopSender,
@@ -45,6 +46,10 @@ use wayland_client::{
     protocol::{wl_data_device_manager::DndAction, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     Connection, Dispatch, QueueHandle, WEnum,
 };
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
@@ -76,7 +81,7 @@ use crate::app::stamps::StampLibrary;
 use crate::app::{
     run_ask_command, AppCommand, AppConfig, AppController, AppMode, AskResult, KeyInput,
     MarginEdge, Modifiers, PaletteHit as AppPaletteHit, PenToolKind as AppPenTool, PointerButton,
-    TabletInputEvent,
+    SessionState, SessionTab, TabletInputEvent,
 };
 use crate::engine::ink_convert::convert_strokes_to_field;
 use crate::engine::{
@@ -90,12 +95,15 @@ use crate::model::{
 };
 use crate::render::{
     bookmark_editor_hit_rects, close_confirm_hit_rects, command_suggest_hit_rects,
-    find_bar_hit_rects, font_dropdown_hit_rects, help_close_hit_rect, hit_test_field_char_index,
-    left_rail_hit_rects, margin_guide_strip_hit_rects, page_org_hit_rects,
-    quick_action_bar_hit_rects, right_inspector_color_picker_hit_rects, right_inspector_hit_rects,
-    settings_hit_rects, snip_menu_hit_rects, stamp_editor_hit_rects, stamp_popover_hit_rects,
-    BookmarkEditorHit, Canvas, CloseConfirmHit, ColorPickerHit, CommandSuggestHit,
-    CommandSuggestion, FindBarHit, FontDropdownHit, HelpDisplayLine, LeftRailAction,
+    draw_split_divider_bgra, draw_statusline_full_width_bgra, find_bar_hit_rects, font_dropdown_hit_rects, help_close_hit_rect,
+    hit_test_field_char_index, left_rail_hit_rects, left_rail_panel_and_tab_rects,
+    margin_guide_strip_hit_rects, page_org_hit_rects, quick_action_bar_hit_rects,
+    right_inspector_color_picker_hit_rects, right_inspector_hit_rects,
+    right_inspector_panel_and_tab_rects, settings_hit_rects, snip_menu_hit_rects,
+    split_divider_handle_rect, stamp_editor_hit_rects, stamp_popover_hit_rects,
+    statusline_tab_hit_rects, BookmarkEditorHit, Canvas, CloseConfirmHit, ColorPickerHit,
+    CommandSuggestHit, CommandSuggestion, DocTabDisplay, FindBarHit, FontDropdownHit,
+    HelpDisplayLine, LeftRailAction,
     OutlineDisplayEntry, PageOrgHit, PenToolKind as RenderPenTool, QuickActionKind, RenderExtras,
     RenderMode, RenderState, RightBarAction, RightInspectorHit, SearchHitDisplay,
     SettingsDisplayRow, SettingsHitAction, SnipMenuHit, StampDisplayItem, StampEditorHit, StampHit,
@@ -206,6 +214,46 @@ enum BgMessage {
         image: RenderedImage,
     },
     ZoomSettled(u64),
+    SaveCompleted {
+        pdf_path: PathBuf,
+        saved_revision: u64,
+        result: Result<[u8; 32], String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveStatus {
+    Idle,
+    Saving,
+    Saved,
+}
+
+impl SaveStatus {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "",
+            Self::Saving => "Saving...",
+            Self::Saved => "Saved",
+        }
+    }
+}
+
+struct ParkedDocumentTab {
+    doc: Document,
+    pdf_engine: Arc<PdfiumEngine>,
+    ocr_worker: OcrWorker,
+    tile_cache: TileCache,
+    outline: Vec<OutlineDisplayEntry>,
+    page_index: usize,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    focused_field: Option<FieldId>,
+    save_status: SaveStatus,
+    scan_status: String,
+    marks: Vec<(char, usize)>,
+    links_loaded_pages: std::collections::HashSet<usize>,
+    last_draft_revision: u64,
 }
 
 #[derive(Clone)]
@@ -217,6 +265,10 @@ enum QuickActionContext {
     },
     InsertField {
         page_index: usize,
+    },
+    FieldActions {
+        page_index: usize,
+        field_id: FieldId,
     },
     InkSelection,
 }
@@ -299,10 +351,17 @@ struct WaylandApp {
     scale_factor: f32,
     has_fractional_scale: bool,
 
-    // Trackpad pinch gestures
+    // Trackpad pinch gestures & native OS cursor shape control
     pointer_gestures: Option<ZwpPointerGesturesV1>,
     pinch_gesture: Option<ZwpPointerGesturePinchV1>,
     pinch: PinchState,
+    cursor_shape_mgr: Option<WpCursorShapeManagerV1>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    pointer_enter_serial: Option<u32>,
+    os_pointer_hidden: bool,
+    os_pointer_col_resize: bool,
+    os_pointer_hand: bool,
+    last_custom_cursor_shown: bool,
 
     // Wayland tablet v2 state
     tablet_manager: Option<ZwpTabletManagerV2>,
@@ -374,17 +433,82 @@ struct WaylandApp {
     pending_snip_png: Option<(usize, Rect, Vec<u8>, u32, u32)>,
     split_pane: Option<SplitPaneState>,
     split_focus_right: bool,
+    split_ratio: f32,
+    dragging_split_divider: bool,
     split_left_buf: Vec<u8>,
     split_right_buf: Vec<u8>,
+    // Waybar-style document tabs/buffers + background save + inter-page gap hover
+    tabs: Vec<Option<ParkedDocumentTab>>,
+    active_tab: usize,
+    save_status: SaveStatus,
+    in_flight_saves: usize,
+    pending_exit_after_save: bool,
+    hovered_gap_after: Option<usize>,
+    hovered_link: Option<(usize, usize)>,
+    links_loaded_pages: std::collections::HashSet<usize>,
+    last_draft_revision: u64,
+}
+
+const PRIMARY_TILE_CACHE_BYTES: usize = 144 * 1024 * 1024;
+const SPLIT_TILE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+
+/// Picks a quantized DPI bucket that fits ALL simultaneously visible original pages inside
+/// `cache_max_bytes` so high-zoom scrolling across page boundaries can NEVER enter a 192<->384
+/// DPI eviction-thrashing loop!
+fn safe_dpi_bucket_for_visible(
+    target_dpi: f32,
+    visible: &[usize],
+    doc: &Document,
+    cache_max_bytes: usize,
+) -> u16 {
+    let desired = TileCache::quantize_dpi(target_dpi);
+    let budget = (cache_max_bytes * 9) / 10;
+    for &dpi in &[384u16, 312, 216, 144, 96] {
+        if dpi > desired {
+            continue;
+        }
+        let mut total_bytes = 0usize;
+        for &pidx in visible {
+            if let Some(pg) = doc.pages.get(pidx) {
+                if matches!(pg.kind, PageKind::Original { .. }) {
+                    let pw = ((pg.base_width * dpi as f32 / 72.0).ceil() as usize).max(1);
+                    let ph = ((pg.base_height * dpi as f32 / 72.0).ceil() as usize).max(1);
+                    total_bytes = total_bytes.saturating_add(pw * ph * 4);
+                }
+            }
+        }
+        if total_bytes <= budget || dpi == 96 {
+            return dpi;
+        }
+    }
+    desired
 }
 
 impl WaylandApp {
     fn primary_logical_width(&self) -> u32 {
         if self.split_pane.is_some() {
-            (self.width / 2).max(120)
+            let total = self.width as f32;
+            let min_w = 180.0_f32.min(total * 0.45).max(120.0);
+            let max_w = (total - min_w).max(min_w);
+            (total * self.split_ratio).clamp(min_w, max_w).round() as u32
         } else {
             self.width
         }
+    }
+
+    fn hit_test_split_divider(&self, screen_pt: Point) -> bool {
+        if self.split_pane.is_none() {
+            return false;
+        }
+        let split_x = self.primary_logical_width() as f32;
+        let lh = self.height as f32;
+        if split_divider_handle_rect(split_x, lh)
+            .inflate(3.0)
+            .contains_point(screen_pt)
+        {
+            return true;
+        }
+        (screen_pt.x - split_x).abs() <= 4.0 && screen_pt.y < (lh - STATUSLINE_HEIGHT).max(0.0)
     }
 
     fn viewport(&self) -> ViewportTransform {
@@ -706,16 +830,60 @@ impl WaylandApp {
     }
 
     fn clamp_pan(&mut self) {
-        let total_h = ViewportTransform::total_doc_height_pt(&self.doc) * self.controller.zoom;
+        let total_h = (ViewportTransform::total_doc_height_pt(&self.doc)
+            + crate::render::PAGE_GAP_PT)
+            * self.controller.zoom;
         let usable_h = (self.height as f32 - STATUSLINE_HEIGHT).max(100.0);
         let min_pan_y = (usable_h - total_h - 64.0).min(0.0);
         self.controller.pan_y = self.controller.pan_y.clamp(min_pan_y, 48.0);
     }
 
-    /// Scrolls smoothly so `page_index` (and focused field if present) is visible in the viewport.
+    /// Scrolls smoothly so `page_index` (and active search match or focused field) is comfortably
+    /// visible in the viewport (both vertically and horizontally).
     fn scroll_focused_into_view(&mut self) {
         let vp = self.viewport();
         let usable_h = (self.height as f32 - STATUSLINE_HEIGHT).max(80.0);
+        let lw = self.primary_logical_width() as f32;
+
+        // Priority 1: active search match rect (exact character bounds!)
+        if let Some((hit_pidx, hit_rect)) = self.controller.active_search_hit_rect() {
+            if hit_pidx == self.controller.page_index
+                && (self.controller.search_input_active || !self.controller.search_query.is_empty())
+            {
+                let top = vp.page_to_screen_in_doc(
+                    &self.doc,
+                    hit_pidx,
+                    Point::new(hit_rect.x, hit_rect.y),
+                );
+                let bot = vp.page_to_screen_in_doc(
+                    &self.doc,
+                    hit_pidx,
+                    Point::new(hit_rect.right(), hit_rect.bottom()),
+                );
+                // Keep generous top clearance so the floating Find bar never hides the active match
+                let top_pad = if self.controller.search_input_active { 112.0 } else { 72.0 };
+                let bot_pad = 72.0;
+                if top.y < top_pad || bot.y > usable_h - bot_pad {
+                    let target_y = ((usable_h - top_pad) * 0.42 + top_pad).clamp(top_pad, usable_h - bot_pad);
+                    let cur_mid_y = (top.y + bot.y) * 0.5;
+                    self.controller.pan_y += target_y - cur_mid_y;
+                }
+                let left_pad = 64.0;
+                let right_pad = if self.controller.right_panel_folded || !self.config.show_right_bar {
+                    48.0
+                } else {
+                    self.controller.right_panel_width + 24.0
+                };
+                if top.x < left_pad || bot.x > (lw - right_pad).max(left_pad + 40.0) {
+                    let vis_mid_x = (left_pad + (lw - right_pad).max(left_pad + 40.0)) * 0.5;
+                    let cur_mid_x = (top.x + bot.x) * 0.5;
+                    self.controller.pan_x += vis_mid_x - cur_mid_x;
+                }
+                self.clamp_pan();
+                return;
+            }
+        }
+
         if let Some(fid) = &self.controller.focused_field {
             if let Some(pg) = self.doc.pages.get(self.controller.page_index) {
                 if let Some(f) = pg.find_field(fid) {
@@ -764,6 +932,8 @@ impl WaylandApp {
             dark_paper_bg: self.theme.paper_dark_bg(),
             dark_paper_fg: self.theme.paper_dark_fg(),
             force_default_font: self.config.force_default_font,
+            page_range: None,
+            clean_copy: false,
         }
     }
 
@@ -785,6 +955,179 @@ impl WaylandApp {
         self.font_dropdown_scroll = cur_idx.saturating_sub(3).min(max_s);
         self.font_dropdown_anchor = Some(anchor);
         self.font_dropdown_open = true;
+    }
+
+    /// Returns true if `screen_pt` lies over the docked Left Tool Rail, Right Inspector (or its
+    /// fold tab), or the Bottom Statusline.
+    fn point_in_chrome_bars(&self, screen_pt: Point) -> bool {
+        let lw = self.width as f32;
+        let lh = self.height as f32;
+        if screen_pt.y >= (lh - STATUSLINE_HEIGHT).max(0.0) {
+            return true;
+        }
+        let (lr_panel, lr_tab) =
+            left_rail_panel_and_tab_rects(lw, lh, self.controller.toolbar_folded);
+        if lr_panel.contains_point(screen_pt) || lr_tab.contains_point(screen_pt) {
+            return true;
+        }
+        if self.config.show_right_bar {
+            let (rp_panel, rp_tab) = right_inspector_panel_and_tab_rects(
+                lw,
+                lh,
+                self.controller.right_panel_folded,
+                self.controller.right_panel_width,
+                self.controller.right_panel_popped_out,
+                self.controller.right_panel_float_size,
+            );
+            if rp_panel.contains_point(screen_pt) || rp_tab.contains_point(screen_pt) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns true when the pointer is over any UI bar, popup, or modal (so the OS pointer
+    /// cursor should be shown and custom canvas tool cursors suppressed).
+    fn is_pointer_over_ui(&self, screen_pt: Point) -> bool {
+        if self.dragging_split_divider || self.hit_test_split_divider(screen_pt) {
+            return true;
+        }
+        if self.point_in_chrome_bars(screen_pt) {
+            return true;
+        }
+        if self.controller.settings_open
+            || self.controller.help_open
+            || self.controller.copen_open
+            || self.controller.pages_open
+            || self.controller.stamps_open
+            || self.controller.stamp_editor_open
+            || self.controller.close_confirm_open
+            || self.controller.bookmark_editor_open
+            || self.font_dropdown_open
+            || self.controller.color_picker_open
+        {
+            return true;
+        }
+        if self.controller.search_input_active {
+            let (fb_panel, _) = find_bar_hit_rects(
+                self.primary_logical_width() as f32,
+                self.height as f32,
+                self.controller.search_hits.len().min(3),
+            );
+            if fb_panel.contains_point(screen_pt) {
+                return true;
+            }
+        }
+        if self.controller.mode == AppMode::Command
+            && !self
+                .controller
+                .command_suggestions_for_doc(&self.doc)
+                .is_empty()
+        {
+            return true;
+        }
+        if let Some((anchor, acts, _)) = self.active_quick_actions() {
+            if let Some((panel, _)) =
+                quick_action_bar_hit_rects(self.width as f32, self.height as f32, anchor, &acts)
+            {
+                if panel.contains_point(screen_pt) {
+                    return true;
+                }
+            }
+        }
+        if let Some((sp_idx, sp_rect)) = self.controller.pending_snip {
+            if let Some((panel, _)) =
+                snip_menu_hit_rects(self.viewport(), &self.doc, sp_idx, sp_rect)
+            {
+                if panel.contains_point(screen_pt) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Exact single-source-of-truth predicate matching `canvas.rs` for whether Covalence is
+    /// drawing a custom canvas cursor for the mouse/trackpad at `screen_pt`.
+    fn wants_custom_pointer_cursor(&self, screen_pt: Point) -> bool {
+        if self.using_stylus {
+            return false;
+        }
+        let eff_tool = self.controller.effective_pen_tool();
+        let pan_grab = self.controller.pan_grab_active
+            || self.pointer_pan_last.is_some()
+            || (self.controller.mode == AppMode::Pen && eff_tool == AppPenTool::Pan);
+        if pan_grab && !self.is_pointer_over_ui(screen_pt) {
+            return true;
+        }
+        if self.controller.pan_grab_active || self.pointer_pan_last.is_some() {
+            return true;
+        }
+        if self.is_pointer_over_ui(screen_pt) {
+            return false;
+        }
+        (self.controller.mode == AppMode::Pen || eff_tool == AppPenTool::Eraser)
+            && matches!(
+                eff_tool,
+                AppPenTool::Pen
+                    | AppPenTool::Highlighter
+                    | AppPenTool::Eraser
+                    | AppPenTool::Pan
+                    | AppPenTool::Shape(_)
+            )
+    }
+
+    /// Hides the OS pointer cursor whenever a custom canvas cursor is rendered, and restores the
+    /// native OS cursor (or `ColResize` over the split-pane divider lever) whenever no custom cursor is shown.
+    fn sync_os_pointer_cursor(&mut self, screen_pt: Point) {
+        let Some(serial) = self.pointer_enter_serial else {
+            return;
+        };
+        let want_col_resize =
+            !self.using_stylus && (self.dragging_split_divider || self.hit_test_split_divider(screen_pt));
+        if want_col_resize {
+            if self.os_pointer_hidden || !self.os_pointer_col_resize {
+                if let Some(dev) = &self.cursor_shape_device {
+                    dev.set_shape(serial, wp_cursor_shape_device_v1::Shape::ColResize);
+                }
+                self.os_pointer_hidden = false;
+                self.os_pointer_col_resize = true;
+                self.os_pointer_hand = false;
+            }
+            return;
+        }
+        let want_hand = !self.using_stylus && self.hovered_link.is_some();
+        if want_hand {
+            if self.os_pointer_hidden || !self.os_pointer_hand {
+                if let Some(dev) = &self.cursor_shape_device {
+                    dev.set_shape(serial, wp_cursor_shape_device_v1::Shape::Pointer);
+                }
+                self.os_pointer_hidden = false;
+                self.os_pointer_col_resize = false;
+                self.os_pointer_hand = true;
+            }
+            return;
+        }
+        let want_custom = self.wants_custom_pointer_cursor(screen_pt);
+        // Only hide the OS pointer if we have `wp_cursor_shape_device_v1` to cleanly restore it!
+        let should_hide = want_custom && self.cursor_shape_device.is_some();
+        if should_hide {
+            if !self.os_pointer_hidden {
+                if let Some(ptr) = &self.pointer {
+                    ptr.set_cursor(serial, None, 0, 0);
+                    self.os_pointer_hidden = true;
+                    self.os_pointer_col_resize = false;
+                    self.os_pointer_hand = false;
+                }
+            }
+        } else if self.os_pointer_hidden || self.os_pointer_col_resize || self.os_pointer_hand {
+            if let Some(dev) = &self.cursor_shape_device {
+                dev.set_shape(serial, wp_cursor_shape_device_v1::Shape::Default);
+            }
+            self.os_pointer_hidden = false;
+            self.os_pointer_col_resize = false;
+            self.os_pointer_hand = false;
+        }
     }
 
     /// Fast O(1) bounding-box check for the unfolded Right Inspector panel (avoids allocating the
@@ -858,6 +1201,31 @@ impl WaylandApp {
         screen_pt: Point,
         qh: &QueueHandle<Self>,
     ) -> bool {
+        if self.dragging_split_divider {
+            if self.split_pane.is_some() && self.width > 240 {
+                let total = self.width as f32;
+                let old_left_w = self.primary_logical_width() as f32;
+                let old_right_w = self.split_right_logical_width() as f32;
+                let min_w = 180.0_f32.min(total * 0.45).max(120.0);
+                let new_ratio = (screen_pt.x / total).clamp(min_w / total, 1.0 - min_w / total);
+                if (new_ratio - self.split_ratio).abs() > 0.001 {
+                    self.split_ratio = new_ratio;
+                    let new_left_w = self.primary_logical_width() as f32;
+                    let new_right_w = self.split_right_logical_width() as f32;
+                    // Smoothly size one pane up and scale the other down proportionally!
+                    let left_scale = (new_left_w / old_left_w.max(1.0)).clamp(0.5, 2.0);
+                    let right_scale = (new_right_w / old_right_w.max(1.0)).clamp(0.5, 2.0);
+                    self.controller.zoom = (self.controller.zoom * left_scale).clamp(0.35, 5.0);
+                    self.clamp_pan();
+                    if let Some(sp) = self.split_pane.as_mut() {
+                        sp.zoom = (sp.zoom * right_scale).clamp(0.35, 5.0);
+                    }
+                    self.clamp_right_split_pan();
+                    self.request_redraw(qh);
+                }
+            }
+            return true;
+        }
         if self.dragging_right_width {
             let max_w = (self.width as f32 * 0.42).clamp(172.0, 420.0);
             let next_w = (self.width as f32 - screen_pt.x).clamp(172.0, max_w);
@@ -913,6 +1281,11 @@ impl WaylandApp {
 
     fn finish_active_ui_drag(&mut self, qh: &QueueHandle<Self>) -> bool {
         let mut was_dragging = false;
+        if self.dragging_split_divider {
+            self.dragging_split_divider = false;
+            self.schedule_zoom_settle();
+            was_dragging = true;
+        }
         if self.dragging_right_width {
             self.dragging_right_width = false;
             was_dragging = true;
@@ -1032,6 +1405,14 @@ impl WaylandApp {
                     );
                     let mut acts = Vec::new();
                     if !self.controller.selected_strokes.is_empty() {
+                        let sel_refs: Vec<&_> = pg
+                            .strokes
+                            .iter()
+                            .filter(|s| self.controller.selected_strokes.contains(&s.id))
+                            .collect();
+                        if crate::engine::ink_convert::ink_ends_with_equals(&sel_refs) {
+                            acts.push(QuickActionKind::Calculate);
+                        }
                         acts.push(QuickActionKind::ToText);
                         acts.push(QuickActionKind::ToMath);
                     }
@@ -1076,10 +1457,14 @@ impl WaylandApp {
                         QuickActionKind::FormatItalic,
                         QuickActionKind::FormatUnderline,
                         QuickActionKind::FormatStrike,
-                        QuickActionKind::Copy,
-                        QuickActionKind::Cut,
-                        QuickActionKind::Paste,
                     ];
+                    let quick_color_count = self.config.pen_colors.len().min(10);
+                    for ci in 0..quick_color_count {
+                        acts.push(QuickActionKind::TextColor(ci));
+                    }
+                    acts.push(QuickActionKind::Copy);
+                    acts.push(QuickActionKind::Cut);
+                    acts.push(QuickActionKind::Paste);
                     if mcp_on {
                         acts.push(QuickActionKind::AskAi);
                     }
@@ -1094,6 +1479,52 @@ impl WaylandApp {
             }
         }
 
+        // 3. Focused field actions:
+        //    - `[= Calculate]` when a math field ends with `=`
+        //    - `[Revert Ink]` when a field was created via `To Text` / `To Math` (`handwritten_source.is_some()`)
+        if !self.pointer_left_down && !self.controller.is_dragging_field() {
+            if let Some(fid) = &self.controller.focused_field {
+                if let Some(f) = self
+                    .doc
+                    .pages
+                    .get(self.controller.page_index)
+                    .and_then(|p| p.find_field(fid))
+                {
+                    let mut acts = Vec::new();
+                    if f.field_type != FieldType::Checkbox
+                        && (f.is_math || f.has_math_content())
+                        && crate::engine::math_eval::expression_ends_with_equals(&f.value)
+                    {
+                        acts.push(QuickActionKind::Calculate);
+                    }
+                    if f.handwritten_source.as_ref().is_some_and(|s| !s.is_empty()) {
+                        acts.push(QuickActionKind::RevertInk);
+                    }
+                    if !acts.is_empty() {
+                        let tl = vp.page_to_screen_in_doc(
+                            &self.doc,
+                            self.controller.page_index,
+                            Point::new(f.rect.x, f.rect.y),
+                        );
+                        let br = vp.page_to_screen_in_doc(
+                            &self.doc,
+                            self.controller.page_index,
+                            Point::new(f.rect.right(), f.rect.bottom()),
+                        );
+                        let anchor = Rect::from_points(tl, br);
+                        return Some((
+                            anchor,
+                            acts,
+                            QuickActionContext::FieldActions {
+                                page_index: self.controller.page_index,
+                                field_id: f.id.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
         // Note: Hovering an unselected text box NEVER shows Highlight/Quick Actions!
         // Quick Action Bar ONLY appears on active text selections, Insert selections, or Select ink marquees.
         None
@@ -1103,6 +1534,32 @@ impl WaylandApp {
     /// Right Inspector, HSV color picker, Snip menu, Quick Actions, margin guide strip, or `...` pill.
     /// Returns `true` if the click hit a UI control and should NOT be forwarded to the canvas.
     fn try_handle_ui_click(&mut self, screen_pt: Point, qh: &QueueHandle<Self>) -> bool {
+        // 0000. Centered `<|>` Split-Pane Resize Lever / Divider
+        if self.hit_test_split_divider(screen_pt) {
+            self.dragging_split_divider = true;
+            self.sync_os_pointer_cursor(screen_pt);
+            self.request_redraw(qh);
+            return true;
+        }
+
+        // 0000b. Waybar-style clickable document tabs in the bottom statusline
+        if screen_pt.y >= self.height as f32 - STATUSLINE_HEIGHT && !self.tabs.is_empty() {
+            let doc_tabs = self.build_doc_tabs_display();
+            let tab_hits = statusline_tab_hit_rects(
+                &self.canvas.font_atlas,
+                self.width as f32,
+                self.height as f32,
+                to_render_mode(self.controller.mode),
+                self.controller.text_box_normal,
+                self.save_status.label(),
+                &doc_tabs,
+            );
+            if let Some(hit) = tab_hits.into_iter().find(|h| h.rect.contains_point(screen_pt)) {
+                self.switch_to_tab(hit.tab_index, qh);
+                return true;
+            }
+        }
+
         // 000. Close-Application Save Confirmation modal
         if self.controller.close_confirm_open {
             let (panel, hits) = close_confirm_hit_rects(self.width as f32, self.height as f32);
@@ -1299,19 +1756,26 @@ impl WaylandApp {
             }
         }
 
-        // 0a. Top Floating Find Bar (`Ctrl+F` / Find button / `/`) with live OCR & field results
+        // 0a. Top Floating Find Bar (`Ctrl+F` / Find button / `/`) with live exact-character results
         if self.controller.search_input_active {
+            let total_hits = self.controller.search_hits.len();
+            let win_rows = total_hits.min(3);
+            let win_start = self
+                .controller
+                .search_hit_idx
+                .saturating_sub(1)
+                .min(total_hits.saturating_sub(win_rows));
             let (panel, hits) = find_bar_hit_rects(
-                self.width as f32,
+                self.primary_logical_width() as f32,
                 self.height as f32,
-                self.controller.search_hits.len(),
+                win_rows,
             );
             if let Some(hit) = hits.into_iter().find(|h| h.rect.contains_point(screen_pt)) {
                 match hit.action {
                     FindBarHit::Prev => {
-                        if !self.controller.search_hits.is_empty() {
+                        if total_hits > 0 {
                             let prev = if self.controller.search_hit_idx == 0 {
-                                self.controller.search_hits.len() - 1
+                                total_hits - 1
                             } else {
                                 self.controller.search_hit_idx - 1
                             };
@@ -1320,9 +1784,8 @@ impl WaylandApp {
                         }
                     }
                     FindBarHit::Next => {
-                        if !self.controller.search_hits.is_empty() {
-                            let next = (self.controller.search_hit_idx + 1)
-                                % self.controller.search_hits.len();
+                        if total_hits > 0 {
+                            let next = (self.controller.search_hit_idx + 1) % total_hits;
                             let cmd = self.controller.jump_to_search_index(next);
                             self.apply_command(cmd, qh);
                         }
@@ -1331,12 +1794,12 @@ impl WaylandApp {
                         self.controller.search_input_active = false;
                         self.controller.search_query.clear();
                         self.controller.search_hits.clear();
+                        self.controller.search_hit_idx = 0;
                         self.sync_text_input();
                         self.request_redraw(qh);
                     }
-                    FindBarHit::Result(idx) => {
-                        let cmd = self.controller.jump_to_search_index(idx);
-                        self.controller.search_input_active = false;
+                    FindBarHit::Result(row_idx) => {
+                        let cmd = self.controller.jump_to_search_index(win_start + row_idx);
                         self.apply_command(cmd, qh);
                     }
                 }
@@ -1521,6 +1984,13 @@ impl WaylandApp {
                             self.pending_snip_png = None;
                             self.request_redraw(qh);
                         }
+                        SnipMenuHit::NewPageWith => {
+                            self.place_pending_snip_new_page();
+                            self.controller.pending_snip = None;
+                            self.pending_snip_png = None;
+                            self.sync_text_input();
+                            self.request_redraw(qh);
+                        }
                         SnipMenuHit::AskAi => {
                             self.controller.pending_snip = None;
                             self.pending_snip_png = None;
@@ -1556,14 +2026,13 @@ impl WaylandApp {
                         self.request_redraw(qh);
                     }
                     LeftRailAction::Tool(t) => {
-                        if self.controller.mode == AppMode::Insert {
-                            self.controller.exit_to_idle();
-                        }
+                        self.controller.unfocus_text_field(&mut self.doc);
                         self.controller.mode = AppMode::Pen;
                         let cmd = self.controller.handle_palette_hit(
                             &mut self.config,
                             AppPaletteHit::Tool(from_render_tool(t)),
                         );
+                        self.sync_text_input();
                         self.apply_command(cmd, qh);
                     }
                     LeftRailAction::Save => {
@@ -1576,24 +2045,35 @@ impl WaylandApp {
                         self.handle_right_bar_click(RightBarAction::Redo, qh)
                     }
                     LeftRailAction::Find => {
+                        self.controller.unfocus_text_field(&mut self.doc);
                         self.handle_right_bar_click(RightBarAction::Search, qh)
                     }
                     LeftRailAction::Split => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         self.handle_right_bar_click(RightBarAction::Split, qh)
                     }
                     LeftRailAction::InvertPaper => {
                         self.handle_right_bar_click(RightBarAction::InvertPaper, qh)
                     }
                     LeftRailAction::Rotate => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         self.handle_right_bar_click(RightBarAction::Rotate, qh)
                     }
                     LeftRailAction::Revert => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         self.handle_right_bar_click(RightBarAction::Revert, qh)
                     }
                     LeftRailAction::Settings => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         self.handle_right_bar_click(RightBarAction::Settings, qh)
                     }
                     LeftRailAction::Help => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         self.handle_right_bar_click(RightBarAction::Help, qh)
                     }
                 }
@@ -1638,10 +2118,7 @@ impl WaylandApp {
                         self.request_redraw(qh);
                     }
                     RightInspectorHit::CloseApp => {
-                        self.controller.close_confirm_open = true;
-                        self.controller.close_confirm_selected = 0;
-                        self.sync_text_input();
-                        self.request_redraw(qh);
+                        self.request_app_close(qh);
                     }
                     RightInspectorHit::ResizeLeftEdge => {
                         self.dragging_right_width = true;
@@ -1658,18 +2135,39 @@ impl WaylandApp {
                         self.request_redraw(qh);
                     }
                     RightInspectorHit::Shape(sh) => {
+                        self.controller.unfocus_text_field(&mut self.doc);
                         self.controller.mode = AppMode::Pen;
                         let cmd = self.controller.handle_palette_hit(
                             &mut self.config,
                             AppPaletteHit::Tool(AppPenTool::Shape(sh)),
                         );
+                        self.sync_text_input();
                         self.apply_command(cmd, qh);
                     }
                     RightInspectorHit::ColorIndex(idx) => {
-                        let cmd = self
+                        let has_text_sel = self
                             .controller
-                            .handle_palette_hit(&mut self.config, AppPaletteHit::ColorIndex(idx));
-                        self.apply_command(cmd, qh);
+                            .active_field_selection_range(&self.doc)
+                            .is_some_and(|(lo, hi)| hi > lo);
+                        let editing_text_field = self.controller.focused_field.is_some()
+                            && matches!(self.controller.mode, AppMode::Insert | AppMode::Visual);
+                        if (has_text_sel || editing_text_field)
+                            && self.controller.pen_tool != AppPenTool::Highlighter
+                        {
+                            while self.config.pen_colors.len() <= idx {
+                                self.config.pen_colors.push([255, 255, 255, 255]);
+                            }
+                            let col = self.config.pen_colors[idx];
+                            self.controller.pen_color_idx = idx;
+                            self.controller
+                                .set_text_color(&mut self.doc, &mut self.config, col);
+                            self.request_redraw(qh);
+                        } else {
+                            let cmd = self
+                                .controller
+                                .handle_palette_hit(&mut self.config, AppPaletteHit::ColorIndex(idx));
+                            self.apply_command(cmd, qh);
+                        }
                     }
                     RightInspectorHit::OpenColorPicker => {
                         let cmd = self
@@ -1743,6 +2241,8 @@ impl WaylandApp {
                         self.request_redraw(qh);
                     }
                     RightInspectorHit::StampPick(i) => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         if let Some(tpl) = self.stamps.all_stamps().get(i).cloned() {
                             self.controller
                                 .set_toast(format!("Click page to place stamp '{}'", tpl.name));
@@ -1765,6 +2265,8 @@ impl WaylandApp {
                         self.request_redraw(qh);
                     }
                     RightInspectorHit::BookmarkJump(i) => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         if let Some(bm) = self.doc.bookmarks.get(i) {
                             let clamped = bm
                                 .page_index
@@ -1794,11 +2296,15 @@ impl WaylandApp {
                     RightInspectorHit::PageJump(i)
                     | RightInspectorHit::TocPage(i)
                     | RightInspectorHit::MarkPage(i) => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         let clamped = i.min(self.doc.page_count().saturating_sub(1));
                         self.controller.page_index = clamped;
                         self.apply_command(AppCommand::PageChanged { page_index: clamped }, qh);
                     }
                     RightInspectorHit::PageRotateCcw(i) => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         if let Some(pg) = self.doc.pages.get(i) {
                             let old_deg = pg.rotation_deg;
                             let new_deg = (old_deg + 270) % 360;
@@ -1813,6 +2319,8 @@ impl WaylandApp {
                         self.request_redraw(qh);
                     }
                     RightInspectorHit::PageRotateCw(i) => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         if let Some(pg) = self.doc.pages.get(i) {
                             let old_deg = pg.rotation_deg;
                             let new_deg = (old_deg + 90) % 360;
@@ -1827,6 +2335,8 @@ impl WaylandApp {
                         self.request_redraw(qh);
                     }
                     RightInspectorHit::PageInsertAfter(i) => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         let new_idx = self.doc.insert_blank_page(
                             (i + 1).min(self.doc.page_count()),
                             None,
@@ -1838,6 +2348,8 @@ impl WaylandApp {
                         self.request_redraw(qh);
                     }
                     RightInspectorHit::PageDelete(i) => {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         match self.doc.delete_blank_page(i) {
                             Ok(()) => {
                                 if self.controller.page_index >= self.doc.page_count()
@@ -2030,6 +2542,9 @@ impl WaylandApp {
                         (QuickActionKind::ToMath, QuickActionContext::InkSelection) => {
                             self.apply_command(AppCommand::ConvertSelectionInk { as_math: true }, qh);
                         }
+                        (QuickActionKind::Calculate, QuickActionContext::InkSelection) => {
+                            self.apply_command(AppCommand::CalculateSelectionInk, qh);
+                        }
                         (QuickActionKind::SaveStamp, QuickActionContext::InkSelection) => {
                             let name = format!("Stamp {}", self.stamps.custom.len() + 1);
                             self.controller.open_new_stamp_editor(name);
@@ -2064,6 +2579,46 @@ impl WaylandApp {
                             self.controller.toggle_text_strikethrough(&mut self.doc, &mut self.config);
                             self.request_redraw(qh);
                         }
+                        (QuickActionKind::TextColor(idx), QuickActionContext::InsertField { .. }) => {
+                            while self.config.pen_colors.len() <= idx {
+                                self.config.pen_colors.push([255, 255, 255, 255]);
+                            }
+                            let col = self.config.pen_colors[idx];
+                            self.controller.pen_color_idx = idx;
+                            self.controller
+                                .set_text_color(&mut self.doc, &mut self.config, col);
+                            self.request_redraw(qh);
+                        }
+                        (
+                            QuickActionKind::Calculate,
+                            QuickActionContext::FieldActions {
+                                page_index,
+                                field_id,
+                            },
+                        ) => {
+                            self.apply_command(
+                                AppCommand::CalculateMathField {
+                                    page_index,
+                                    field_id,
+                                },
+                                qh,
+                            );
+                        }
+                        (
+                            QuickActionKind::RevertInk,
+                            QuickActionContext::FieldActions {
+                                page_index,
+                                field_id,
+                            },
+                        ) => {
+                            self.apply_command(
+                                AppCommand::RevertFieldToInk {
+                                    page_index,
+                                    field_id,
+                                },
+                                qh,
+                            );
+                        }
                         _ => {}
                     }
                     return true;
@@ -2089,6 +2644,19 @@ impl WaylandApp {
                     }
                     ColorPickerHit::Apply => {
                         self.controller.commit_color_picker(&self.config);
+                        let has_text_sel = self
+                            .controller
+                            .active_field_selection_range(&self.doc)
+                            .is_some_and(|(lo, hi)| hi > lo);
+                        let editing_text_field = self.controller.focused_field.is_some()
+                            && matches!(self.controller.mode, AppMode::Insert | AppMode::Visual);
+                        if (has_text_sel || editing_text_field)
+                            && self.controller.pen_tool != AppPenTool::Highlighter
+                        {
+                            let col = self.controller.active_pen_color(&self.config);
+                            self.controller
+                                .set_text_color(&mut self.doc, &mut self.config, col);
+                        }
                         self.request_redraw(qh);
                     }
                     ColorPickerHit::Close => {
@@ -2147,6 +2715,9 @@ impl WaylandApp {
                 self.request_redraw(qh);
             }
         }
+        if screen_pt.y >= (self.height as f32 - STATUSLINE_HEIGHT).max(0.0) {
+            return true;
+        }
         false
     }
 
@@ -2168,6 +2739,7 @@ impl WaylandApp {
             self.config.background_alpha
         };
         self.theme.set_canvas_alpha(effective_alpha);
+        self.sync_os_pointer_cursor(self.last_pointer_screen);
 
         let sf = self.scale_factor.max(1.0);
         let phys_w = ((self.width as f32 * sf).round() as u32).max(1);
@@ -2179,7 +2751,8 @@ impl WaylandApp {
         let vp = self.viewport();
         let visible = vp.visible_pages(&self.doc);
         let target_dpi = (72.0 * self.controller.zoom * sf * 1.35).clamp(144.0, 432.0);
-        let dpi_bucket = TileCache::quantize_dpi(target_dpi);
+        let dpi_bucket =
+            safe_dpi_bucket_for_visible(target_dpi, &visible, &self.doc, PRIMARY_TILE_CACHE_BYTES);
 
         let mut tile_arcs: Vec<(usize, Arc<RenderedImage>)> = Vec::with_capacity(visible.len());
         for &pidx in &visible {
@@ -2224,6 +2797,7 @@ impl WaylandApp {
                 }
             }
         }
+        self.ensure_visible_page_links(&visible);
         let page_tiles: Vec<(usize, &[u8], u32, u32)> = tile_arcs
             .iter()
             .map(|(pidx, img)| (*pidx, img.rgba.as_slice(), img.width, img.height))
@@ -2234,6 +2808,17 @@ impl WaylandApp {
         let quick_actions_slice: &[QuickActionKind] = quick_action_data
             .as_ref()
             .map_or(&[], |(_, acts, _)| acts.as_slice());
+
+        let primary_w = self.primary_logical_width();
+        let divider_active =
+            self.dragging_split_divider || self.hit_test_split_divider(self.last_pointer_screen);
+        // Reset "Saved" badge once subsequent edits make the document dirty again.
+        if self.doc.dirty && self.save_status == SaveStatus::Saved {
+            self.save_status = SaveStatus::Idle;
+        }
+        let doc_tabs = self.build_doc_tabs_display();
+        let pending_vim_cmd = self.controller.pending_vim_cmd_display();
+        let save_status_str = self.save_status.label();
 
         let (buffer, canvas_bytes) = match self.pool.create_buffer(
             phys_w as i32,
@@ -2246,6 +2831,7 @@ impl WaylandApp {
         };
 
         let search_rects = self.controller.search_rects_on_current_page();
+        let visible_search_matches = self.controller.search_matches_for_pages(&visible);
         let command_line = if self.controller.mode == AppMode::Command {
             Some(format!(":{}", self.controller.command_buffer))
         } else if self.controller.search_input_active {
@@ -2339,14 +2925,18 @@ impl WaylandApp {
                 icon: s.icon,
             })
             .collect();
+        let total_search_hits = self.controller.search_hits.len();
+        let search_win_rows = total_search_hits.min(3);
+        let search_win_start = self
+            .controller
+            .search_hit_idx
+            .saturating_sub(1)
+            .min(total_search_hits.saturating_sub(search_win_rows));
         let search_results: Vec<SearchHitDisplay> = if self.controller.search_input_active {
-            self.controller
-                .search_hits
-                .iter()
-                .take(32)
-                .map(|h| SearchHitDisplay {
-                    page_index: h.page_index,
-                    snippet: h.snippet.clone(),
+            (search_win_start..(search_win_start + search_win_rows))
+                .map(|i| SearchHitDisplay {
+                    page_index: self.controller.search_hits[i].page_index,
+                    snippet: self.controller.search_hit_snippet(&self.doc, i),
                 })
                 .collect()
         } else {
@@ -2476,20 +3066,25 @@ impl WaylandApp {
                 search_bar_open: self.controller.search_input_active,
                 search_query: &self.controller.search_query,
                 search_results: &search_results,
-                search_selected: self.controller.search_hit_idx,
+                search_selected: self.controller.search_hit_idx.saturating_sub(search_win_start),
+                search_total_hits: total_search_hits,
+                search_active_index: self.controller.search_hit_idx,
+                search_page_matches: &visible_search_matches,
                 close_confirm_open: self.controller.close_confirm_open,
                 close_confirm_selected: self.controller.close_confirm_selected,
                 bookmark_editor_open: self.controller.bookmark_editor_open,
                 bookmark_editor_name: &self.controller.bookmark_editor_name,
                 use_docked_chrome: true,
+                text_box_normal: self.controller.text_box_normal,
+                pending_vim_cmd: &pending_vim_cmd,
+                pending_gap_insert_after: self.controller.pending_gap_insert_after,
+                hovered_gap_after: self.hovered_gap_after,
+                save_status: save_status_str,
+                doc_tabs: &doc_tabs,
+                hovered_link: self.hovered_link,
             },
         };
 
-        let primary_w = if self.split_pane.is_some() {
-            (self.width / 2).max(120)
-        } else {
-            self.width
-        };
         let damage = if let Some(sp) = self.split_pane.as_mut() {
             let left_w = ((primary_w as f32 * sf).round() as u32)
                 .clamp(1, phys_w.saturating_sub(2).max(1));
@@ -2516,7 +3111,12 @@ impl WaylandApp {
                 sp.pan_y,
             );
             let sp_visible = sp_vp.visible_pages(sp_doc);
-            let sp_dpi = TileCache::quantize_dpi((72.0 * sp.zoom * sf * 1.35).clamp(144.0, 432.0));
+            let sp_dpi = safe_dpi_bucket_for_visible(
+                (72.0 * sp.zoom * sf * 1.35).clamp(144.0, 432.0),
+                &sp_visible,
+                sp_doc,
+                SPLIT_TILE_CACHE_BYTES,
+            );
             let mut sp_arcs: Vec<(usize, Arc<RenderedImage>)> = Vec::new();
             let mut sp_async_keys: Vec<TileKey> = Vec::new();
             for &pidx in &sp_visible {
@@ -2576,6 +3176,11 @@ impl WaylandApp {
                     });
                 }
             }
+            let sp_search_matches = if sp.doc.is_none() {
+                self.controller.search_matches_for_pages(&sp_visible)
+            } else {
+                Vec::new()
+            };
             let sp_tiles: Vec<(usize, &[u8], u32, u32)> = sp_arcs
                 .iter()
                 .map(|(i, img)| (*i, img.rgba.as_slice(), img.width, img.height))
@@ -2613,11 +3218,7 @@ impl WaylandApp {
                 command_suggestions: &[],
                 command_suggest_selected: 0,
                 command_autofill: None,
-                status_toast: Some(if self.split_focus_right {
-                    "RIGHT PANE (ACTIVE) — shared tool state | :unsplit"
-                } else {
-                    "RIGHT PANE — hover/draw/scroll directly | :unsplit"
-                }),
+                status_toast: None,
                 scan_status: "",
                 copen_open: false,
                 copen_selected: 0,
@@ -2677,6 +3278,7 @@ impl WaylandApp {
                     active_text_italic: active_italic,
                     active_text_underline: active_underline,
                     active_text_strikethrough: active_strike,
+                    search_page_matches: &sp_search_matches,
                     use_docked_chrome: true,
                     ..RenderExtras::default()
                 },
@@ -2684,26 +3286,49 @@ impl WaylandApp {
             sp.canvas
                 .render_frame(&mut self.split_right_buf, right_w, phys_h, &sp_state);
 
-            // Stitch left + 2px accent divider + right into Wayland SHM buffer (zero alloc!)
+            // Stitch left + right into Wayland SHM buffer and draw centered `<|>` resize lever!
             let dst_stride = phys_w as usize * 4;
             let l_bytes = left_w as usize * 4;
             let r_bytes = right_w as usize * 4;
-            let ac = self.theme.accent;
-            let div_bgra = [ac[2], ac[1], ac[0], 255];
             for row in 0..phys_h as usize {
                 let d_row = row * dst_stride;
                 canvas_bytes[d_row..d_row + l_bytes]
                     .copy_from_slice(&self.split_left_buf[row * l_bytes..(row + 1) * l_bytes]);
                 canvas_bytes[d_row + l_bytes..d_row + l_bytes + r_bytes]
                     .copy_from_slice(&self.split_right_buf[row * r_bytes..(row + 1) * r_bytes]);
-                if left_w >= 1 {
-                    let div_off = d_row + (left_w as usize - 1) * 4;
-                    canvas_bytes[div_off..div_off + 4].copy_from_slice(&div_bgra);
-                    if div_off + 8 <= canvas_bytes.len() {
-                        canvas_bytes[div_off + 4..div_off + 8].copy_from_slice(&div_bgra);
-                    }
-                }
             }
+            draw_split_divider_bgra(
+                canvas_bytes,
+                phys_w,
+                phys_h,
+                self.height as f32,
+                primary_w as f32,
+                sf,
+                divider_active,
+                &self.theme,
+            );
+            // Draw ONE unified full-width bottom statusline spanning completely from left to right
+            // with zero seam at the split divider!
+            let unified_status_state = if self.split_focus_right {
+                RenderState {
+                    doc: sp_doc,
+                    page_index: sp.page_index,
+                    zoom: sp.zoom,
+                    ..render_state
+                }
+            } else {
+                render_state
+            };
+            draw_statusline_full_width_bgra(
+                canvas_bytes,
+                phys_w,
+                phys_h,
+                self.width as f32,
+                self.height as f32,
+                sf,
+                &self.canvas.font_atlas,
+                &unified_status_state,
+            );
             crate::render::DamageRect::full(phys_w, phys_h)
         } else {
             self.canvas
@@ -2768,45 +3393,86 @@ impl WaylandApp {
                 self.request_redraw(qh);
             }
             AppCommand::Save { force } => {
-                let dest = self.doc.pdf_path.clone();
-                let opts = self.build_export_options(force);
-                match export_shareable_pdf_full(
-                    &mut self.doc,
-                    &dest,
-                    &opts,
-                    Some(&self.canvas.font_atlas),
-                ) {
-                    Ok(_) => {
-                        if let Err(e) = save_sidecar(&self.doc, true) {
-                            self.controller
-                                .set_toast(format!("PDF saved, sidecar error: {e}"));
-                        } else {
-                            self.controller.set_toast("Saved shareable PDF & sidecar");
-                        }
-                    }
-                    Err(e) => self.controller.set_toast(format!("Save blocked: {e}")),
-                }
-                self.request_redraw(qh);
+                self.start_background_save(force, false, qh);
             }
-            AppCommand::Export { path } => {
-                let opts = self.build_export_options(true);
+            AppCommand::Export {
+                path,
+                page_range,
+                clean_copy,
+            } => {
+                let mut opts = self.build_export_options(true);
+                opts.page_range = page_range;
+                opts.clean_copy = clean_copy;
                 match export_shareable_pdf_full(
                     &mut self.doc,
                     &path,
                     &opts,
                     Some(&self.canvas.font_atlas),
                 ) {
-                    Ok(_) => self
-                        .controller
-                        .set_toast(format!("Exported {}", path.display())),
+                    Ok(_) => {
+                        let tag = if clean_copy { " (clean copy)" } else { "" };
+                        self.controller
+                            .set_toast(format!("Exported {}{tag}", path.display()));
+                    }
                     Err(e) => self.controller.set_toast(format!("Export failed: {e}")),
                 }
                 self.request_redraw(qh);
             }
+            AppCommand::JumpToPageY { page_index, y_pt } => {
+                let clamped = page_index.min(self.doc.page_count().saturating_sub(1));
+                self.controller.page_index = clamped;
+                let vp = self.viewport();
+                let mut pan_y = vp.pan_y_for_page(&self.doc, clamped);
+                if let Some(y) = y_pt {
+                    let top_margin = self
+                        .doc
+                        .pages
+                        .get(clamped)
+                        .map(|p| p.margins.top)
+                        .unwrap_or(0.0);
+                    pan_y -= ((y + top_margin) * vp.scale() - 48.0).max(0.0);
+                }
+                self.controller.pan_y = pan_y;
+                self.clamp_pan();
+                self.ensure_scan_window(clamped);
+                self.request_redraw(qh);
+            }
+            AppCommand::OpenExternalUri { uri } => {
+                let lower = uri.to_ascii_lowercase();
+                if lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("mailto:")
+                {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(&uri)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                } else {
+                    self.controller
+                        .set_toast(format!("Blocked non-HTTP/mailto link: {uri}"));
+                }
+                self.request_redraw(qh);
+            }
+            AppCommand::SaveSession => {
+                match self.save_session_state() {
+                    Ok(()) => self
+                        .controller
+                        .set_toast(format!("Saved session ({} tab(s))", self.tabs.len())),
+                    Err(e) => self.controller.set_toast(format!("Session save failed: {e}")),
+                }
+                self.request_redraw(qh);
+            }
             AppCommand::Quit { force } => {
-                if self.doc.dirty && !force {
+                if self.any_tab_dirty() && !force {
                     self.controller
                         .set_toast("Unsaved changes! Use :w, :wq, or :q!");
+                    self.request_redraw(qh);
+                } else if self.in_flight_saves > 0 && !force {
+                    self.pending_exit_after_save = true;
+                    self.controller
+                        .set_toast("Waiting for background save to finish...");
                     self.request_redraw(qh);
                 } else {
                     let _ = save_sidecar(&self.doc, true);
@@ -2814,49 +3480,22 @@ impl WaylandApp {
                 }
             }
             AppCommand::SaveAndQuit => {
-                let dest = self.doc.pdf_path.clone();
-                let opts = self.build_export_options(false);
-                match export_shareable_pdf_full(
-                    &mut self.doc,
-                    &dest,
-                    &opts,
-                    Some(&self.canvas.font_atlas),
-                ) {
-                    Ok(_) => {
-                        let _ = save_sidecar(&self.doc, true);
-                        self.exit = true;
-                    }
-                    Err(e) => {
-                        self.controller.set_toast(format!("Save blocked: {e}"));
-                        self.request_redraw(qh);
-                    }
-                }
+                self.start_background_save(false, true, qh);
             }
             AppCommand::CloseApp {
                 save_pdf,
                 save_sidecar: do_sidecar,
             } => {
                 if save_pdf {
-                    let dest = self.doc.pdf_path.clone();
-                    let opts = self.build_export_options(false);
-                    match export_shareable_pdf_full(
-                        &mut self.doc,
-                        &dest,
-                        &opts,
-                        Some(&self.canvas.font_atlas),
-                    ) {
-                        Ok(_) => {
-                            let _ = save_sidecar(&self.doc, true);
-                            self.exit = true;
-                        }
-                        Err(e) => {
-                            self.controller.set_toast(format!("Save blocked: {e}"));
-                            self.request_redraw(qh);
-                        }
-                    }
+                    self.start_background_save(false, true, qh);
                 } else if do_sidecar {
                     let _ = save_sidecar(&self.doc, true);
-                    self.exit = true;
+                    if self.in_flight_saves > 0 {
+                        self.pending_exit_after_save = true;
+                        self.request_redraw(qh);
+                    } else {
+                        self.exit = true;
+                    }
                 } else {
                     self.exit = true;
                 }
@@ -2910,6 +3549,7 @@ impl WaylandApp {
             }
             AppCommand::CopyToClipboard { text } => {
                 self.set_clipboard_text(text, qh);
+                self.sync_text_input();
                 self.request_redraw(qh);
             }
             AppCommand::RequestPaste => {
@@ -3035,10 +3675,149 @@ impl WaylandApp {
                 }
                 self.request_redraw(qh);
             }
+            AppCommand::CalculateSelectionInk => {
+                let pidx = self.controller.page_index;
+                let selected_ids = self.controller.selected_strokes.clone();
+                let strokes: Vec<_> = self
+                    .doc
+                    .pages
+                    .get(pidx)
+                    .map(|pg| {
+                        pg.strokes
+                            .iter()
+                            .filter(|s| selected_ids.contains(&s.id))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if strokes.is_empty() {
+                    self.controller.set_toast("Select handwritten math ending with '=' first");
+                } else {
+                    match crate::engine::ink_convert::calculate_handwritten_ink_answer(
+                        pidx,
+                        &strokes,
+                        &*self.ocr_backend,
+                    ) {
+                        Ok((field, detected_lhs, answer_latex)) => {
+                            let fid = field.id.clone();
+                            self.doc.execute(UndoAction::AddField {
+                                page_index: pidx,
+                                field,
+                            });
+                            self.controller.clear_all_selections();
+                            self.controller.pen_tool = AppPenTool::Cursor;
+                            self.controller.focused_field = Some(fid);
+                            let preview: String =
+                                format!("{detected_lhs} = {answer_latex}").chars().take(56).collect();
+                            self.controller.set_toast(format!("Calculated: {preview}"));
+                        }
+                        Err(e) => {
+                            self.controller.set_toast(format!("Calculate failed: {e}"));
+                        }
+                    }
+                }
+                self.request_redraw(qh);
+            }
+            AppCommand::CalculateMathField {
+                page_index,
+                field_id,
+            } => {
+                let maybe_old = self
+                    .doc
+                    .pages
+                    .get(page_index)
+                    .and_then(|p| p.find_field(&field_id))
+                    .map(|f| {
+                        (
+                            f.value.clone(),
+                            f.user_modified,
+                            f.rect,
+                            f.field_type,
+                            f.font_hint.clone(),
+                            f.style_spans.clone(),
+                            f.handwritten_source.is_some(),
+                        )
+                    });
+                if let Some((old_val, old_um, old_rect, ftype, old_fh, old_spans, from_ink)) =
+                    maybe_old
+                {
+                    match crate::engine::math_eval::evaluate_field_ending_with_equals(&old_val) {
+                        Ok(new_val) => {
+                            if self.controller.mode == AppMode::Insert {
+                                self.controller.unfocus_text_field(&mut self.doc);
+                                self.sync_text_input();
+                            }
+                            let mut actions = vec![UndoAction::SetFieldValue {
+                                page_index,
+                                field_id: field_id.clone(),
+                                old_value: old_val.clone(),
+                                new_value: new_val.clone(),
+                                old_user_modified: old_um,
+                            }];
+                            // When calculating a handwritten math equation, render the answer in
+                            // our bundled handwritten math font (`Excalifont`)!
+                            if from_ink {
+                                let mut new_fh = old_fh.clone().unwrap_or_else(|| {
+                                    crate::model::FontHint::new(
+                                        crate::model::FontFamilyHint::Sans,
+                                        13.0,
+                                        None,
+                                    )
+                                });
+                                if new_fh.custom_family.is_none() {
+                                    new_fh.custom_family = Some("Excalifont".to_string());
+                                    actions.push(UndoAction::ModifyFieldStyle {
+                                        page_index,
+                                        field_id: field_id.clone(),
+                                        old_font_hint: old_fh,
+                                        new_font_hint: Some(new_fh),
+                                        old_spans: old_spans.clone(),
+                                        new_spans: old_spans,
+                                        old_user_modified: old_um,
+                                    });
+                                }
+                            }
+                            // Widen the math box cleanly if the answer made the equation wider
+                            let extra_chars = new_val
+                                .chars()
+                                .count()
+                                .saturating_sub(old_val.chars().count());
+                            if extra_chars > 0 {
+                                let grow_w = (extra_chars as f32 * 8.5).clamp(24.0, 220.0);
+                                let new_rect = Rect::new(
+                                    old_rect.x,
+                                    old_rect.y,
+                                    (old_rect.w + grow_w).max(old_rect.w),
+                                    old_rect.h,
+                                );
+                                actions.push(UndoAction::ModifyFieldGeometry {
+                                    page_index,
+                                    field_id: field_id.clone(),
+                                    old_rect,
+                                    new_rect,
+                                    old_type: ftype,
+                                    new_type: ftype,
+                                    old_user_modified: old_um,
+                                });
+                            }
+                            self.doc.execute(UndoAction::Batch(actions));
+                            self.controller.focused_field = Some(field_id);
+                            let preview: String = new_val.chars().take(56).collect();
+                            self.controller.set_toast(format!("Calculated: {preview}"));
+                        }
+                        Err(e) => {
+                            self.controller.set_toast(format!("Calculate failed: {e}"));
+                        }
+                    }
+                }
+                self.request_redraw(qh);
+            }
             AppCommand::ToggleSplit { path } => {
                 if self.split_pane.is_some() && path.is_none() {
                     self.split_pane = None;
                     self.split_focus_right = false;
+                    self.split_ratio = 0.5;
+                    self.dragging_split_divider = false;
                     self.split_left_buf.clear();
                     self.split_left_buf.shrink_to_fit();
                     self.split_right_buf.clear();
@@ -3063,7 +3842,7 @@ impl WaylandApp {
                     self.split_pane = Some(SplitPaneState {
                         doc: sp_doc,
                         pdf_engine: sp_eng,
-                        tile_cache: TileCache::new(16 * 1024 * 1024),
+                        tile_cache: TileCache::new(SPLIT_TILE_CACHE_BYTES),
                         canvas: sp_canvas,
                         page_index: self.controller.page_index,
                         zoom: self.controller.zoom,
@@ -3077,6 +3856,8 @@ impl WaylandApp {
                         pan_last: None,
                         left_down: false,
                     });
+                    self.split_ratio = 0.5;
+                    self.dragging_split_divider = false;
                     self.split_focus_right = false;
                     self.controller.set_toast("Opened split-pane view (:unsplit to close)");
                 }
@@ -3096,6 +3877,8 @@ impl WaylandApp {
             AppCommand::CloseSplit => {
                 self.split_pane = None;
                 self.split_focus_right = false;
+                self.split_ratio = 0.5;
+                self.dragging_split_divider = false;
                 self.split_left_buf.clear();
                 self.split_left_buf.shrink_to_fit();
                 self.split_right_buf.clear();
@@ -3136,6 +3919,103 @@ impl WaylandApp {
                     )),
                     Err(e) => self.controller.set_toast(format!("Split failed: {e}")),
                 }
+                self.request_redraw(qh);
+            }
+            AppCommand::RevertFieldToInk {
+                page_index,
+                field_id,
+            } => {
+                let maybe_revert = self
+                    .doc
+                    .pages
+                    .get(page_index)
+                    .and_then(|p| p.find_field(&field_id))
+                    .and_then(|f| {
+                        let src = f.handwritten_source.as_ref()?;
+                        if src.is_empty() {
+                            return None;
+                        }
+                        Some((f.clone(), src.clone()))
+                    });
+                if let Some((removed_field, restored_strokes)) = maybe_revert {
+                    self.controller.unfocus_text_field(&mut self.doc);
+                    self.doc.execute(UndoAction::RevertFieldToInk {
+                        page_index,
+                        removed_field,
+                        restored_strokes,
+                    });
+                    self.controller
+                        .set_toast("Reverted converted box back to handwritten ink");
+                    self.sync_text_input();
+                } else {
+                    self.controller
+                        .set_toast("No handwritten ink snapshot stored for this field");
+                }
+                self.request_redraw(qh);
+            }
+            AppCommand::OpenDocumentTab { path } => {
+                let resolved = if path.is_absolute() {
+                    path
+                } else {
+                    self.doc
+                        .pdf_path
+                        .parent()
+                        .map(|d| d.join(&path))
+                        .unwrap_or(path)
+                };
+                self.open_new_tab(&resolved, qh);
+            }
+            AppCommand::SwitchTabDelta { delta } => {
+                if self.tabs.len() > 1 {
+                    let len = self.tabs.len() as isize;
+                    let target = ((self.active_tab as isize + delta).rem_euclid(len)) as usize;
+                    self.switch_to_tab(target, qh);
+                } else {
+                    self.controller.set_toast("Only 1 open document buffer");
+                    self.request_redraw(qh);
+                }
+            }
+            AppCommand::SwitchTabIndex { index } => {
+                if index < self.tabs.len() {
+                    self.switch_to_tab(index, qh);
+                } else {
+                    self.controller.set_toast(format!(
+                        "Buffer {} not found ({} open)",
+                        index + 1,
+                        self.tabs.len()
+                    ));
+                    self.request_redraw(qh);
+                }
+            }
+            AppCommand::SwitchTabMatch { query } => {
+                let ql = query.to_ascii_lowercase();
+                let tabs_info = self.build_doc_tabs_display();
+                if let Some(found) = tabs_info
+                    .iter()
+                    .find(|t| t.title.to_ascii_lowercase().contains(&ql))
+                {
+                    self.switch_to_tab(found.index, qh);
+                } else {
+                    self.controller
+                        .set_toast(format!("No open buffer matching '{query}'"));
+                    self.request_redraw(qh);
+                }
+            }
+            AppCommand::CloseTab { force } => {
+                self.close_current_tab(force, qh);
+            }
+            AppCommand::ListTabs => {
+                let tabs_info = self.build_doc_tabs_display();
+                let summary: Vec<String> = tabs_info
+                    .iter()
+                    .map(|t| {
+                        let mark = if t.active { "%" } else { " " };
+                        let dirty = if t.dirty { "+" } else { "" };
+                        format!("{}{}:{}{}", t.index + 1, mark, t.title, dirty)
+                    })
+                    .collect();
+                self.controller
+                    .set_toast(format!("Buffers: {}", summary.join("  ")));
                 self.request_redraw(qh);
             }
             AppCommand::SaveSelectionAsStamp { name, icon } => {
@@ -3234,8 +4114,10 @@ impl WaylandApp {
                 self.request_redraw(qh);
             }
             RightBarAction::Snip => {
+                self.controller.unfocus_text_field(&mut self.doc);
                 self.controller.mode = AppMode::Pen;
                 self.controller.set_pen_tool(AppPenTool::Select);
+                self.sync_text_input();
                 self.controller
                     .set_toast("Select / Snip: drag a region on the page");
                 self.request_redraw(qh);
@@ -3352,6 +4234,478 @@ impl WaylandApp {
             self.controller
                 .set_toast("Pinned question right + answer box underneath");
         }
+    }
+
+    /// Inserts a compact (~1/3 page height, full page width, expandable) blank page directly below
+    /// the current page, places the snipped image in the top-left, and puts an editable answer text
+    /// field directly underneath it!
+    fn place_pending_snip_new_page(&mut self) {
+        let Some((page_index, snip_rect, png_bytes, px_w, px_h)) = self.pending_snip_png.clone()
+        else {
+            return;
+        };
+        if let Some((new_page_idx, answer_fid)) = crate::app::vim::place_snip_new_page_with_answer_box(
+            &mut self.doc,
+            page_index,
+            snip_rect,
+            png_bytes,
+            px_w,
+            px_h,
+            self.config.default_margin_guide,
+        ) {
+            self.controller.page_index = new_page_idx;
+            self.controller.pen_tool = AppPenTool::Cursor;
+            self.controller.focused_field = Some(answer_fid);
+            self.controller.mode = AppMode::Insert;
+            self.controller.text_box_normal = false;
+            self.controller.insert_cursor = 0;
+            self.controller.insert_selection_anchor = None;
+            let vp = self.viewport();
+            self.controller.pan_y = vp.pan_y_for_page(&self.doc, new_page_idx);
+            self.clamp_pan();
+            self.controller.set_toast(format!(
+                "Created compact page {} with snip + answer box",
+                new_page_idx + 1
+            ));
+        }
+    }
+
+    fn any_tab_dirty(&self) -> bool {
+        self.doc.dirty || self.tabs.iter().flatten().any(|t| t.doc.dirty)
+    }
+
+    fn build_doc_tabs_display(&self) -> Vec<DocTabDisplay> {
+        let mut out = Vec::with_capacity(self.tabs.len());
+        for (i, slot) in self.tabs.iter().enumerate() {
+            if i == self.active_tab {
+                let title = self
+                    .doc
+                    .pdf_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("untitled.pdf")
+                    .to_string();
+                out.push(DocTabDisplay {
+                    index: i,
+                    title,
+                    active: true,
+                    dirty: self.doc.dirty,
+                });
+            } else if let Some(tab) = slot {
+                let title = tab
+                    .doc
+                    .pdf_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("untitled.pdf")
+                    .to_string();
+                out.push(DocTabDisplay {
+                    index: i,
+                    title,
+                    active: false,
+                    dirty: tab.doc.dirty,
+                });
+            }
+        }
+        out
+    }
+
+    fn update_window_title(&self) {
+        let title = format!(
+            "Covalence — {}",
+            self.doc
+                .pdf_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Document")
+        );
+        self.window.set_title(title);
+    }
+
+    fn spawn_ocr_worker_for_doc(
+        &self,
+        doc: &Document,
+        pdf_engine: &Arc<PdfiumEngine>,
+    ) -> (OcrWorker, String) {
+        let bg_tx_ocr = self.bg_tx.clone();
+        let ocr_worker = OcrWorker::spawn(
+            Arc::clone(pdf_engine) as Arc<dyn PdfEngine>,
+            Arc::clone(&self.ocr_backend) as Arc<dyn OcrBackend>,
+            Some(Arc::new(move || {
+                let _ = bg_tx_ocr.send(BgMessage::OcrReady);
+            })),
+        );
+        let initial_limit = if doc.pages.len() <= 16 {
+            doc.pages.len()
+        } else {
+            6.min(doc.pages.len())
+        };
+        let mut scan_jobs = Vec::new();
+        for (idx, pg) in doc.pages.iter().enumerate().take(initial_limit) {
+            if !pg.scanned {
+                if let PageKind::Original { orig_page_index } = pg.kind {
+                    scan_jobs.push((idx, orig_page_index, pg.base_width, pg.base_height));
+                }
+            }
+        }
+        let all_cached = doc.pages.iter().all(|p| p.scanned);
+        if !scan_jobs.is_empty() {
+            ocr_worker.enqueue_pages(scan_jobs, 0);
+        }
+        let scan_status = if all_cached {
+            let total_f: usize = doc.pages.iter().map(|p| p.active_fields().len()).sum();
+            format!("Cached ({} fields)", total_f)
+        } else {
+            String::new()
+        };
+        (ocr_worker, scan_status)
+    }
+
+    fn switch_to_tab(&mut self, target_idx: usize, qh: &QueueHandle<Self>) {
+        if target_idx == self.active_tab || target_idx >= self.tabs.len() {
+            return;
+        }
+        let Some(target) = self.tabs[target_idx].take() else {
+            return;
+        };
+        self.controller.unfocus_text_field(&mut self.doc);
+        self.controller.clear_all_selections();
+        self.controller.pending_gap_insert_after = None;
+        self.hovered_gap_after = None;
+        self.hovered_link = None;
+        self.controller.pending_snip = None;
+        self.pending_snip_png = None;
+        self.pending_tile_renders.retain(|(is_right, _)| *is_right);
+
+        let cur_doc = std::mem::replace(&mut self.doc, target.doc);
+        let cur_eng = std::mem::replace(&mut self.pdf_engine, target.pdf_engine);
+        let cur_ocr = std::mem::replace(&mut self.ocr_worker, target.ocr_worker);
+        let cur_tc = std::mem::replace(&mut self.tile_cache, target.tile_cache);
+        let cur_outline = std::mem::replace(&mut self.outline, target.outline);
+        let cur_page = std::mem::replace(&mut self.controller.page_index, target.page_index);
+        let cur_zoom = std::mem::replace(&mut self.controller.zoom, target.zoom);
+        let cur_px = std::mem::replace(&mut self.controller.pan_x, target.pan_x);
+        let cur_py = std::mem::replace(&mut self.controller.pan_y, target.pan_y);
+        let cur_ff = std::mem::replace(&mut self.controller.focused_field, target.focused_field);
+        let cur_save = std::mem::replace(&mut self.save_status, target.save_status);
+        let cur_scan = std::mem::replace(&mut self.controller.scan_status, target.scan_status);
+        let cur_marks = std::mem::replace(&mut self.controller.marks, target.marks);
+        let cur_links = std::mem::replace(&mut self.links_loaded_pages, target.links_loaded_pages);
+        let cur_draft = std::mem::replace(&mut self.last_draft_revision, target.last_draft_revision);
+
+        self.tabs[self.active_tab] = Some(ParkedDocumentTab {
+            doc: cur_doc,
+            pdf_engine: cur_eng,
+            ocr_worker: cur_ocr,
+            tile_cache: cur_tc,
+            outline: cur_outline,
+            page_index: cur_page,
+            zoom: cur_zoom,
+            pan_x: cur_px,
+            pan_y: cur_py,
+            focused_field: cur_ff,
+            save_status: cur_save,
+            scan_status: cur_scan,
+            marks: cur_marks,
+            links_loaded_pages: cur_links,
+            last_draft_revision: cur_draft,
+        });
+        self.active_tab = target_idx;
+        self.canvas.clear_document_caches();
+        self.update_window_title();
+        self.sync_text_input();
+        self.request_redraw(qh);
+    }
+
+    fn open_new_tab(&mut self, pdf_path: &Path, qh: &QueueHandle<Self>) {
+        let canon = std::fs::canonicalize(pdf_path).unwrap_or_else(|_| pdf_path.to_path_buf());
+        // If already open in an existing tab, switch straight to it!
+        for (i, slot) in self.tabs.iter().enumerate() {
+            let p = if i == self.active_tab {
+                &self.doc.pdf_path
+            } else if let Some(t) = slot {
+                &t.doc.pdf_path
+            } else {
+                continue;
+            };
+            let pc = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            if pc == canon {
+                self.switch_to_tab(i, qh);
+                self.controller.set_toast(format!(
+                    "Switched to buffer {}",
+                    i + 1
+                ));
+                self.request_redraw(qh);
+                return;
+            }
+        }
+        match open_document(pdf_path, &self.config) {
+            Ok((new_doc, new_eng)) => {
+                let outline: Vec<OutlineDisplayEntry> = new_eng
+                    .outline()
+                    .into_iter()
+                    .map(|e| OutlineDisplayEntry {
+                        title: e.title,
+                        page_index: e.page_index,
+                        depth: e.depth,
+                    })
+                    .collect();
+                let (ocr_worker, scan_status) = self.spawn_ocr_worker_for_doc(&new_doc, &new_eng);
+                let new_idx = self.tabs.len();
+                let init_rev = new_doc.revision;
+                self.tabs.push(Some(ParkedDocumentTab {
+                    doc: new_doc,
+                    pdf_engine: new_eng,
+                    ocr_worker,
+                    tile_cache: TileCache::new(PRIMARY_TILE_CACHE_BYTES),
+                    outline,
+                    page_index: 0,
+                    zoom: 1.0,
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    focused_field: None,
+                    save_status: SaveStatus::Idle,
+                    scan_status,
+                    marks: Vec::new(),
+                    links_loaded_pages: std::collections::HashSet::new(),
+                    last_draft_revision: init_rev,
+                }));
+                self.switch_to_tab(new_idx, qh);
+                self.controller.set_toast(format!(
+                    "Opened buffer {}: {}",
+                    new_idx + 1,
+                    self.doc
+                        .pdf_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("PDF")
+                ));
+                self.request_redraw(qh);
+            }
+            Err(e) => {
+                self.controller.set_toast(format!("Open failed: {e}"));
+                self.request_redraw(qh);
+            }
+        }
+    }
+
+    fn close_current_tab(&mut self, force: bool, qh: &QueueHandle<Self>) {
+        if self.doc.dirty && !force {
+            self.controller
+                .set_toast("Unsaved changes in buffer! Use :w or :bd!");
+            self.request_redraw(qh);
+            return;
+        }
+        let _ = save_sidecar(&self.doc, true);
+        if self.tabs.len() <= 1 {
+            if self.in_flight_saves > 0 && !force {
+                self.pending_exit_after_save = true;
+                self.controller
+                    .set_toast("Waiting for background save to finish...");
+                self.request_redraw(qh);
+            } else {
+                self.exit = true;
+            }
+            return;
+        }
+        let closing = self.active_tab;
+        let next = if closing + 1 < self.tabs.len() {
+            closing + 1
+        } else {
+            closing - 1
+        };
+        self.switch_to_tab(next, qh);
+        self.tabs.remove(closing);
+        if closing < self.active_tab {
+            self.active_tab -= 1;
+        }
+        self.controller.set_toast("Closed document buffer");
+        self.request_redraw(qh);
+    }
+
+    fn request_app_close(&mut self, qh: &QueueHandle<Self>) {
+        // ONLY show the quit/save confirmation prompt if there are actual unsaved changes!
+        if !self.any_tab_dirty() {
+            if self.in_flight_saves > 0 {
+                self.pending_exit_after_save = true;
+                self.controller
+                    .set_toast("Waiting for background save to finish...");
+                self.request_redraw(qh);
+            } else {
+                self.exit = true;
+            }
+            return;
+        }
+        if !self.controller.close_confirm_open {
+            self.controller.close_confirm_open = true;
+            self.controller.close_confirm_selected = 0;
+            self.sync_text_input();
+            self.request_redraw(qh);
+        } else {
+            self.exit = true;
+        }
+    }
+
+    /// Launches non-blocking background PDF + sidecar export so large documents never stutter
+    /// navigation! Shows `"Saving..."` in the bottom-left statusline and transitions to `"Saved"`
+    /// when the background thread completes.
+    fn start_background_save(&mut self, force: bool, exit_when_done: bool, qh: &QueueHandle<Self>) {
+        let dest = self.doc.pdf_path.clone();
+        if self.doc.external_edit_warning && !force && dest == self.doc.pdf_path {
+            self.controller.set_toast(
+                "Save blocked: PDF modified externally! Use :w! to overwrite or :export <new.pdf>",
+            );
+            self.request_redraw(qh);
+            return;
+        }
+        let opts = self.build_export_options(force);
+        let saved_revision = self.doc.revision;
+        let mut snapshot = self.doc.snapshot_for_export();
+        let bg_tx = self.bg_tx.clone();
+        self.save_status = SaveStatus::Saving;
+        self.in_flight_saves += 1;
+        if exit_when_done {
+            self.pending_exit_after_save = true;
+        }
+        thread::spawn(move || {
+            let res = match export_shareable_pdf_full(&mut snapshot, &dest, &opts, None) {
+                Ok(sha) => match save_sidecar(&snapshot, true) {
+                    Ok(()) => Ok(sha),
+                    Err(e) => Err(format!("PDF saved, sidecar error: {e}")),
+                },
+                Err(e) => Err(format!("{e}")),
+            };
+            let _ = bg_tx.send(BgMessage::SaveCompleted {
+                pdf_path: dest,
+                saved_revision,
+                result: res,
+            });
+        });
+        self.request_redraw(qh);
+    }
+
+    fn handle_save_completed(
+        &mut self,
+        pdf_path: PathBuf,
+        saved_revision: u64,
+        result: Result<[u8; 32], String>,
+        qh: &QueueHandle<Self>,
+    ) {
+        self.in_flight_saves = self.in_flight_saves.saturating_sub(1);
+        match result {
+            Ok(sha) => {
+                if self.doc.pdf_path == pdf_path {
+                    self.doc.last_export_sha256 = Some(sha);
+                    self.doc.external_edit_warning = false;
+                    if self.doc.revision == saved_revision {
+                        self.doc.dirty = false;
+                        self.save_status = SaveStatus::Saved;
+                    } else if self.in_flight_saves == 0 {
+                        self.save_status = SaveStatus::Idle;
+                    }
+                } else {
+                    for tab in self.tabs.iter_mut().flatten() {
+                        if tab.doc.pdf_path == pdf_path {
+                            tab.doc.last_export_sha256 = Some(sha);
+                            tab.doc.external_edit_warning = false;
+                            if tab.doc.revision == saved_revision {
+                                tab.doc.dirty = false;
+                                tab.save_status = SaveStatus::Saved;
+                            } else {
+                                tab.save_status = SaveStatus::Idle;
+                            }
+                        }
+                    }
+                }
+                if self.pending_exit_after_save && self.in_flight_saves == 0 {
+                    self.exit = true;
+                    return;
+                }
+            }
+            Err(e) => {
+                self.pending_exit_after_save = false;
+                if self.doc.pdf_path == pdf_path {
+                    self.save_status = SaveStatus::Idle;
+                }
+                self.controller.set_toast(format!("Save blocked: {e}"));
+            }
+        }
+        self.request_redraw(qh);
+    }
+
+    fn ensure_visible_page_links(&mut self, visible: &[usize]) {
+        for &pidx in visible {
+            if self.links_loaded_pages.contains(&pidx) {
+                continue;
+            }
+            self.links_loaded_pages.insert(pidx);
+            if let Some(pg) = self.doc.pages.get_mut(pidx) {
+                if let PageKind::Original { orig_page_index } = pg.kind {
+                    let links = self.pdf_engine.extract_links(orig_page_index);
+                    if !links.is_empty() {
+                        pg.links = links;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Saves lightweight Zstd sidecar drafts for any dirty open tab (zero PDF re-bake, crash-safe!).
+    fn save_dirty_drafts(&mut self) {
+        if self.doc.dirty && self.doc.revision != self.last_draft_revision {
+            if save_sidecar(&self.doc, true).is_ok() {
+                self.last_draft_revision = self.doc.revision;
+            }
+        }
+        for tab in self.tabs.iter_mut().flatten() {
+            if tab.doc.dirty && tab.doc.revision != tab.last_draft_revision {
+                if save_sidecar(&tab.doc, true).is_ok() {
+                    tab.last_draft_revision = tab.doc.revision;
+                }
+            }
+        }
+    }
+
+    /// Persists all open tabs and viewport positions to `session.toml` for crash-safe session restore.
+    fn save_session_state(&self) -> Result<(), String> {
+        let mut st = SessionState {
+            active_tab: self.active_tab,
+            tabs: Vec::with_capacity(self.tabs.len()),
+        };
+        for (i, slot) in self.tabs.iter().enumerate() {
+            if i == self.active_tab {
+                st.tabs.push(SessionTab {
+                    pdf_path: self.doc.pdf_path.clone(),
+                    page_index: self.controller.page_index,
+                    zoom: self.controller.zoom,
+                    pan_x: self.controller.pan_x,
+                    pan_y: self.controller.pan_y,
+                });
+            } else if let Some(t) = slot {
+                st.tabs.push(SessionTab {
+                    pdf_path: t.doc.pdf_path.clone(),
+                    page_index: t.page_index,
+                    zoom: t.zoom,
+                    pan_x: t.pan_x,
+                    pan_y: t.pan_y,
+                });
+            }
+        }
+        st.save_default()
+    }
+
+    fn has_any_popup_open(&self) -> bool {
+        self.controller.settings_open
+            || self.controller.help_open
+            || self.controller.pages_open
+            || self.controller.stamps_open
+            || self.controller.stamp_editor_open
+            || self.controller.toc_open
+            || self.controller.close_confirm_open
+            || self.controller.bookmark_editor_open
+            || self.controller.copen_open
+            || self.font_dropdown_open
+            || self.controller.color_picker_open
     }
 
     fn set_clipboard_png(&mut self, png_bytes: Vec<u8>, qh: &QueueHandle<Self>) {
@@ -3640,6 +4994,57 @@ impl WaylandApp {
 /// Launches the native Wayland GUI window with Wacom tablet input, trackpad pinch-to-zoom,
 /// HiDPI rendering, continuous multi-page scroll, live MCP socket, and background OCR.
 pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
+    run_gui_with_session(&[pdf_path.to_path_buf()], config, false)
+}
+
+/// Launches the native Wayland GUI with one or more PDF documents opened as Waybar-style tabs/buffers.
+pub fn run_gui_many(pdf_paths: &[PathBuf], config: AppConfig) -> Result<(), String> {
+    run_gui_with_session(pdf_paths, config, false)
+}
+
+/// Launches the native Wayland GUI with optional crash-safe session restore (`--restore` or
+/// `config.restore_session = true`), auto-draft sidecar saving, and single-instance tab IPC.
+pub fn run_gui_with_session(
+    cli_pdf_paths: &[PathBuf],
+    config: AppConfig,
+    force_restore: bool,
+) -> Result<(), String> {
+    let saved_session = if force_restore || config.restore_session {
+        SessionState::load_default()
+    } else {
+        None
+    };
+
+    // Build initial ordered tab list: saved session tabs (if restoring) + any newly passed CLI PDFs.
+    let mut initial_entries: Vec<(PathBuf, Option<(usize, f32, f32, f32)>)> = Vec::new();
+    let mut target_active_tab: usize = 0;
+
+    if let Some(sess) = &saved_session {
+        for t in &sess.tabs {
+            initial_entries.push((
+                t.pdf_path.clone(),
+                Some((t.page_index, t.zoom, t.pan_x, t.pan_y)),
+            ));
+        }
+        target_active_tab = sess.active_tab.min(initial_entries.len().saturating_sub(1));
+    }
+    for cli_p in cli_pdf_paths {
+        let canon = std::fs::canonicalize(cli_p).unwrap_or_else(|_| cli_p.clone());
+        if let Some(existing_idx) = initial_entries.iter().position(|(p, _)| {
+            std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon
+        }) {
+            target_active_tab = existing_idx;
+        } else {
+            initial_entries.push((cli_p.clone(), None));
+            target_active_tab = initial_entries.len() - 1;
+        }
+    }
+
+    let (first_path, first_view) = initial_entries
+        .first()
+        .cloned()
+        .ok_or_else(|| "at least one PDF path or saved session is required".to_string())?;
+    let pdf_path = first_path.as_path();
     let (doc, pdf_engine) = open_document(pdf_path, &config)?;
     let mut theme = Theme::load_for_mode(config.theme_mode);
     theme.set_canvas_alpha(config.background_alpha);
@@ -3675,6 +5080,7 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
     let text_input_manager: Option<ZwpTextInputManagerV3> = globals.bind(&qh, 1..=1, ()).ok();
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
     let pointer_gestures: Option<ZwpPointerGesturesV1> = globals.bind(&qh, 1..=3, ()).ok();
+    let cursor_shape_mgr: Option<WpCursorShapeManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
     let fractional_scale_mgr: Option<WpFractionalScaleManagerV1> =
         globals.bind(&qh, 1..=1, ()).ok();
@@ -3741,12 +5147,19 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
                             app.request_redraw(&qh_bg);
                         }
                     }
+                    BgMessage::SaveCompleted {
+                        pdf_path,
+                        saved_revision,
+                        result,
+                    } => {
+                        app.handle_save_completed(pdf_path, saved_revision, result, &qh_bg);
+                    }
                 }
             }
         })
         .map_err(|e| format!("failed to insert bg channel: {e}"))?;
 
-    // Local-only Unix domain socket IPC for live MCP server (zero busy polling!)
+    // Local-only Unix domain socket IPC for live MCP server + single-instance tab routing!
     let sock_path = default_socket_path();
     if let Ok(ipc_server) = IpcServer::bind(&sock_path) {
         let qh_ipc = qh.clone();
@@ -3755,6 +5168,20 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
             move |_readiness, server, app: &mut WaylandApp| {
                 let mut mutated = false;
                 let _ = server.accept_and_handle(|req| {
+                    // Internal single-instance tab forwarding (`covalence other.pdf` -> opens tab!)
+                    if req.tool == "covalence/open_tabs" {
+                        let mut opened = 0usize;
+                        if let Some(arr) = req.args.get("paths").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(p_str) = item.as_str() {
+                                    app.open_new_tab(Path::new(p_str), &qh_ipc);
+                                    opened += 1;
+                                    mutated = true;
+                                }
+                            }
+                        }
+                        return IpcResponse::ok(serde_json::json!({ "opened": opened }));
+                    }
                     let pdf_ref: &dyn PdfEngine = &*app.pdf_engine;
                     let ocr_ref: &dyn OcrBackend = &*app.ocr_backend;
                     let rev_before = app.doc.revision;
@@ -3785,6 +5212,15 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
             },
         );
     }
+
+    // Event-driven 30s crash-safe auto-draft sidecar timer (zero busy polling, zero PDF re-bake!)
+    let _ = loop_handle.insert_source(
+        Timer::from_duration(Duration::from_secs(30)),
+        move |_, _, app: &mut WaylandApp| {
+            app.save_dirty_drafts();
+            TimeoutAction::ToDuration(Duration::from_secs(30))
+        },
+    );
 
     let ocr_backend = Arc::new(HybridOcrBackend::new(
         config.tesseract_lang_string(),
@@ -3852,6 +5288,13 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
         pointer_gestures,
         pinch_gesture: None,
         pinch: PinchState::default(),
+        cursor_shape_mgr,
+        cursor_shape_device: None,
+        pointer_enter_serial: None,
+        os_pointer_hidden: false,
+        os_pointer_col_resize: false,
+        os_pointer_hand: false,
+        last_custom_cursor_shown: false,
         tablet_manager,
         tablet_seats: Vec::new(),
         tablets: Vec::new(),
@@ -3902,7 +5345,7 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
         pdf_engine,
         ocr_backend,
         ocr_worker,
-        tile_cache: TileCache::new(64 * 1024 * 1024),
+        tile_cache: TileCache::new(PRIMARY_TILE_CACHE_BYTES),
         pending_tile_renders: std::collections::HashSet::new(),
         zoom_seq: 0,
         bg_tx,
@@ -3911,9 +5354,67 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
         pending_snip_png: None,
         split_pane: None,
         split_focus_right: false,
+        split_ratio: 0.5,
+        dragging_split_divider: false,
         split_left_buf: Vec::new(),
         split_right_buf: Vec::new(),
+        tabs: vec![None],
+        active_tab: 0,
+        save_status: SaveStatus::Idle,
+        in_flight_saves: 0,
+        pending_exit_after_save: false,
+        hovered_gap_after: None,
+        hovered_link: None,
+        links_loaded_pages: std::collections::HashSet::new(),
+        last_draft_revision: 0,
     };
+
+    if let Some((pg, zm, px, py)) = first_view {
+        app.controller.page_index = pg.min(app.doc.page_count().saturating_sub(1));
+        app.controller.zoom = zm.clamp(0.25, 6.0);
+        app.controller.pan_x = px;
+        app.controller.pan_y = py;
+    }
+    app.last_draft_revision = app.doc.revision;
+
+    // Open any additional restored-session or CLI PDFs as background tabs right away
+    for (extra_path, view_opt) in initial_entries.iter().skip(1) {
+        if let Ok((extra_doc, extra_eng)) = open_document(extra_path, &app.config) {
+            let extra_outline: Vec<OutlineDisplayEntry> = extra_eng
+                .outline()
+                .into_iter()
+                .map(|e| OutlineDisplayEntry {
+                    title: e.title,
+                    page_index: e.page_index,
+                    depth: e.depth,
+                })
+                .collect();
+            let (extra_ocr, extra_scan) = app.spawn_ocr_worker_for_doc(&extra_doc, &extra_eng);
+            let (pg, zm, px, py) = view_opt.unwrap_or((0, 1.0, 0.0, 0.0));
+            let pg = pg.min(extra_doc.page_count().saturating_sub(1));
+            let init_rev = extra_doc.revision;
+            app.tabs.push(Some(ParkedDocumentTab {
+                doc: extra_doc,
+                pdf_engine: extra_eng,
+                ocr_worker: extra_ocr,
+                tile_cache: TileCache::new(PRIMARY_TILE_CACHE_BYTES),
+                outline: extra_outline,
+                page_index: pg,
+                zoom: zm.clamp(0.25, 6.0),
+                pan_x: px,
+                pan_y: py,
+                focused_field: None,
+                save_status: SaveStatus::Idle,
+                scan_status: extra_scan,
+                marks: Vec::new(),
+                links_loaded_pages: std::collections::HashSet::new(),
+                last_draft_revision: init_rev,
+            }));
+        }
+    }
+    if target_active_tab > 0 && target_active_tab < app.tabs.len() {
+        app.switch_to_tab(target_active_tab, &qh);
+    }
 
     // Bind tablet, IME (`zwp_text_input_v3`), and clipboard (`wl_data_device`) for existing seats
     let existing_seats: Vec<wl_seat::WlSeat> = app.seat_state.seats().collect();
@@ -3925,6 +5426,11 @@ pub fn run_gui(pdf_path: &Path, config: AppConfig) -> Result<(), String> {
         event_loop
             .dispatch(None, &mut app)
             .map_err(|e| format!("event loop error: {e}"))?;
+    }
+
+    // Persist session state on clean exit whenever `restore_session` is enabled
+    if app.config.restore_session || force_restore {
+        let _ = app.save_session_state();
     }
 
     Ok(())
@@ -4070,14 +5576,7 @@ impl OutputHandler for WaylandApp {
 
 impl WindowHandler for WaylandApp {
     fn request_close(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &Window) {
-        if !self.controller.close_confirm_open {
-            self.controller.close_confirm_open = true;
-            self.controller.close_confirm_selected = 0;
-            self.sync_text_input();
-            self.request_redraw(qh);
-        } else {
-            self.exit = true;
-        }
+        self.request_app_close(qh);
     }
 
     fn configure(
@@ -4145,6 +5644,9 @@ impl SeatHandler for WaylandApp {
                 if let Some(gestures) = &self.pointer_gestures {
                     self.pinch_gesture = Some(gestures.get_pinch_gesture(&ptr, qh, ()));
                 }
+                if let Some(csm) = &self.cursor_shape_mgr {
+                    self.cursor_shape_device = Some(csm.get_pointer(&ptr, qh, ()));
+                }
                 self.pointer = Some(ptr);
             }
         }
@@ -4166,6 +5668,12 @@ impl SeatHandler for WaylandApp {
             if let Some(pinch) = self.pinch_gesture.take() {
                 pinch.destroy();
             }
+            if let Some(dev) = self.cursor_shape_device.take() {
+                dev.destroy();
+            }
+            self.pointer_enter_serial = None;
+            self.os_pointer_hidden = false;
+            self.os_pointer_col_resize = false;
             if let Some(ptr) = self.pointer.take() {
                 ptr.release();
             }
@@ -4268,11 +5776,16 @@ impl PointerHandler for WaylandApp {
             }
 
             match ev.kind {
-                PointerEventKind::Enter { .. } => {
-                    // OS mouse cursor is NEVER hidden (only Wacom stylus proximity hides system cursor).
+                PointerEventKind::Enter { serial, .. } => {
                     let _ = pointer;
+                    self.pointer_enter_serial = Some(serial);
+                    // Force a clean initial sync so OS cursor is hidden iff custom cursor is shown.
+                    self.os_pointer_hidden = !self.wants_custom_pointer_cursor(screen_pt);
+                    self.sync_os_pointer_cursor(screen_pt);
+                    need_redraw = true;
                 }
                 PointerEventKind::Motion { .. } => {
+                    self.sync_os_pointer_cursor(screen_pt);
                     if self.handle_active_ui_drag_motion(screen_pt, qh) {
                         continue;
                     }
@@ -4294,6 +5807,23 @@ impl PointerHandler for WaylandApp {
                             self.controller.page_index = active_page;
                             self.ensure_scan_window(active_page);
                         }
+                        need_redraw = true;
+                        continue;
+                    }
+                    // Screen-space locked margin drag (supports expanding TOP edge upward even when page_index > 0!)
+                    if self.pointer_left_down && self.controller.is_dragging_margin() {
+                        if self.controller.update_margin_drag_screen(&mut self.doc, screen_pt) {
+                            need_redraw = true;
+                        }
+                        continue;
+                    }
+                    // Ignore canvas drawing/erasing when dragging underneath the Left Rail, Right Inspector, or Statusline.
+                    if self.pointer_left_down
+                        && self.point_in_chrome_bars(screen_pt)
+                        && (self.controller.active_stroke.is_some()
+                            || self.controller.is_erasing()
+                            || self.controller.draft_shape_start.is_some())
+                    {
                         need_redraw = true;
                         continue;
                     }
@@ -4327,21 +5857,60 @@ impl PointerHandler for WaylandApp {
                         self.modifiers,
                     );
                     if !self.pointer_left_down {
-                        // Only redraw on idle hover if hovering UI chrome (tooltips/buttons)
-                        // or if controller hover state (field/margin handle) actually changed!
-                        let in_ui = screen_pt.x <= 52.0
-                            || screen_pt.y >= (self.height as f32 - STATUSLINE_HEIGHT)
-                            || self
-                                .right_inspector_panel_bounds()
-                                .is_some_and(|r| r.inflate(20.0).contains_point(screen_pt))
-                            || self.font_dropdown_open
-                            || self.controller.color_picker_open
-                            || (!self.controller.search_hits.is_empty() && screen_pt.y <= 52.0)
-                            || self.active_quick_actions().is_some();
-                        if in_ui || self.last_hover_in_ui {
+                        // Track inter-page gap hover (only when no modal/popup or chrome bar is under cursor)
+                        let new_gap_hover = if !self.has_any_popup_open()
+                            && !self.point_in_chrome_bars(screen_pt)
+                            && !self.is_pointer_over_ui(screen_pt)
+                            && !in_right
+                        {
+                            self.viewport().hit_test_page_gap(&self.doc, screen_pt)
+                        } else {
+                            None
+                        };
+                        if new_gap_hover != self.hovered_gap_after {
+                            self.hovered_gap_after = new_gap_hover;
+                            need_redraw = true;
+                        }
+                        // Track interactive PDF hyperlink hover in Cursor / Normal modes
+                        let can_hover_link = !self.has_any_popup_open()
+                            && !self.point_in_chrome_bars(screen_pt)
+                            && !self.is_pointer_over_ui(screen_pt)
+                            && !in_right
+                            && matches!(
+                                (self.controller.mode, self.controller.effective_pen_tool()),
+                                (AppMode::Normal, _)
+                                    | (AppMode::Navigate, _)
+                                    | (AppMode::Pen, AppPenTool::Cursor)
+                            );
+                        let new_link_hover = if can_hover_link {
+                            self.doc.pages.get(hit_page).and_then(|pg| {
+                                pg.links
+                                    .iter()
+                                    .position(|l| l.rect.inflate(1.5).contains_point(page_pt))
+                                    .map(|li| (hit_page, li))
+                            })
+                        } else {
+                            None
+                        };
+                        if new_link_hover != self.hovered_link {
+                            self.hovered_link = new_link_hover;
+                            self.sync_os_pointer_cursor(screen_pt);
+                            need_redraw = true;
+                        }
+                        // High-FPS cursor tracking whenever showing a custom cursor, ghost text box,
+                        // armed stamp, or hovering interactive UI chrome!
+                        let in_ui = self.is_pointer_over_ui(screen_pt);
+                        let custom_cursor = self.wants_custom_pointer_cursor(screen_pt);
+                        let cursor_preview = custom_cursor
+                            || self.last_custom_cursor_shown
+                            || self.controller.hint_mode
+                            || self.controller.pen_tool == AppPenTool::TextField
+                            || self.controller.active_stamp.is_some();
+                        if in_ui || self.last_hover_in_ui || cursor_preview {
                             need_redraw = true;
                         }
                         self.last_hover_in_ui = in_ui;
+                        self.last_custom_cursor_shown = custom_cursor;
                     }
                     if matches!(cmd, AppCommand::Redraw) {
                         need_redraw = true;
@@ -4364,6 +5933,8 @@ impl PointerHandler for WaylandApp {
                     }
                     // Middle mouse button (0x112) grabs camera/pan on whichever pane the cursor is over!
                     if button == 0x112 {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
                         if in_right {
                             self.handle_right_split_press(screen_pt, 0.7, 0.0, 0.0, false, true, qh);
                         } else {
@@ -4381,15 +5952,93 @@ impl PointerHandler for WaylandApp {
                         }
                         // Route to right split pane if cursor is on the right half!
                         if in_right {
+                            self.controller.unfocus_text_field(&mut self.doc);
+                            self.sync_text_input();
                             self.handle_right_split_press(
                                 screen_pt, 0.7, 0.0, 0.0, false, false, qh,
                             );
                             continue;
                         }
                         self.split_focus_right = false;
+                        // Screen-space margin edge hit-test FIRST so dragging `MarginEdge::Top` upward
+                        // on any page `> 0` locks onto that exact page instead of colliding with the page above!
+                        if !self.has_any_popup_open() && !self.point_in_chrome_bars(screen_pt) {
+                            if let Some((m_page, m_edge)) =
+                                self.viewport()
+                                    .hit_test_margin_edge_screen(&self.doc, screen_pt, 20.0)
+                            {
+                                if self.controller.begin_margin_drag_screen(
+                                    &mut self.doc,
+                                    &self.config,
+                                    m_page,
+                                    m_edge,
+                                    screen_pt,
+                                ) {
+                                    self.pointer_left_down = true;
+                                    self.sync_text_input();
+                                    need_redraw = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        // Click in the center band of an inter-page gap -> arm Vim note-page insertion!
+                        if !self.has_any_popup_open()
+                            && !self.point_in_chrome_bars(screen_pt)
+                        {
+                            if let Some(after_idx) =
+                                self.viewport().hit_test_page_gap(&self.doc, screen_pt)
+                            {
+                                self.controller.unfocus_text_field(&mut self.doc);
+                                self.controller.clear_all_selections();
+                                self.controller.pending_gap_insert_after = Some(after_idx);
+                                self.controller.set_toast(
+                                    "Type to insert a new note page here (Esc to cancel)",
+                                );
+                                self.sync_text_input();
+                                need_redraw = true;
+                                continue;
+                            }
+                        }
+                        if self.controller.pending_gap_insert_after.is_some() {
+                            self.controller.pending_gap_insert_after = None;
+                            self.sync_text_input();
+                            need_redraw = true;
+                        }
+                        // Interactive PDF hyperlink click (in Cursor / Normal / Navigate mode when not clicking a text field!)
+                        if !self.has_any_popup_open()
+                            && !self.point_in_chrome_bars(screen_pt)
+                            && matches!(
+                                (self.controller.mode, self.controller.effective_pen_tool()),
+                                (AppMode::Normal, _)
+                                    | (AppMode::Navigate, _)
+                                    | (AppMode::Pen, AppPenTool::Cursor)
+                            )
+                        {
+                            let over_field = self.doc.pages.get(hit_page).is_some_and(|pg| {
+                                pg.active_fields()
+                                    .iter()
+                                    .any(|f| f.rect.contains_point(page_pt))
+                            });
+                            if !over_field {
+                                if let Some(target) = self
+                                    .doc
+                                    .pages
+                                    .get(hit_page)
+                                    .and_then(|pg| pg.link_at(page_pt))
+                                    .map(|l| l.target.clone())
+                                {
+                                    self.controller.unfocus_text_field(&mut self.doc);
+                                    let lcmd = self.controller.activate_pdf_link(&self.doc, &target);
+                                    self.apply_command(lcmd, qh);
+                                    continue;
+                                }
+                            }
+                        }
                         if self.controller.mode == AppMode::Pen
                             && self.controller.effective_pen_tool() == AppPenTool::Pan
                         {
+                            self.controller.unfocus_text_field(&mut self.doc);
+                            self.sync_text_input();
                             self.pointer_pan_last = Some(screen_pt);
                             self.controller.pan_grab_active = true;
                             need_redraw = true;
@@ -4642,6 +6291,10 @@ impl PointerHandler for WaylandApp {
                     self.controller.hover_page_pos = None;
                     self.controller.hover_screen_pos = None;
                     self.last_hover_in_ui = false;
+                    self.last_custom_cursor_shown = false;
+                    self.pointer_enter_serial = None;
+                    self.os_pointer_hidden = false;
+                    self.os_pointer_col_resize = false;
                     if let Some(sp) = self.split_pane.as_mut() {
                         sp.hover_screen_pos = None;
                         sp.hover_page_pos = None;
@@ -5136,6 +6789,14 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandApp {
                             state.stylus.tilt_y,
                             qh,
                         );
+                    } else if state.stylus.tip_down
+                        && state.point_in_chrome_bars(screen_pt)
+                        && (state.controller.active_stroke.is_some()
+                            || state.controller.is_erasing()
+                            || state.controller.draft_shape_start.is_some())
+                    {
+                        // Do nothing when stylus drags under Left Rail, Right Inspector, or Statusline.
+                        state.request_redraw(qh);
                     } else {
                         if state.modifiers.ctrl && state.controller.active_stroke.is_some() {
                             state.controller.shape_snap_active = true;
@@ -5263,6 +6924,31 @@ impl Dispatch<ZwpTabletPadDialV2, ()> for WaylandApp {
         _: &mut Self,
         _: &ZwpTabletPadDialV2,
         _: <ZwpTabletPadDialV2 as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+// Wayland Cursor Shape (`wp_cursor_shape_v1`) for hiding/restoring native OS pointer cursor
+impl Dispatch<WpCursorShapeManagerV1, ()> for WaylandApp {
+    fn event(
+        _: &mut Self,
+        _: &WpCursorShapeManagerV1,
+        _: <WpCursorShapeManagerV1 as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpCursorShapeDeviceV1, ()> for WaylandApp {
+    fn event(
+        _: &mut Self,
+        _: &WpCursorShapeDeviceV1,
+        _: <WpCursorShapeDeviceV1 as wayland_client::Proxy>::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,

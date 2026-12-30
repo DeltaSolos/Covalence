@@ -183,6 +183,31 @@ impl LowerBuf {
     }
 }
 
+/// Fast offline dictionary membership check using the cached Hunspell `CompactDict`.
+/// Returns `Some(true)` if valid, `Some(false)` if unknown, or `None` if no dictionary is installed.
+pub fn lookup_dictionary_word(word: &str, lang: CheckLanguage) -> Option<bool> {
+    let dict = load_hunspell_dict_cached(lang)?;
+    if word.is_empty() {
+        return Some(false);
+    }
+    if dict.contains(word) {
+        return Some(true);
+    }
+    let mut lower = LowerBuf::new();
+    lower.set(word);
+    if dict.contains(lower.as_str()) {
+        return Some(true);
+    }
+    let mut chars = lower.as_str().chars();
+    if let Some(first) = chars.next() {
+        let titled: String = first.to_uppercase().chain(chars).collect();
+        if dict.contains(&titled) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Checks `text` for grammar and common spelling issues in `lang` completely offline with
 /// sub-millisecond latency (auto-loads system Hunspell `.dic` lazily if available on disk).
 pub fn check_text(text: &str, lang: CheckLanguage) -> Vec<GrammarIssue> {
@@ -677,11 +702,14 @@ fn load_hunspell_dict_cached(lang: CheckLanguage) -> Option<&'static CompactDict
 }
 
 fn load_hunspell_dict_disk(lang: CheckLanguage) -> Option<CompactDict> {
-    let mut dirs: Vec<PathBuf> = vec![
-        PathBuf::from("/usr/share/hunspell"),
-        PathBuf::from("/usr/share/myspell/dicts"),
-        PathBuf::from("/run/current-system/sw/share/hunspell"),
-    ];
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(extra) = std::env::var("COVALENCE_HUNSPELL_DIRS") {
+        for p in extra.split(':') {
+            if !p.is_empty() {
+                dirs.push(PathBuf::from(p));
+            }
+        }
+    }
     if let Ok(dicpath) = std::env::var("DICPATH") {
         for p in dicpath.split(':') {
             if !p.is_empty() {
@@ -689,35 +717,45 @@ fn load_hunspell_dict_disk(lang: CheckLanguage) -> Option<CompactDict> {
             }
         }
     }
+    dirs.push(PathBuf::from("/usr/share/hunspell"));
+    dirs.push(PathBuf::from("/usr/share/myspell/dicts"));
+    dirs.push(PathBuf::from("/run/current-system/sw/share/hunspell"));
+
     for dir in dirs {
         for name in lang.hunspell_names() {
             let p = dir.join(name);
-            if let Ok(raw) = fs::read_to_string(&p) {
-                let mut words: Vec<&str> = Vec::with_capacity(65536);
-                for line in raw.lines().skip(1) {
-                    let word = line.split('/').next().unwrap_or("").trim();
-                    if !word.is_empty() {
-                        words.push(word);
-                    }
+            let Ok(bytes) = fs::read(&p) else {
+                continue;
+            };
+            // Support both UTF-8 (`en_US.dic`) and ISO-8859-1 / Latin-1 (`de_DE.dic` from LibreOffice!)
+            let raw = match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(e) => e.into_bytes().into_iter().map(|b| b as char).collect(),
+            };
+            let mut words: Vec<&str> = Vec::with_capacity(65536);
+            for line in raw.lines().skip(1) {
+                let word = line.split('/').next().unwrap_or("").trim();
+                if !word.is_empty() {
+                    words.push(word);
                 }
-                if words.is_empty() {
-                    continue;
-                }
-                words.sort_unstable();
-                words.dedup();
-                let total_bytes: usize = words.iter().map(|w| w.len()).sum();
-                if total_bytes > u32::MAX as usize {
-                    continue;
-                }
-                let mut buf = Vec::with_capacity(total_bytes);
-                let mut offsets = Vec::with_capacity(words.len() + 1);
-                offsets.push(0u32);
-                for w in words {
-                    buf.extend_from_slice(w.as_bytes());
-                    offsets.push(buf.len() as u32);
-                }
-                return Some(CompactDict { buf, offsets });
             }
+            if words.is_empty() {
+                continue;
+            }
+            words.sort_unstable();
+            words.dedup();
+            let total_bytes: usize = words.iter().map(|w| w.len()).sum();
+            if total_bytes > u32::MAX as usize {
+                continue;
+            }
+            let mut buf = Vec::with_capacity(total_bytes);
+            let mut offsets = Vec::with_capacity(words.len() + 1);
+            offsets.push(0u32);
+            for w in words {
+                buf.extend_from_slice(w.as_bytes());
+                offsets.push(buf.len() as u32);
+            }
+            return Some(CompactDict { buf, offsets });
         }
     }
     None

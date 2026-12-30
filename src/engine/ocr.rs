@@ -350,9 +350,12 @@ impl OcrBackend for HybridOcrBackend {
             }
         }
 
-        // Stage 4: Extract detected embedded images/figures (with captions) & filter fields inside figures
+        // Stage 4: Extract detected embedded images/figures (with captions) & Rnote infinite-canvas regions
+        let rnote_sheet_union = digital.and_then(|dig| detect_rnote_sheet_bounds(dig, page_w, page_h));
         let detected_images = digital
-            .map(|dig| extract_detected_images(page_index, page_w, page_h, dig, &words))
+            .map(|dig| {
+                extract_detected_images(page_index, page_w, page_h, rnote_sheet_union, dig, &words)
+            })
             .unwrap_or_default();
 
         // Word-aware precision filtering & trimming (eliminates underlined headings,
@@ -360,6 +363,13 @@ impl OcrBackend for HybridOcrBackend {
         // and false-positive lines/boxes inside embedded photos/diagrams)
         let mut filtered =
             filter_and_refine_candidates(candidates, &words, &detected_images, page_w, page_h);
+
+        // Stage 4a: Unify Rnote infinite-canvas regions (right & bottom background grid areas outside
+        // embedded sheets) into coherent single writable DrawingMathBox fields (never fragmented
+        // micro-cells or empty!).
+        if let Some(sheet_union) = rnote_sheet_union {
+            unify_rnote_infinite_canvas(page_index, page_w, page_h, sheet_union, &mut filtered);
+        }
 
         // Stage 4b: High-precision blank-after-colon inference (e.g., `Name:      Date:      `)
         let inferred =
@@ -813,6 +823,12 @@ fn extract_digital_path_fields(
         }
     }
 
+    // 1b. Direct Vector Karopapier Row-Stack Detection!
+    // In Word/LibreOffice/Rnote Chemistry & Math worksheets, squared writing boxes are often
+    // encoded as vertical stacks of contiguous multi-cell row paths (e.g. `419 x 14pt`, `segs=205`).
+    // We finalize their bottom row right after `h_merged` is built so the final bottom grid row
+    // (whose bottom border is a thin horizontal rule) is included at 100% full height!
+
     // 2. Inspect path bounding boxes for standalone checkboxes, stroked boxes, shaded boxes, and fallback lines
     for path in &dig.paths {
         let r = path.rect;
@@ -896,6 +912,10 @@ fn extract_digital_path_fields(
     let mut v_merged = merge_vertical_lines(&v_lines);
     v_merged.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
 
+    // 1b. Direct Vector Karopapier Row-Stack Detection (extending to bottom border rule if present!)
+    let karo_stacks = extract_karopapier_row_stacks(page_index, dig, &h_merged, &v_merged);
+    box_fields.extend(karo_stacks);
+
     // 3. Detect EVERY individual table cell (and small 4-line checkboxes!) from intersecting H & V grid lines
     let grid_cands = detect_table_cells_from_lines(
         page_index,
@@ -934,7 +954,7 @@ fn extract_digital_path_fields(
 
     // 4. Standalone horizontal underlines (not part of any box or table grid) -> SingleLineText
     for hl in &h_merged {
-        if hl.w < 30.0 {
+        if hl.w < 16.0 {
             continue;
         }
         let v_lo = v_merged.partition_point(|vl| vl.x < hl.x - 5.0);
@@ -965,6 +985,121 @@ fn extract_digital_path_fields(
         });
     }
 
+    out
+}
+
+/// Detects vertical stacks of vector Karopapier grid rows (e.g., contiguous `W x 11..18pt`
+/// multi-cell paths with `segment_count >= 75`) and emits each stack as one full-width
+/// `DrawingMathBox`, extending by one row height when the final row's bottom rule/ticks sit
+/// right below the last multi-cell path.
+fn extract_karopapier_row_stacks(
+    page_index: usize,
+    dig: &DigitalPageObjects,
+    h_merged: &[Rect],
+    v_merged: &[Rect],
+) -> Vec<FieldCandidate> {
+    let mut rows: Vec<Rect> = dig
+        .paths
+        .iter()
+        .filter(|p| {
+            p.segment_count >= 75
+                && p.rect.w >= 110.0
+                && (8.0..=22.0).contains(&p.rect.h)
+        })
+        .map(|p| p.rect)
+        .collect();
+    if rows.len() < 2 {
+        return Vec::new();
+    }
+    rows.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+
+    // Bucket rows sharing nearly identical (x, w) within 4pt
+    let mut groups: Vec<Vec<Rect>> = Vec::new();
+    for r in rows {
+        if let Some(g) = groups.iter_mut().find(|g| {
+            let ref_r = g[0];
+            (ref_r.x - r.x).abs() <= 4.0 && (ref_r.w - r.w).abs() <= 4.0
+        }) {
+            g.push(r);
+        } else {
+            groups.push(vec![r]);
+        }
+    }
+
+    let extend_last_row = |mut run_rect: Rect, row_h: f32| -> Rect {
+        let expect_bot = run_rect.bottom() + row_h;
+        // Check if a horizontal border rule sits at `expect_bot` OR multiple vertical grid ticks
+        // extend down from `run_rect.bottom()` to `expect_bot`!
+        let has_bot_rule = h_merged.iter().any(|hl| {
+            (hl.y - expect_bot).abs() <= 3.5
+                && hl.x <= run_rect.x + 12.0
+                && hl.right() >= run_rect.right() - 12.0
+        });
+        let has_bot_ticks = if has_bot_rule {
+            true
+        } else {
+            let tick_cnt = v_merged
+                .iter()
+                .filter(|vl| {
+                    vl.x >= run_rect.x - 4.0
+                        && vl.x <= run_rect.right() + 4.0
+                        && vl.y <= run_rect.bottom() + 3.0
+                        && vl.bottom() >= expect_bot - 3.5
+                })
+                .count();
+            tick_cnt >= 3
+        };
+        if has_bot_ticks {
+            run_rect.h += row_h;
+        }
+        run_rect
+    };
+
+    let mut out = Vec::new();
+    for mut g in groups {
+        if g.len() < 2 {
+            continue;
+        }
+        g.sort_by(|a, b| a.y.total_cmp(&b.y));
+        let row_h = g[0].h;
+        let mut run_rect = g[0];
+        let mut run_count = 1usize;
+        for r in &g[1..] {
+            if r.y <= run_rect.bottom() + 4.0 && (r.h - row_h).abs() <= 3.5 {
+                run_rect = run_rect.union(r);
+                run_count += 1;
+            } else {
+                if run_count >= 2 && run_rect.h >= 24.0 {
+                    let full_r = extend_last_row(run_rect, row_h);
+                    out.push(FieldCandidate {
+                        field: FillableField::new(
+                            page_index,
+                            full_r,
+                            FieldType::DrawingMathBox,
+                            FieldSource::DetectedDigital,
+                        ),
+                        origin: CandidateOrigin::PathBox,
+                        table_row: None,
+                    });
+                }
+                run_rect = *r;
+                run_count = 1;
+            }
+        }
+        if run_count >= 2 && run_rect.h >= 24.0 {
+            let full_r = extend_last_row(run_rect, row_h);
+            out.push(FieldCandidate {
+                field: FillableField::new(
+                    page_index,
+                    full_r,
+                    FieldType::DrawingMathBox,
+                    FieldSource::DetectedDigital,
+                ),
+                origin: CandidateOrigin::PathBox,
+                table_row: None,
+            });
+        }
+    }
     out
 }
 
@@ -1345,14 +1480,14 @@ fn collapse_karopapier_grids_raw(source: FieldSource, cells: &mut Vec<RawCell>) 
     for gid in 1..=max_gid {
         let ws = &mut group_ws[gid];
         let hs = &mut group_hs[gid];
-        if ws.len() >= 16 {
+        if ws.len() >= 10 {
             let mid = ws.len() / 2;
             let (_, &mut med_w, _) = ws.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
             let (_, &mut med_h, _) = hs.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
             // Collapse either classic uniform Karopapier (<= 38x24pt) OR scanned/broken Karopapier
             // where vertical lines drop out leaving many ultra-short <= 15pt rows!
             let is_karopapier = (med_w <= 38.0 && med_h <= 24.0)
-                || (ws.len() >= 20 && med_h <= 15.0 && med_w <= 110.0);
+                || (ws.len() >= 16 && med_h <= 15.5 && med_w <= 115.0);
             if is_karopapier {
                 if let Some(b) = group_bbox[gid] {
                     collapsed[gid] = true;
@@ -1366,13 +1501,30 @@ fn collapse_karopapier_grids_raw(source: FieldSource, cells: &mut Vec<RawCell>) 
         return;
     }
 
+    // Stitch horizontally split Karopapier fragments caused by 1-2 dropped thin grid columns
+    // (same Y-span within 8pt, horizontal gap <= 42pt)!
+    collapse_bboxes.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+    let mut stitched: Vec<Rect> = Vec::with_capacity(collapse_bboxes.len());
+    for b in collapse_bboxes {
+        if let Some(existing) = stitched.iter_mut().find(|e| {
+            (e.y - b.y).abs() <= 8.0
+                && (e.bottom() - b.bottom()).abs() <= 8.0
+                && b.x <= e.right() + 42.0
+                && b.right() >= e.x - 42.0
+        }) {
+            *existing = existing.union(&b);
+        } else {
+            stitched.push(b);
+        }
+    }
+
     cells.retain(|c| !c.table_row.is_some_and(|(g, _)| g <= max_gid && collapsed[g]));
     let origin = if source == FieldSource::DetectedOcr {
         CandidateOrigin::CvBox
     } else {
         CandidateOrigin::PathBox
     };
-    for bbox in collapse_bboxes {
+    for bbox in stitched {
         cells.push(RawCell {
             rect: bbox,
             ftype: FieldType::DrawingMathBox,
@@ -1555,7 +1707,7 @@ fn run_leptonica_tesseract(
         if !raw.h_lines.is_null() && raw.h_line_count > 0 {
             for b in std::slice::from_raw_parts(raw.h_lines, raw.h_line_count as usize) {
                 let r = to_rect(b);
-                if r.w >= 26.0 && r.h <= 6.5 {
+                if r.w >= 16.0 && r.h <= 6.5 {
                     h_raw.push(Rect::new(r.x, r.y + r.h * 0.5, r.w, 1.0));
                 }
             }
@@ -1581,17 +1733,17 @@ fn run_leptonica_tesseract(
         fields.extend(table_cells);
 
         for hl in &h_lines {
-            if hl.w < 30.0 {
+            if hl.w < 16.0 {
                 continue;
             }
             if has_table {
-                let v_lo = v_lines.partition_point(|vl| vl.x < hl.x - 5.0);
+                let v_lo = v_lines.partition_point(|vl| vl.x < hl.x - 10.0);
                 let mut part_of_grid = false;
                 for vl in &v_lines[v_lo..] {
-                    if vl.x > hl.right() + 5.0 {
+                    if vl.x > hl.right() + 10.0 {
                         break;
                     }
-                    if hl.y >= vl.y - 5.0 && hl.y <= vl.bottom() + 5.0 {
+                    if hl.y >= vl.y - 10.0 && hl.y <= vl.bottom() + 10.0 {
                         part_of_grid = true;
                         break;
                     }
@@ -1616,16 +1768,16 @@ fn run_leptonica_tesseract(
         if !raw.dotted_lines.is_null() && raw.dotted_line_count > 0 {
             for b in std::slice::from_raw_parts(raw.dotted_lines, raw.dotted_line_count as usize) {
                 let r = to_rect(b);
-                if r.w >= 30.0 {
-                    let h = 18.0_f32;
+                if r.w >= 20.0 {
+                    let h = 16.0_f32;
                     fields.push(FieldCandidate {
                         field: FillableField::new(
                             page_index,
-                            Rect::new(r.x, (r.y - h + 2.0).max(0.0), r.w, h),
+                            Rect::new(r.x, (r.bottom() - h + 2.0).max(0.0), r.w, h),
                             FieldType::SingleLineText,
                             FieldSource::DetectedOcr,
                         ),
-                        origin: CandidateOrigin::CvLine,
+                        origin: CandidateOrigin::TextBlankRun,
                         table_row: None,
                     });
                 }
@@ -1692,12 +1844,105 @@ fn run_leptonica_tesseract(
     (words, fields)
 }
 
+/// Detects Rnote-exported PDF pages where original A4/Letter sheets are embedded as large
+/// white filled sheet rectangles (`w >= 320pt, h >= 400pt`) inside an expanded infinite-canvas
+/// page (`page_w` and/or `page_h` significantly larger than the embedded sheet union).
+fn detect_rnote_sheet_bounds(
+    dig: &DigitalPageObjects,
+    page_w: f32,
+    page_h: f32,
+) -> Option<Rect> {
+    let mut sheet_union: Option<Rect> = None;
+    for p in &dig.paths {
+        if p.has_fill
+            && !p.has_stroke
+            && !p.is_light_fill
+            && p.segment_count <= 6
+            && p.rect.w >= 320.0
+            && p.rect.h >= 400.0
+            && (p.rect.w < page_w * 0.85 || p.rect.h < page_h * 0.85)
+        {
+            let clamped = Rect::from_ltrb(
+                p.rect.x.clamp(0.0, page_w),
+                p.rect.y.clamp(0.0, page_h),
+                p.rect.right().clamp(0.0, page_w),
+                p.rect.bottom().clamp(0.0, page_h),
+            );
+            if clamped.w >= 260.0 && clamped.h >= 80.0 {
+                sheet_union = Some(match sheet_union {
+                    Some(u) => u.union(&clamped),
+                    None => clamped,
+                });
+            }
+        }
+    }
+    let su = sheet_union?;
+    if (page_w - su.right()) >= 140.0 || (page_h - su.bottom()) >= 140.0 {
+        Some(su)
+    } else {
+        None
+    }
+}
+
+/// Scans Rnote's right-side and/or bottom infinite-canvas workspace as ONE unified writable
+/// `DrawingMathBox` per region instead of fragmented micro-cells or empty space.
+fn unify_rnote_infinite_canvas(
+    page_index: usize,
+    page_w: f32,
+    page_h: f32,
+    sheet_union: Rect,
+    filtered: &mut Vec<FieldCandidate>,
+) {
+    let pad = 8.0_f32;
+    let mut canvas_regions: Vec<Rect> = Vec::new();
+
+    // Right-side infinite canvas spanning full page height
+    let right_x0 = (sheet_union.right() + pad).min(page_w);
+    if page_w - right_x0 >= 140.0 && page_h - pad * 2.0 >= 140.0 {
+        canvas_regions.push(Rect::from_ltrb(right_x0, pad, page_w - pad, page_h - pad));
+    }
+
+    // Bottom infinite canvas directly beneath the last embedded sheet (left side)
+    let bot_y0 = (sheet_union.bottom() + pad).min(page_h);
+    let left_x1 = (sheet_union.right() - pad).max(pad);
+    if page_h - bot_y0 >= 140.0 && left_x1 - pad >= 140.0 {
+        canvas_regions.push(Rect::from_ltrb(pad, bot_y0, left_x1, page_h - pad));
+    }
+
+    if canvas_regions.is_empty() {
+        return;
+    }
+
+    // Strip tiny fragmented grid cells / stray specks inside the infinite-canvas workspace
+    filtered.retain(|c| {
+        !canvas_regions
+            .iter()
+            .any(|cr| c.field.rect.containment_in(cr) > 0.50)
+    });
+
+    for cr in canvas_regions {
+        let mut f = FillableField::new(
+            page_index,
+            cr,
+            FieldType::DrawingMathBox,
+            FieldSource::DetectedDigital,
+        );
+        f.label = Some("Canvas".to_string());
+        filtered.push(FieldCandidate {
+            field: f,
+            origin: CandidateOrigin::PathBox,
+            table_row: None,
+        });
+    }
+}
+
 /// Extracts deduplicated embedded images/figures from PDFium image objects and attaches nearby
 /// figure captions (e.g., `"Abb. 1:"`, `"Figure 2:"`, or adjacent descriptive lines).
 fn extract_detected_images(
     page_index: usize,
     page_w: f32,
     page_h: f32,
+    rnote_sheet_union: Option<Rect>,
     dig: &DigitalPageObjects,
     words: &[OcrWord],
 ) -> Vec<DetectedImage> {
@@ -1762,7 +2007,16 @@ fn extract_detected_images(
     raw.into_iter()
         .enumerate()
         .map(|(idx, (rect, pw, ph))| {
-            let is_full_page_scan = (rect.w * rect.h) >= page_area * 0.70;
+            let ref_area = if let Some(su) = rnote_sheet_union {
+                if rect.containment_in(&su) > 0.70 {
+                    (su.w * su.h.min(820.0)).max(1.0)
+                } else {
+                    page_area
+                }
+            } else {
+                page_area
+            };
+            let is_full_page_scan = (rect.w * rect.h) >= ref_area * 0.60;
             let caption = if is_full_page_scan {
                 None
             } else {
@@ -1906,6 +2160,37 @@ fn filter_and_refine_candidates(
         }
     }
 
+    // Pre-collect inline horizontal line candidates so boxes that contain multiple inline
+    // fill-in-the-blank underlines (like a Chemistry "Merke:" green box with `Kw = ___ = ___`)
+    // are recognized as structured text-with-blanks rather than one giant empty drawing box!
+    let inline_line_rects: Vec<Rect> = candidates
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.origin,
+                CandidateOrigin::PathLine | CandidateOrigin::CvLine | CandidateOrigin::TextBlankRun
+            ) && c.field.field_type == FieldType::SingleLineText
+                && c.field.rect.w >= 14.0
+                && c.field.rect.w <= 220.0
+        })
+        .map(|c| c.field.rect)
+        .collect();
+
+    // Pre-collect vector Karopapier stacks (`DrawingMathBox` from `PathBox`) so partial CV
+    // right-margin stubs inside an already-annotated vector Karopapier box are suppressed!
+    let vector_karo_rects: Vec<Rect> = candidates
+        .iter()
+        .filter(|c| {
+            c.origin == CandidateOrigin::PathBox
+                && c.field.field_type == FieldType::DrawingMathBox
+                && c.field.rect.w >= 110.0
+        })
+        .map(|c| c.field.rect)
+        .collect();
+
+    // Track rejected multi-line / inline-blank shaded boxes so their inner shaded row strips
+    // (like `Merke:` row inside a green card) are rejected cleanly too!
+    let mut rejected_shaded_containers: Vec<Rect> = Vec::new();
     let mut out = Vec::with_capacity(candidates.len());
     let mut word_buf: Vec<&OcrWord> = Vec::with_capacity(16);
     let mut below_buf: Vec<&OcrWord> = Vec::with_capacity(16);
@@ -1976,52 +2261,69 @@ fn filter_and_refine_candidates(
                 let r = cand.field.rect;
                 let line_y = r.bottom() - 2.0;
 
-                // Reject short stray CV horizontal specks (< 58pt) unless preceded by a `Label:` on the left
-                if cand.origin == CandidateOrigin::CvLine && r.w < 58.0 {
+                // Reject short horizontal specks (< 30pt for PathLine, < 52pt for CvLine) UNLESS
+                // they sit cleanly inline beside printed text on the same baseline (e.g. `[H3O+] ___ [OH-]`
+                // or `Kw = ____` or `einen ____ dar`)!
+                let short_thresh = if cand.origin == CandidateOrigin::CvLine {
+                    52.0
+                } else {
+                    30.0
+                };
+                if r.w < short_thresh {
                     let lo = y_words.partition_point(|w| w.rect.y < line_y - 10.0 - max_wh);
-                    let mut has_colon_lbl = false;
+                    let mut has_left_inline = false;
+                    let mut has_right_inline = false;
+                    let mut has_colon_eq = false;
                     for w in &y_words[lo..] {
                         if w.rect.y > line_y + 10.0 {
                             break;
                         }
-                        if (w.rect.bottom() - line_y).abs() <= 10.0
-                            && w.rect.right() <= r.x + 6.0
-                            && r.x - w.rect.right() <= 45.0
-                            && (w.text.ends_with(':') || w.text.ends_with('='))
-                        {
-                            has_colon_lbl = true;
-                            break;
+                        // Strictly baseline-aligned (rejects mid-height chemical arrows `⇌`, `→`, dashes!)
+                        let on_baseline =
+                            line_y >= w.rect.bottom() - 3.0 && line_y <= w.rect.bottom() + 4.0;
+                        if !on_baseline {
+                            continue;
+                        }
+                        if w.rect.right() <= r.x + 6.0 && r.x - w.rect.right() <= 26.0 {
+                            has_left_inline = true;
+                            if w.text.ends_with(':') || w.text.ends_with('=') {
+                                has_colon_eq = true;
+                            }
+                        }
+                        if w.rect.x >= r.right() - 6.0 && w.rect.x - r.right() <= 26.0 {
+                            has_right_inline = true;
                         }
                     }
-                    if !has_colon_lbl {
+                    if !(has_colon_eq || (has_left_inline && has_right_inline)) {
                         continue;
                     }
                 }
 
-                // Reject full-width decorative header/footer divider rules
-                let is_header_footer_band = line_y < page_h * 0.11 || line_y > page_h * 0.89;
-                if is_header_footer_band && r.w > page_w * 0.78 {
+                // Reject full-width decorative header/footer divider rules (e.g. LaTeX fancyhdr rules)
+                let is_header_footer_band = line_y < page_h * 0.11 || line_y > page_h * 0.88;
+                if is_header_footer_band && r.w > page_w * 0.65 {
                     let lo = y_words.partition_point(|w| w.rect.y < line_y - 8.0 - max_wh);
-                    let mut has_left_label = false;
+                    let mut has_left_form_label = false;
                     for w in &y_words[lo..] {
                         if w.rect.y > line_y + 8.0 {
                             break;
                         }
                         if (w.rect.bottom() - line_y).abs() <= 8.0
                             && w.rect.right() <= r.x + 4.0
-                            && r.x - w.rect.right() <= 80.0
+                            && r.x - w.rect.right() <= 60.0
+                            && (w.text.ends_with(':') || w.text.ends_with('='))
                         {
-                            has_left_label = true;
+                            has_left_form_label = true;
                             break;
                         }
                     }
-                    if !has_left_label {
+                    if !has_left_form_label {
                         continue;
                     }
                 }
 
                 // Check words sitting directly on top of the underline
-                let band = Rect::new(r.x, (line_y - 14.0).max(0.0), r.w, 15.0);
+                let band = Rect::new(r.x, (line_y - 16.0).max(0.0), r.w, 17.0);
                 words_overlapping_band_into(&y_words, max_wh, band, &mut word_buf);
                 if !word_buf.is_empty() {
                     let cov = horizontal_coverage(r.x, r.right(), &word_buf);
@@ -2105,9 +2407,9 @@ fn filter_and_refine_candidates(
                 } else if r.h >= 36.0
                     && (text_bottom - r.y) <= r.h * 0.40
                     && bottom_blank >= 20.0
-                    && (is_prompt_prefix || char_len <= 18)
+                    && is_prompt_prefix
                 {
-                    // Tall form-grid cell with tiny top-left caption + clear writable area below
+                    // Tall form-grid cell with tiny top-left `Prompt:` caption + clear writable area below
                     let new_y = text_bottom + 3.0;
                     cand.field.rect.y = new_y;
                     cand.field.rect.h = (r.bottom() - new_y).max(14.0);
@@ -2123,18 +2425,29 @@ fn filter_and_refine_candidates(
 
             CandidateOrigin::PathBox | CandidateOrigin::CvBox | CandidateOrigin::ShadedBox => {
                 let r = cand.field.rect;
-                words_in_rect_into(&y_words, max_wh, r, 2.0, &mut word_buf);
-                if word_buf.is_empty() {
-                    out.push(cand);
+                // Suppress partial CV Karopapier stubs sitting inside a larger full-width vector
+                // Karopapier box (e.g. unwritten right margin when left side already has handwriting!)
+                if cand.origin == CandidateOrigin::CvBox
+                    && vector_karo_rects.iter().any(|kr| {
+                        r.w < kr.w * 0.70 && r.containment_in(kr) > 0.65
+                    })
+                {
                     continue;
                 }
-
-                // Shaded borderless boxes containing significant printed text are banners/headers/callouts
-                if cand.origin == CandidateOrigin::ShadedBox {
-                    let cov = horizontal_coverage(r.x, r.right(), &word_buf);
-                    if cov > 0.22 || word_buf.len() >= 2 {
+                words_in_rect_into(&y_words, max_wh, r, 2.0, &mut word_buf);
+                if word_buf.is_empty() {
+                    // Reject empty outer boxes that actually enclose >= 2 distinct inline blank
+                    // lines (e.g. a shaded fill-in-the-blank card), so the inner blanks survive!
+                    let inner_blanks = inline_line_rects
+                        .iter()
+                        .filter(|lr| lr.containment_in(&r) > 0.75)
+                        .count();
+                    if inner_blanks >= 2 && cand.origin == CandidateOrigin::ShadedBox {
+                        rejected_shaded_containers.push(r);
                         continue;
                     }
+                    out.push(cand);
+                    continue;
                 }
 
                 // Count distinct text rows inside the box
@@ -2152,15 +2465,36 @@ fn filter_and_refine_candidates(
                     .fold(r.x, f32::max);
                 let cov = horizontal_coverage(r.x, r.right(), &word_buf);
 
-                // Box filled with a paragraph / multi-line instructions -> reject callout box!
-                if rows.len() >= 2 && (text_bottom - r.y) > r.h * 0.35 {
-                    continue;
-                }
-                if rows.len() >= 3 {
+                // If a box contains >= 2 inline fill-in-the-blank lines AND printed text (like a
+                // Chemistry "Merke:" green box with `Kw = ___ = ___`), reject the outer box so
+                // every individual inline blank inside it is detected cleanly!
+                let inner_blanks = inline_line_rects
+                    .iter()
+                    .filter(|lr| lr.containment_in(&r) > 0.75)
+                    .count();
+                if inner_blanks >= 2 {
+                    if cand.origin == CandidateOrigin::ShadedBox {
+                        rejected_shaded_containers.push(r);
+                    }
                     continue;
                 }
 
-                // Tall box with a 1-line prompt at the top (e.g. "Show your work:") + large blank area below
+                // Box filled with a paragraph / multi-line instructions -> reject callout box!
+                if rows.len() >= 2 && (text_bottom - r.y) > r.h * 0.28 {
+                    if cand.origin == CandidateOrigin::ShadedBox {
+                        rejected_shaded_containers.push(r);
+                    }
+                    continue;
+                }
+                if rows.len() >= 3 {
+                    if cand.origin == CandidateOrigin::ShadedBox {
+                        rejected_shaded_containers.push(r);
+                    }
+                    continue;
+                }
+
+                // Tall box (including green/tinted definition boxes!) with a 1-line prompt at the
+                // top (e.g. "Definition von Autoprotolyse:" or "Show your work:") + large blank area below
                 if rows.len() == 1 && (r.bottom() - text_bottom) >= 36.0 {
                     let new_y = text_bottom + 4.0;
                     cand.field.rect.y = new_y;
@@ -2170,6 +2504,12 @@ fn filter_and_refine_candidates(
                         cand.field.rect,
                         cand.field.field_type,
                     );
+                    out.push(cand);
+                } else if cand.origin == CandidateOrigin::ShadedBox {
+                    // Single-row shaded banner/header strip with printed text (e.g. `Merke:`, `Hinweis:`) -> reject!
+                    if cov > 0.22 || !word_buf.is_empty() {
+                        continue;
+                    }
                     out.push(cand);
                 } else if rows.len() == 1 && cov < 0.42 && (r.right() - text_right) >= 40.0 {
                     // Single-row box with left prefix label + blank right half
@@ -2190,6 +2530,16 @@ fn filter_and_refine_candidates(
                 out.push(cand);
             }
         }
+    }
+
+    // Remove inner shaded sub-row strips that sit inside a rejected shaded text/blank card
+    if !rejected_shaded_containers.is_empty() {
+        out.retain(|c| {
+            !(c.origin == CandidateOrigin::ShadedBox
+                && rejected_shaded_containers
+                    .iter()
+                    .any(|outer| c.field.rect.containment_in(outer) > 0.80))
+        });
     }
 
     out

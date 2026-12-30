@@ -7,8 +7,8 @@ use crate::app::stamps::{StampIcon, StampTemplate};
 use crate::engine::grammar::CheckLanguage;
 use crate::model::{
     recognize_or_smooth, Document, FieldId, FieldSource, FieldType, FillableField,
-    MarginExpansion, McpPolicy, PageGuide, Point, ProposalKind, RecognizedDrawing, Rect, Shape,
-    SideCanvasSide, Stroke, StrokePoint, StrokeTool, UndoAction,
+    MarginExpansion, McpPolicy, PageGuide, PageState, Point, ProposalKind, RecognizedDrawing, Rect,
+    Shape, SideCanvasSide, Stroke, StrokePoint, StrokeTool, UndoAction,
 };
 use crate::model::shape::QuickShapeTool;
 
@@ -155,12 +155,24 @@ pub enum AppCommand {
     None,
     Redraw,
     Save { force: bool },
-    Export { path: PathBuf },
+    Export {
+        path: PathBuf,
+        page_range: Option<Vec<usize>>,
+        clean_copy: bool,
+    },
     Quit { force: bool },
     SaveAndQuit,
     CloseApp { save_pdf: bool, save_sidecar: bool },
     TriggerRescan { page_index: Option<usize> },
     PageChanged { page_index: usize },
+    JumpToPageY {
+        page_index: usize,
+        y_pt: Option<f32>,
+    },
+    OpenExternalUri {
+        uri: String,
+    },
+    SaveSession,
     PanChanged,
     FitPageWidth,
     RunAsk { pages: Vec<usize>, prompt: String },
@@ -171,9 +183,18 @@ pub enum AppCommand {
     RevertToOriginal,
     CaptureSnip { page_index: usize, rect: Rect },
     ConvertSelectionInk { as_math: bool },
+    CalculateSelectionInk,
+    RevertFieldToInk { page_index: usize, field_id: FieldId },
+    CalculateMathField { page_index: usize, field_id: FieldId },
     ToggleSplit { path: Option<PathBuf> },
     SwitchSplitPane,
     CloseSplit,
+    OpenDocumentTab { path: PathBuf },
+    SwitchTabDelta { delta: isize },
+    SwitchTabIndex { index: usize },
+    SwitchTabMatch { query: String },
+    CloseTab { force: bool },
+    ListTabs,
     MergePdf { path: PathBuf },
     SplitPdf { pages: Vec<usize>, dest: PathBuf },
     SaveSelectionAsStamp { name: String, icon: StampIcon },
@@ -195,7 +216,11 @@ pub struct TextSelection {
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub page_index: usize,
+    /// Union bounding box of this match (used for scrolling into view).
     pub rect: Rect,
+    /// Exact character-level sub-rect(s) covering ONLY the matched characters
+    /// (single sub-word rect for `"p"` inside `"part"`, or per-line rects for wrapped phrases).
+    pub rects: Vec<Rect>,
     pub field_id: Option<FieldId>,
     pub snippet: String,
 }
@@ -254,6 +279,21 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         name: "expand",
         args: "[side] <pt>",
         description: "Expand current page margins (top|right|bottom|left|all)",
+    },
+    CommandSpec {
+        name: "export",
+        args: "[pages] [--clean] <out.pdf>",
+        description: "Export PDF (optional 1-5,8 page range & --clean unannotated copy)",
+    },
+    CommandSpec {
+        name: "mksession",
+        args: "",
+        description: "Save open tabs & viewport positions for session restore",
+    },
+    CommandSpec {
+        name: "s/old/new/g",
+        args: "",
+        description: "Substitute in focused text box (:s/a/b/g or :%s/a/b/gi)",
     },
     CommandSpec {
         name: "expand-all",
@@ -381,6 +421,41 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Close split-pane side-by-side view",
     },
     CommandSpec {
+        name: "e",
+        args: "<file.pdf>",
+        description: "Open another PDF in a new Waybar-style tab",
+    },
+    CommandSpec {
+        name: "tabnew",
+        args: "<file.pdf>",
+        description: "Open a PDF in a new document tab",
+    },
+    CommandSpec {
+        name: "bn",
+        args: "",
+        description: "Switch to next open document buffer/tab (gt / Ctrl+Tab)",
+    },
+    CommandSpec {
+        name: "bp",
+        args: "",
+        description: "Switch to previous open document buffer/tab (gT / Ctrl+Shift+Tab)",
+    },
+    CommandSpec {
+        name: "b",
+        args: "<n|name>",
+        description: "Jump to open document buffer by number or name",
+    },
+    CommandSpec {
+        name: "bd",
+        args: "",
+        description: "Close current document buffer/tab (:bd! to force)",
+    },
+    CommandSpec {
+        name: "ls",
+        args: "",
+        description: "List all open document buffers/tabs",
+    },
+    CommandSpec {
         name: "stamps",
         args: "",
         description: "Open Reusable Stamps & Signatures picker",
@@ -411,6 +486,73 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Reset entire document back to original untouched PDF",
     },
 ];
+
+/// Saved viewport position in the Vim Jump List (`Ctrl+O` back / `Ctrl+I` forward).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JumpEntry {
+    pub page_index: usize,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub zoom: f32,
+}
+
+/// Recorded repeatable Text-Box Normal edit for Vim `.` (dot-repeat).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastTextEdit {
+    LineOp {
+        op: char,
+        count: usize,
+        inserted: String,
+    },
+    MotionOp {
+        op: char,
+        motion: KeyInput,
+        count: usize,
+        inserted: String,
+    },
+    TextObjectOp {
+        op: char,
+        around: bool,
+        obj: char,
+        inserted: String,
+    },
+    CharFindOp {
+        op: char,
+        kind: char,
+        target: char,
+        count: usize,
+        inserted: String,
+    },
+    DeleteToEol {
+        change: bool,
+        inserted: String,
+    },
+    DeleteChar {
+        count: usize,
+        backward: bool,
+        change: bool,
+        inserted: String,
+    },
+    ReplaceChar {
+        count: usize,
+        ch: char,
+    },
+    ToggleCase {
+        count: usize,
+    },
+    JoinLines {
+        count: usize,
+    },
+    InsertText {
+        entry: char,
+        inserted: String,
+    },
+    Paste {
+        before: bool,
+        count: usize,
+        text: String,
+    },
+}
 
 pub struct AppController {
     pub mode: AppMode,
@@ -565,12 +707,14 @@ pub struct AppController {
     drag_move_total: Point,
     eraser_session_active: bool,
 
-    // Margin drag handle state
-    dragging_margin: Option<(MarginEdge, MarginExpansion, Point)>,
+    // Margin drag handle state: `(locked_page_index, edge, orig_margins, start_pt, is_screen_space)`
+    dragging_margin: Option<(usize, MarginEdge, MarginExpansion, Point, bool)>,
+    /// Inter-page click-to-insert note page state (`Some(after_page_idx)` when waiting for first typed char).
+    pub pending_gap_insert_after: Option<usize>,
 
-    // Focused text-field move & bottom-right corner resize drag state
+    // Focused text-field move & corner resize drag state (top-left or bottom-right)
     dragging_field_move: Option<(FieldId, Rect, Point)>,
-    dragging_field_resize: Option<(FieldId, Rect, FieldType, Point)>,
+    dragging_field_resize: Option<(FieldId, Rect, FieldType, bool, Point)>,
 
     // Hover state
     pub hover_page_index: usize,
@@ -582,6 +726,21 @@ pub struct AppController {
     pub pan_grab_active: bool,
     /// True if `Ctrl` was held when starting or finishing the current Pen stroke (triggers shape recognition).
     pub shape_snap_active: bool,
+    /// True when in Text-Box Normal mode (inside a focused text box, distinct from Document Normal mode).
+    pub text_box_normal: bool,
+    text_op: Option<char>,
+    text_op_count: Option<usize>,
+    text_motion_chord: Option<char>,
+    last_char_find: Option<(char, char)>,
+    pending_paste_before: bool,
+    pending_paste_count: usize,
+    /// Last repeatable edit in Text-Box Normal mode (replayed by `.`).
+    pub last_text_edit: Option<LastTextEdit>,
+    /// Active Insert/Change edit being recorded so pressing `Esc` captures typed text for `.`.
+    recording_text_edit: Option<(LastTextEdit, usize, String)>,
+    /// Vim Jump List (`Ctrl+O` backward / `Ctrl+I` forward).
+    pub jump_list: Vec<JumpEntry>,
+    pub jump_cursor: usize,
 }
 
 impl AppController {
@@ -648,7 +807,7 @@ impl AppController {
             right_panel_width: 228.0,
             right_panel_popped_out: false,
             right_panel_float_size: (248.0, 560.0),
-            right_section_weights: [0.10, 0.22, 0.08, 0.12, 0.13, 0.17, 0.18],
+            right_section_weights: [0.10, 0.26, 0.08, 0.12, 0.12, 0.16, 0.16],
             pages_scroll: 0,
             default_font_family: config.default_font_family.clone(),
             default_font_size_pt: config.default_font_size_pt.clamp(6.0, 72.0),
@@ -698,6 +857,7 @@ impl AppController {
             drag_move_total: Point::new(0.0, 0.0),
             eraser_session_active: false,
             dragging_margin: None,
+            pending_gap_insert_after: None,
             dragging_field_move: None,
             dragging_field_resize: None,
             hover_page_index: 0,
@@ -707,6 +867,129 @@ impl AppController {
             stylus_eraser_active: false,
             pan_grab_active: false,
             shape_snap_active: false,
+            text_box_normal: false,
+            text_op: None,
+            text_op_count: None,
+            text_motion_chord: None,
+            last_char_find: None,
+            pending_paste_before: false,
+            pending_paste_count: 1,
+            last_text_edit: None,
+            recording_text_edit: None,
+            jump_list: Vec::new(),
+            jump_cursor: 0,
+        }
+    }
+
+    /// Pushes the current `(page_index, pan_x, pan_y, zoom)` onto the Vim Jump List (`Ctrl+O`/`Ctrl+I`).
+    pub fn push_jump(&mut self) {
+        let entry = JumpEntry {
+            page_index: self.page_index,
+            pan_x: self.pan_x,
+            pan_y: self.pan_y,
+            zoom: self.zoom,
+        };
+        if self.jump_cursor < self.jump_list.len() {
+            self.jump_list.truncate(self.jump_cursor);
+        }
+        if let Some(last) = self.jump_list.last() {
+            if last.page_index == entry.page_index && (last.pan_y - entry.pan_y).abs() < 24.0 {
+                self.jump_cursor = self.jump_list.len();
+                return;
+            }
+        }
+        self.jump_list.push(entry);
+        if self.jump_list.len() > 64 {
+            let excess = self.jump_list.len() - 64;
+            self.jump_list.drain(0..excess);
+        }
+        self.jump_cursor = self.jump_list.len();
+    }
+
+    /// Vim `Ctrl+O`: jumps backward in the Jump List. Returns `true` if a jump occurred.
+    pub fn jump_back(&mut self, doc: &Document) -> bool {
+        if self.jump_cursor == 0 || self.jump_list.is_empty() {
+            return false;
+        }
+        let cur = JumpEntry {
+            page_index: self.page_index,
+            pan_x: self.pan_x,
+            pan_y: self.pan_y,
+            zoom: self.zoom,
+        };
+        if self.jump_cursor == self.jump_list.len() {
+            // Remember current spot so `Ctrl+I` can return here!
+            let same_as_tail = self.jump_list.last().is_some_and(|l| {
+                l.page_index == cur.page_index && (l.pan_y - cur.pan_y).abs() < 24.0
+            });
+            if !same_as_tail {
+                self.jump_list.push(cur);
+            }
+        }
+        self.jump_cursor = self.jump_cursor.saturating_sub(1);
+        if let Some(&target) = self.jump_list.get(self.jump_cursor) {
+            let max_p = doc.page_count().saturating_sub(1);
+            self.page_index = target.page_index.min(max_p);
+            self.pan_x = target.pan_x;
+            self.pan_y = target.pan_y;
+            self.zoom = target.zoom.clamp(0.25, 6.0);
+            self.set_toast(format!("Jump back -> page {}", self.page_index + 1));
+            return true;
+        }
+        false
+    }
+
+    /// Vim `Ctrl+I`: jumps forward in the Jump List. Returns `true` if a jump occurred.
+    pub fn jump_forward(&mut self, doc: &Document) -> bool {
+        if self.jump_cursor + 1 >= self.jump_list.len() {
+            return false;
+        }
+        self.jump_cursor += 1;
+        if let Some(&target) = self.jump_list.get(self.jump_cursor) {
+            let max_p = doc.page_count().saturating_sub(1);
+            self.page_index = target.page_index.min(max_p);
+            self.pan_x = target.pan_x;
+            self.pan_y = target.pan_y;
+            self.zoom = target.zoom.clamp(0.25, 6.0);
+            self.set_toast(format!("Jump forward -> page {}", self.page_index + 1));
+            return true;
+        }
+        false
+    }
+
+    /// Navigates to an interactive PDF link target, recording the current spot in the Jump List.
+    pub fn activate_pdf_link(
+        &mut self,
+        doc: &Document,
+        target: &crate::model::PdfLinkTarget,
+    ) -> AppCommand {
+        match target {
+            crate::model::PdfLinkTarget::InternalPage { page_index, y_pt } => {
+                // Map original PDF page index -> current document page index (accounting for inserted pages!)
+                let doc_page_idx = doc
+                    .pages
+                    .iter()
+                    .position(|p| {
+                        matches!(
+                            p.kind,
+                            crate::model::PageKind::Original { orig_page_index }
+                            if orig_page_index == *page_index
+                        )
+                    })
+                    .unwrap_or((*page_index).min(doc.page_count().saturating_sub(1)));
+                self.push_jump();
+                self.page_index = doc_page_idx;
+                self.focused_field = None;
+                self.set_toast(format!("Link -> page {}", doc_page_idx + 1));
+                AppCommand::JumpToPageY {
+                    page_index: doc_page_idx,
+                    y_pt: *y_pt,
+                }
+            }
+            crate::model::PdfLinkTarget::ExternalUri(uri) => {
+                self.set_toast(format!("Opening {uri}"));
+                AppCommand::OpenExternalUri { uri: uri.clone() }
+            }
         }
     }
 
@@ -871,20 +1154,23 @@ impl AppController {
             return false;
         };
         let mut deleted = false;
-        if let Some(f) = doc
-            .pages
-            .get_mut(self.page_index)
-            .and_then(|p| p.find_field_mut(fid))
-        {
-            let (b0, lo_c) = char_to_byte_and_clamped(&f.value, lo);
-            let (b1, hi_c) = char_to_byte_and_clamped(&f.value, hi);
-            if lo_c < hi_c && b0 < b1 {
-                f.value.drain(b0..b1);
-                f.user_modified = true;
-                self.insert_cursor = lo_c;
+        if let Some(page) = doc.pages.get_mut(self.page_index) {
+            if let Some(f) = page.find_field_mut(fid) {
+                let (b0, lo_c) = char_to_byte_and_clamped(&f.value, lo);
+                let (b1, hi_c) = char_to_byte_and_clamped(&f.value, hi);
+                if lo_c < hi_c && b0 < b1 {
+                    f.value.drain(b0..b1);
+                    f.user_modified = true;
+                    self.insert_cursor = lo_c;
+                    deleted = true;
+                }
+            }
+            if deleted {
+                if page.is_dynamic_note {
+                    page.sync_dynamic_note_layout();
+                }
                 doc.dirty = true;
                 doc.bump_revision();
-                deleted = true;
             }
         }
         self.insert_selection_anchor = None;
@@ -1083,11 +1369,139 @@ impl AppController {
 
     pub fn active_margin_drag(&self) -> Option<(usize, MarginEdge)> {
         self.dragging_margin
-            .map(|(edge, _, _)| (self.page_index, edge))
+            .map(|(pidx, edge, _, _, _)| (pidx, edge))
+    }
+
+    /// Returns true while dragging a page margin edge.
+    pub fn is_dragging_margin(&self) -> bool {
+        self.dragging_margin.is_some()
+    }
+
+    /// Starts a screen-space margin edge drag locked to `page_index` so dragging upward across
+    /// a page above NEVER loses its page lock or feedback-loops!
+    pub fn begin_margin_drag_screen(
+        &mut self,
+        doc: &mut Document,
+        config: &AppConfig,
+        page_index: usize,
+        edge: MarginEdge,
+        screen_pt: Point,
+    ) -> bool {
+        self.unfocus_text_field(doc);
+        self.pending_gap_insert_after = None;
+        if let Some(pg) = doc.pages.get_mut(page_index) {
+            if pg.margins == MarginExpansion::ZERO && pg.margin_guide == PageGuide::Blank {
+                pg.margin_guide = config.default_margin_guide;
+            }
+            self.page_index = page_index;
+            self.dragging_margin = Some((page_index, edge, pg.margins, screen_pt, true));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a screen-space margin edge drag using pure screen-pixel deltas (`delta / zoom`),
+    /// compensating `pan_y` when expanding `Top` so the page content stays rock-steady while the
+    /// top margin grows cleanly upward!
+    pub fn update_margin_drag_screen(&mut self, doc: &mut Document, screen_pt: Point) -> bool {
+        let Some((pidx, edge, orig_m, start_screen, true)) = self.dragging_margin else {
+            return false;
+        };
+        let z = self.zoom.max(0.25);
+        let dx_pt = (screen_pt.x - start_screen.x) / z;
+        let dy_pt = (screen_pt.y - start_screen.y) / z;
+        let mut m = orig_m;
+        match edge {
+            MarginEdge::Left => m.left = (orig_m.left - dx_pt).max(0.0),
+            MarginEdge::Right => m.right = (orig_m.right + dx_pt).max(0.0),
+            MarginEdge::Top => m.top = (orig_m.top - dy_pt).max(0.0),
+            MarginEdge::Bottom => m.bottom = (orig_m.bottom + dy_pt).max(0.0),
+        }
+        if let Some(pg) = doc.pages.get_mut(pidx) {
+            let prev_top = pg.margins.top;
+            pg.margins = m;
+            if edge == MarginEdge::Top {
+                let d_top = m.top - prev_top;
+                if d_top.abs() > 1e-4 {
+                    self.pan_y -= d_top * z;
+                }
+            }
+            if pg.is_dynamic_note {
+                // Keep the note text box synchronously stretched across the full expanded page!
+                pg.sync_dynamic_note_layout();
+            }
+            doc.bump_revision();
+            return true;
+        }
+        false
+    }
+
+    /// Commits a pending inter-page click-to-insert note page by inserting a compact (~1 line tall)
+    /// Obsidian-style Markdown note page right after `after_idx` that grows dynamically as you type
+    /// and expands its note box alongside any manual margin drag.
+    pub fn materialize_gap_note_page(
+        &mut self,
+        doc: &mut Document,
+        config: &AppConfig,
+        after_idx: usize,
+    ) -> Option<FieldId> {
+        let prev_pg = doc.pages.get(after_idx)?;
+        let pw = prev_pg.effective_base_width();
+        let new_idx = (after_idx + 1).min(doc.pages.len());
+        let blank_page = PageState::new_dynamic_note(pw, config.default_margin_guide);
+        let note_rect = blank_page.dynamic_note_field_rect();
+        let mut note_field = FillableField::new(
+            new_idx,
+            note_rect,
+            FieldType::MultiLineText,
+            FieldSource::Manual,
+        );
+        let mut fh = crate::model::FontHint::new(
+            crate::model::FontFamilyHint::Sans,
+            self.default_font_size_pt.clamp(11.0, 24.0).max(12.5),
+            None,
+        );
+        if let Some(fam) = self.default_font_family.as_deref().filter(|s| !s.is_empty()) {
+            match fam {
+                "Sans" => fh.family = crate::model::FontFamilyHint::Sans,
+                "Serif" => fh.family = crate::model::FontFamilyHint::Serif,
+                "Monospace" => fh.family = crate::model::FontFamilyHint::Monospace,
+                other => {
+                    fh.family = crate::model::FontFamilyHint::from_pdf_font_name(other);
+                    fh.custom_family = Some(other.to_string());
+                }
+            }
+        }
+        note_field.font_hint = Some(fh);
+        let fid = note_field.id.clone();
+
+        doc.execute(UndoAction::Batch(vec![
+            UndoAction::InsertBlankPage {
+                page_index: new_idx,
+                page: blank_page,
+            },
+            UndoAction::AddField {
+                page_index: new_idx,
+                field: note_field,
+            },
+        ]));
+        self.pending_gap_insert_after = None;
+        self.page_index = new_idx;
+        self.pen_tool = PenToolKind::Cursor;
+        self.focused_field = Some(fid.clone());
+        self.text_box_normal = false;
+        let _ = self.enter_insert_mode(doc, true, false);
+        self.set_toast(format!("Inserted note page {}", new_idx + 1));
+        Some(fid)
     }
 
     pub fn is_dragging_field(&self) -> bool {
         self.dragging_field_move.is_some() || self.dragging_field_resize.is_some()
+    }
+
+    pub fn is_erasing(&self) -> bool {
+        self.eraser_session_active
     }
 
     /// Soft-deletes the currently focused field (undoable via `Ctrl+Z`) and clears focus.
@@ -1130,11 +1544,113 @@ impl AppController {
     }
 
     pub fn search_rects_on_current_page(&self) -> Vec<Rect> {
+        let mut out = Vec::new();
+        for h in &self.search_hits {
+            if h.page_index == self.page_index {
+                if h.rects.is_empty() {
+                    out.push(h.rect);
+                } else {
+                    out.extend_from_slice(&h.rects);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns exact character-level `(page_index, rect, is_active)` highlight rects for all
+    /// search hits on the specified visible pages (O(visible hits) via binary search).
+    pub fn search_matches_for_pages(&self, visible_pages: &[usize]) -> Vec<(usize, Rect, bool)> {
+        if self.search_hits.is_empty() || visible_pages.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let active_idx = self.search_hit_idx;
+        for &pidx in visible_pages {
+            let start = self.search_hits.partition_point(|h| h.page_index < pidx);
+            for (idx, h) in self.search_hits[start..].iter().enumerate() {
+                if h.page_index != pidx {
+                    break;
+                }
+                let is_active = start + idx == active_idx;
+                if h.rects.is_empty() {
+                    out.push((pidx, h.rect, is_active));
+                } else {
+                    for &r in &h.rects {
+                        out.push((pidx, r, is_active));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `(page_index, rect)` of the currently active search match for smooth scrolling.
+    pub fn active_search_hit_rect(&self) -> Option<(usize, Rect)> {
         self.search_hits
+            .get(self.search_hit_idx)
+            .map(|h| (h.page_index, h.rect))
+    }
+
+    /// Selects the first search hit on or after the current page (falling back to index 0).
+    pub fn pick_nearest_search_hit(&mut self) {
+        if self.search_hits.is_empty() {
+            self.search_hit_idx = 0;
+            return;
+        }
+        let pos = self
+            .search_hits
+            .partition_point(|h| h.page_index < self.page_index);
+        self.search_hit_idx = if pos < self.search_hits.len() { pos } else { 0 };
+    }
+
+    /// Returns a readable context snippet for search hit `idx` (reconstructed on demand if
+    /// beyond the eager snippet cache so all 10,000+ matches display snippets cleanly).
+    pub fn search_hit_snippet(&self, doc: &Document, idx: usize) -> String {
+        let Some(hit) = self.search_hits.get(idx) else {
+            return String::new();
+        };
+        if !hit.snippet.is_empty() {
+            return hit.snippet.clone();
+        }
+        let Some(pg) = doc.pages.get(hit.page_index) else {
+            return String::new();
+        };
+        if let Some(fid) = &hit.field_id {
+            if let Some(f) = pg.find_field(fid) {
+                if !f.value.is_empty() {
+                    return f.value.clone();
+                }
+                if let Some(lbl) = &f.label {
+                    return lbl.clone();
+                }
+            }
+        }
+        // Gather nearby OCR words on the same line around hit.rect
+        let cy = hit.rect.center().y;
+        let tol = (hit.rect.h * 0.75).max(8.0);
+        let mut line_words: Vec<&crate::model::OcrWord> = pg
+            .ocr_words
             .iter()
-            .filter(|h| h.page_index == self.page_index)
-            .map(|h| h.rect)
-            .collect()
+            .filter(|w| (w.rect.center().y - cy).abs() <= tol)
+            .collect();
+        line_words.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+        if line_words.is_empty() {
+            return self.search_query.clone();
+        }
+        let anchor = line_words
+            .iter()
+            .position(|w| w.rect.right() >= hit.rect.x)
+            .unwrap_or(0);
+        let lo = anchor.saturating_sub(2);
+        let hi = (anchor + 5).min(line_words.len());
+        let mut s = String::new();
+        for (k, w) in line_words[lo..hi].iter().enumerate() {
+            if k > 0 {
+                s.push(' ');
+            }
+            s.push_str(&w.text);
+        }
+        s
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -1154,6 +1670,53 @@ impl AppController {
         if !self.vim_mode {
             self.pen_tool = PenToolKind::Cursor;
         }
+    }
+
+    /// Cleanly commits any active text edit, exits Insert/Visual mode, and unfocuses the text field.
+    /// Called whenever the user interacts with the document (margin expansion, clicking away,
+    /// drawing, switching tools, etc.) — NOT when using font/color/text-formatting controls.
+    pub fn unfocus_text_field(&mut self, doc: &mut Document) {
+        if self.mode == AppMode::Insert {
+            self.ime_preedit = None;
+            self.insert_selection_anchor = None;
+            self.insert_text_dragging = false;
+            self.commit_insert_undo(doc);
+            self.exit_to_idle();
+        } else if self.mode == AppMode::Visual {
+            self.insert_selection_anchor = None;
+            self.insert_text_dragging = false;
+            self.exit_to_idle();
+        }
+        self.text_box_normal = false;
+        self.clear_text_vim_pending();
+        self.focused_field = None;
+        self.pinned_popover_field = None;
+    }
+
+    pub fn clear_text_vim_pending(&mut self) {
+        self.text_op = None;
+        self.text_op_count = None;
+        self.text_motion_chord = None;
+        self.pending_count = None;
+        self.pending_chord = None;
+    }
+
+    /// Returns a compact display string for any pending Vim count/operator/chord (e.g. `2d`, `ci`).
+    pub fn pending_vim_cmd_display(&self) -> String {
+        let mut s = String::new();
+        if let Some(c) = self.text_op_count {
+            s.push_str(&c.to_string());
+        }
+        if let Some(op) = self.text_op {
+            s.push(op);
+        }
+        if let Some(c) = self.pending_count {
+            s.push_str(&c.to_string());
+        }
+        if let Some(ch) = self.text_motion_chord.or(self.pending_chord) {
+            s.push(ch);
+        }
+        s
     }
 
     /// Clears every active selection (text, strokes, shapes, fields, snip, stamp).
@@ -1295,6 +1858,42 @@ impl AppController {
             };
         }
 
+        // Inter-page click-to-insert note page: typing ANY printable char or Enter materializes
+        // the new note page right between pages and inserts the first char! Esc cancels cleanly.
+        if let Some(after_idx) = self.pending_gap_insert_after {
+            match key {
+                KeyInput::Escape => {
+                    self.pending_gap_insert_after = None;
+                    self.set_toast("Cancelled note page insert");
+                    return AppCommand::Redraw;
+                }
+                KeyInput::Char(ch) if !mods.ctrl && !mods.alt => {
+                    if let Some(fid) = self.materialize_gap_note_page(doc, config, after_idx) {
+                        self.insert_char_in_field(doc, &fid, ch);
+                    }
+                    return AppCommand::Redraw;
+                }
+                KeyInput::Enter => {
+                    let _ = self.materialize_gap_note_page(doc, config, after_idx);
+                    return AppCommand::Redraw;
+                }
+                KeyInput::Char('v') | KeyInput::Char('V') if mods.ctrl => {
+                    return AppCommand::RequestPaste;
+                }
+                _ => {
+                    self.pending_gap_insert_after = None;
+                }
+            }
+        }
+
+        // Ctrl+Tab / Ctrl+Shift+Tab cycles document tabs in every mode
+        if mods.ctrl && key == KeyInput::Tab {
+            return AppCommand::SwitchTabDelta { delta: 1 };
+        }
+        if mods.ctrl && key == KeyInput::BackTab {
+            return AppCommand::SwitchTabDelta { delta: -1 };
+        }
+
         // Universal shortcuts that work cleanly in both Casual and Vim modes (when not typing text)
         if mods.ctrl && self.mode != AppMode::Command {
             match &key {
@@ -1314,9 +1913,24 @@ impl AppController {
                     return AppCommand::Redraw;
                 }
                 KeyInput::Char('o') | KeyInput::Char('O') if self.mode != AppMode::Insert => {
-                    self.right_panel_folded = false;
-                    self.toc_open = !self.toc_open;
-                    self.set_toast("Bookmarks & Outline in Right Inspector");
+                    if self.jump_back(doc) {
+                        return AppCommand::PanChanged;
+                    }
+                    if !self.vim_mode {
+                        self.right_panel_folded = false;
+                        self.toc_open = !self.toc_open;
+                        self.set_toast("Bookmarks & Outline in Right Inspector");
+                    } else {
+                        self.set_toast("Jump list empty");
+                    }
+                    return AppCommand::Redraw;
+                }
+                KeyInput::Char('i') | KeyInput::Char('I')
+                    if self.mode != AppMode::Insert && !self.text_box_normal =>
+                {
+                    if self.jump_forward(doc) {
+                        return AppCommand::PanChanged;
+                    }
                     return AppCommand::Redraw;
                 }
                 KeyInput::Char('b') | KeyInput::Char('B') if self.mode != AppMode::Insert => {
@@ -1447,7 +2061,7 @@ impl AppController {
         let trimmed = self.command_buffer.trim_start();
         if let Some((cmd_raw, arg_raw)) = trimmed.split_once(' ') {
             let cmd = cmd_raw.to_ascii_lowercase();
-            if matches!(cmd.as_str(), "vsplit" | "merge") {
+            if matches!(cmd.as_str(), "vsplit" | "merge" | "e" | "edit" | "open" | "tabe" | "tabnew" | "badd") {
                 let pdfs = list_sibling_pdfs(&doc.pdf_path, arg_raw.trim());
                 if !pdfs.is_empty() {
                     return pdfs
@@ -2267,9 +2881,10 @@ impl AppController {
     fn handle_hint_key(&mut self, doc: &mut Document, key: KeyInput) -> AppCommand {
         match key {
             KeyInput::Escape => {
-                self.hint_mode = false;
-                self.hint_buffer.clear();
-                self.hint_labels.clear();
+                self.clear_hint_mode();
+                if self.pen_tool == PenToolKind::TextField {
+                    self.pen_tool = PenToolKind::Cursor;
+                }
                 AppCommand::Redraw
             }
             KeyInput::Backspace => {
@@ -2285,11 +2900,15 @@ impl AppController {
                 {
                     let target = fid.clone();
                     self.focused_field = Some(target.clone());
-                    self.hint_mode = false;
-                    self.hint_buffer.clear();
-                    self.hint_labels.clear();
-                    // If target is a checkbox, just focus it; otherwise ready to edit
-                    let _ = doc;
+                    self.clear_hint_mode();
+                    if self.pen_tool == PenToolKind::TextField {
+                        self.pen_tool = PenToolKind::Cursor;
+                    }
+                    // In Casual mode, jumping to a text field opens Insert mode immediately;
+                    // in Vim Normal mode, focus it ready for `i` or `Space`.
+                    if !self.vim_mode {
+                        return self.enter_insert_mode(doc, true, true);
+                    }
                     return AppCommand::Redraw;
                 }
                 let any_prefix = self
@@ -2297,14 +2916,21 @@ impl AppController {
                     .iter()
                     .any(|(_, lbl)| lbl.starts_with(&self.hint_buffer));
                 if !any_prefix {
-                    self.hint_mode = false;
-                    self.hint_buffer.clear();
-                    self.hint_labels.clear();
+                    self.clear_hint_mode();
+                    if self.pen_tool == PenToolKind::TextField {
+                        self.pen_tool = PenToolKind::Cursor;
+                    }
                 }
                 AppCommand::Redraw
             }
             _ => AppCommand::None,
         }
+    }
+
+    fn clear_hint_mode(&mut self) {
+        self.hint_mode = false;
+        self.hint_buffer.clear();
+        self.hint_labels.clear();
     }
 
     fn handle_stamp_editor_key(&mut self, key: KeyInput) -> AppCommand {
@@ -2474,6 +3100,8 @@ impl AppController {
         self.page_index = hit.page_index;
         if let Some(fid) = &hit.field_id {
             self.focused_field = Some(fid.clone());
+        } else {
+            self.focused_field = None;
         }
         AppCommand::PageChanged {
             page_index: self.page_index,
@@ -2491,6 +3119,7 @@ impl AppController {
                 self.search_input_active = false;
                 self.search_query.clear();
                 self.search_hits.clear();
+                self.search_hit_idx = 0;
                 self.ime_preedit = None;
                 AppCommand::Redraw
             }
@@ -2502,7 +3131,10 @@ impl AppController {
                     self.search_query.pop();
                 }
                 self.run_search(doc);
-                self.search_hit_idx = 0;
+                self.pick_nearest_search_hit();
+                if !self.search_hits.is_empty() {
+                    return self.jump_to_search_index(self.search_hit_idx);
+                }
                 AppCommand::Redraw
             }
             KeyInput::Down => {
@@ -2524,38 +3156,57 @@ impl AppController {
                 AppCommand::Redraw
             }
             KeyInput::Enter => {
-                self.run_search(doc);
-                if let Some(hit) = self.search_hits.get(self.search_hit_idx).or_else(|| self.search_hits.first()) {
-                    let pidx = hit.page_index;
-                    let fid = hit.field_id.clone();
-                    let total = self.search_hits.len();
-                    let cur_num = self.search_hit_idx.min(total.saturating_sub(1)) + 1;
-                    self.search_input_active = false;
-                    self.page_index = pidx;
-                    if let Some(f) = fid {
-                        self.focused_field = Some(f);
+                if self.search_hits.is_empty() && !self.search_query.trim().is_empty() {
+                    self.run_search(doc);
+                    self.pick_nearest_search_hit();
+                    if !self.search_hits.is_empty() {
+                        return self.jump_to_search_index(self.search_hit_idx);
                     }
-                    self.set_toast(format!(
-                        "Search '{}': {}/{} matches",
-                        self.search_query, cur_num, total
-                    ));
-                    AppCommand::PageChanged { page_index: pidx }
-                } else {
-                    self.search_input_active = false;
-                    self.set_toast(format!("Pattern not found: {}", self.search_query));
-                    AppCommand::Redraw
+                    self.set_toast(format!("No matches for '{}'", self.search_query));
+                    return AppCommand::Redraw;
                 }
+                if self.search_hits.is_empty() {
+                    return AppCommand::Redraw;
+                }
+                // Browser-style Find: Enter steps to the next match, Shift+Enter steps to previous,
+                // keeping the Find bar open so you can step smoothly 1 -> 2 -> 3 -> ...!
+                let next = if mods.shift {
+                    if self.search_hit_idx == 0 {
+                        self.search_hits.len() - 1
+                    } else {
+                        self.search_hit_idx - 1
+                    }
+                } else {
+                    (self.search_hit_idx + 1) % self.search_hits.len()
+                };
+                self.jump_to_search_index(next)
+            }
+            KeyInput::Char('g') | KeyInput::Char('G') if mods.ctrl => {
+                if self.search_hits.is_empty() {
+                    return AppCommand::Redraw;
+                }
+                let next = if mods.shift {
+                    if self.search_hit_idx == 0 {
+                        self.search_hits.len() - 1
+                    } else {
+                        self.search_hit_idx - 1
+                    }
+                } else {
+                    (self.search_hit_idx + 1) % self.search_hits.len()
+                };
+                self.jump_to_search_index(next)
+            }
+            KeyInput::Char('f') | KeyInput::Char('F') if mods.ctrl => {
+                // Already open — keep Find bar focused
+                AppCommand::Redraw
             }
             KeyInput::Char(c) => {
                 if !mods.ctrl && !mods.alt {
                     self.search_query.push(c);
                     self.run_search(doc);
-                    self.search_hit_idx = 0;
-                    if let Some(first) = self.search_hits.first() {
-                        self.page_index = first.page_index;
-                        return AppCommand::PageChanged {
-                            page_index: self.page_index,
-                        };
+                    self.pick_nearest_search_hit();
+                    if !self.search_hits.is_empty() {
+                        return self.jump_to_search_index(self.search_hit_idx);
                     }
                 }
                 AppCommand::Redraw
@@ -2593,6 +3244,24 @@ impl AppController {
                 _ => {}
             }
         }
+
+        // Two-tier Normal Mode: when inside a focused text box (`text_box_normal == true`),
+        // route to the dedicated full-grammar Text-Box Normal handler (`d`, `dd`, `d$`, `3w`,
+        // `10l`, `ciw`, `y`, `yy`, `p`/`P` OS clipboard paste, `Esc` to exit box to Document Normal)!
+        if self.text_box_normal {
+            if let Some(fid) = self.focused_field.clone() {
+                let valid = doc
+                    .pages
+                    .get(self.page_index)
+                    .and_then(|p| p.find_field(&fid))
+                    .is_some_and(|f| f.field_type != FieldType::Checkbox);
+                if valid {
+                    return self.handle_text_box_normal_key(doc, config, fid, key, mods);
+                }
+            }
+            self.text_box_normal = false;
+            self.clear_text_vim_pending();
+        }
         // Ctrl+Z (Undo) / Ctrl+Shift+Z / Ctrl+Y / Ctrl+R (Redo)
         if let Some(is_redo) = Self::check_ctrl_undo_redo(&key, mods) {
             if is_redo {
@@ -2607,6 +3276,14 @@ impl AppController {
                 self.set_toast("Already at oldest change");
             }
             return AppCommand::Redraw;
+        }
+
+        // Ctrl+D deletes the focused text box cleanly (single Undo step)
+        if mods.ctrl && matches!(key, KeyInput::Char('d') | KeyInput::Char('D')) {
+            if self.delete_focused_field(doc) {
+                self.set_toast("Deleted text box (Ctrl+Z to undo)");
+                return AppCommand::Redraw;
+            }
         }
 
         // Ctrl+C copies active browser-style PDF/OCR text selection (or focused field value)
@@ -2662,6 +3339,18 @@ impl AppController {
                     self.set_toast("NAV mode — hjkl/5j:pan  J/K:half-page  {/}:para  gg/G:top/end  Esc:Normal");
                     return AppCommand::Redraw;
                 }
+                ('g', KeyInput::Char('t')) => {
+                    return if let Some(n) = count {
+                        AppCommand::SwitchTabIndex {
+                            index: n.saturating_sub(1),
+                        }
+                    } else {
+                        AppCommand::SwitchTabDelta { delta: 1 }
+                    };
+                }
+                ('g', KeyInput::Char('T')) => {
+                    return AppCommand::SwitchTabDelta { delta: -1 };
+                }
                 (']', KeyInput::Char('p')) => {
                     return self.jump_proposal(doc, true);
                 }
@@ -2697,6 +3386,8 @@ impl AppController {
                 self.pinned_popover_field = None;
                 self.text_selection = None;
                 self.text_selection_dragging = false;
+                self.focused_field = None;
+                self.text_box_normal = false;
                 AppCommand::Redraw
             }
             KeyInput::Char('y') => {
@@ -2865,9 +3556,36 @@ impl AppController {
                 AppCommand::Redraw
             }
             KeyInput::Char('p') => {
+                // If focused on a non-checkbox text field in Normal mode, paste from OS clipboard
+                // instead of entering Pen mode!
+                let on_text_field = self
+                    .focused_field
+                    .as_ref()
+                    .and_then(|fid| doc.pages.get(self.page_index)?.find_field(fid))
+                    .is_some_and(|f| f.field_type != FieldType::Checkbox);
+                if on_text_field {
+                    self.text_box_normal = true;
+                    self.pending_paste_before = false;
+                    self.pending_paste_count = count.unwrap_or(1);
+                    return AppCommand::RequestPaste;
+                }
                 self.clear_all_selections();
                 self.mode = AppMode::Pen;
                 AppCommand::Redraw
+            }
+            KeyInput::Char('P') => {
+                let on_text_field = self
+                    .focused_field
+                    .as_ref()
+                    .and_then(|fid| doc.pages.get(self.page_index)?.find_field(fid))
+                    .is_some_and(|f| f.field_type != FieldType::Checkbox);
+                if on_text_field {
+                    self.text_box_normal = true;
+                    self.pending_paste_before = true;
+                    self.pending_paste_count = count.unwrap_or(1);
+                    return AppCommand::RequestPaste;
+                }
+                AppCommand::None
             }
             KeyInput::Char('v') | KeyInput::Char('V') => {
                 let linewise = matches!(key, KeyInput::Char('V'));
@@ -2909,9 +3627,9 @@ impl AppController {
                 self.command_suggest_selected = 0;
                 AppCommand::Redraw
             }
-            // Vimium-style `f` hints
+            // Vimium-style `f` hints + live cursor text-box placement
             KeyInput::Char('f') => {
-                self.activate_hints(doc);
+                self.activate_f_hints_and_textbox(doc);
                 AppCommand::Redraw
             }
             // `/` Search OCR & labels
@@ -2969,6 +3687,1158 @@ impl AppController {
             }
             _ => AppCommand::None,
         }
+    }
+
+    /// Dedicated **Text-Box Normal Mode** with full composable Vim grammar:
+    /// - `[count][operator][count][motion | text-object]` (`d`, `c`, `y`, `dd`, `cc`, `yy`,
+    ///   `dw`, `d3w`, `2d3w`, `d$`, `d0`, `d^`, `db`, `de`, `df<ch>`, `dt<ch>`, `dj`, `dk`,
+    ///   `dG`, `dgg`, `d%`, `ciw`, `di"`, `da(`, `yi[`, `ca{`, ...)
+    /// - Shortcuts: `D`, `C`, `Y`, `S`, `x`, `X`, `s`, `r<ch>`, `~`, `J`, `i`/`a`/`I`/`A`/`o`/`O`,
+    ///   `v`/`V`, `u`/`Ctrl+R`, `p`/`P` (OS clipboard paste!), `:` (Command mode)
+    /// - `Esc`: cancels pending operator/count, OR exits the text box completely to Document Normal mode!
+    fn handle_text_box_normal_key(
+        &mut self,
+        doc: &mut Document,
+        config: &mut AppConfig,
+        fid: FieldId,
+        key: KeyInput,
+        mods: Modifiers,
+    ) -> AppCommand {
+        // Undo/Redo
+        if let Some(is_redo) = Self::check_ctrl_undo_redo(&key, mods) {
+            self.clear_text_vim_pending();
+            if is_redo {
+                if doc.redo() {
+                    self.set_toast("Redo");
+                }
+            } else if doc.undo() {
+                self.set_toast("Undo");
+            }
+            if let Some(len) = doc
+                .pages
+                .get(self.page_index)
+                .and_then(|p| p.find_field(&fid))
+                .map(|f| f.value.chars().count())
+            {
+                self.insert_cursor = self.insert_cursor.min(len.saturating_sub(1));
+            }
+            return AppCommand::Redraw;
+        }
+        // Ctrl+D deletes the focused text box cleanly
+        if mods.ctrl && matches!(key, KeyInput::Char('d') | KeyInput::Char('D')) {
+            self.clear_text_vim_pending();
+            self.text_box_normal = false;
+            if self.delete_focused_field(doc) {
+                self.exit_to_idle();
+                self.set_toast("Deleted text box (Ctrl+Z to undo)");
+            }
+            return AppCommand::Redraw;
+        }
+        // Ctrl+C copies focused field value
+        if mods.ctrl && matches!(key, KeyInput::Char('c') | KeyInput::Char('C')) {
+            if let Some(val) = self.focused_field_copy_text(doc) {
+                self.set_toast(format!("Copied {} chars", val.chars().count()));
+                return AppCommand::CopyToClipboard { text: val };
+            }
+            return AppCommand::None;
+        }
+        // Ctrl+V pastes from OS clipboard
+        if mods.ctrl && matches!(key, KeyInput::Char('v') | KeyInput::Char('V')) {
+            self.pending_paste_before = false;
+            self.pending_paste_count = 1;
+            return AppCommand::RequestPaste;
+        }
+        // Rich text formatting shortcuts even in Text-Box Normal mode
+        if mods.ctrl && matches!(key, KeyInput::Char('b') | KeyInput::Char('B')) {
+            self.toggle_text_bold(doc, config);
+            return AppCommand::Redraw;
+        }
+        if mods.ctrl && matches!(key, KeyInput::Char('i') | KeyInput::Char('I')) {
+            self.toggle_text_italic(doc, config);
+            return AppCommand::Redraw;
+        }
+        if mods.ctrl && matches!(key, KeyInput::Char('u') | KeyInput::Char('U')) {
+            self.toggle_text_underline(doc, config);
+            return AppCommand::Redraw;
+        }
+
+        let Some((field_val, old_mod, is_multiline)) = doc
+            .pages
+            .get(self.page_index)
+            .and_then(|p| p.find_field(&fid))
+            .map(|f| {
+                (
+                    f.value.clone(),
+                    f.user_modified,
+                    matches!(
+                        f.field_type,
+                        FieldType::MultiLineText | FieldType::TableCell | FieldType::DrawingMathBox
+                    ) || f.source == FieldSource::Manual,
+                )
+            })
+        else {
+            self.text_box_normal = false;
+            self.clear_text_vim_pending();
+            return AppCommand::Redraw;
+        };
+
+        let chars: Vec<char> = field_val.chars().collect();
+        let len = chars.len();
+        let max_idx = len.saturating_sub(1);
+        let cur = if len == 0 { 0 } else { self.insert_cursor.min(max_idx) };
+        self.insert_cursor = cur;
+
+        // 1. Escape: cancel pending operator/count/chord first, OR leave text box completely!
+        if key == KeyInput::Escape {
+            if self.text_op.is_some()
+                || self.pending_count.is_some()
+                || self.text_motion_chord.is_some()
+            {
+                self.clear_text_vim_pending();
+                return AppCommand::Redraw;
+            }
+            self.text_box_normal = false;
+            self.clear_text_vim_pending();
+            self.focused_field = None;
+            self.pinned_popover_field = None;
+            if self.vim_mode {
+                self.mode = AppMode::Normal;
+            } else {
+                self.exit_to_idle();
+            }
+            return AppCommand::Redraw;
+        }
+
+        // 2. Complete pending motion/replace/text-object chord (`r<ch>`, `f/F/t/T<ch>`, `g<ch>`, `i/a<obj>`)
+        if let Some(chord) = self.text_motion_chord.take() {
+            let op = self.text_op.take();
+            let total_count = self
+                .text_op_count
+                .take()
+                .unwrap_or(1)
+                .saturating_mul(self.pending_count.take().unwrap_or(1))
+                .max(1);
+            match chord {
+                'r' => {
+                    if let KeyInput::Char(rep) = key {
+                        if len > 0 && cur < len {
+                            let end = (cur + total_count).min(len);
+                            let mut next = chars.clone();
+                            for c in &mut next[cur..end] {
+                                if *c != '\n' {
+                                    *c = rep;
+                                }
+                            }
+                            let new_val: String = next.into_iter().collect();
+                            doc.execute(UndoAction::SetFieldValue {
+                                page_index: self.page_index,
+                                field_id: fid,
+                                old_value: field_val,
+                                new_value: new_val,
+                                old_user_modified: old_mod,
+                            });
+                            self.last_text_edit = Some(LastTextEdit::ReplaceChar {
+                                count: total_count,
+                                ch: rep,
+                            });
+                            self.insert_cursor = end.saturating_sub(1);
+                        }
+                    }
+                    return AppCommand::Redraw;
+                }
+                'f' | 'F' | 't' | 'T' => {
+                    if let KeyInput::Char(target) = key {
+                        self.last_char_find = Some((chord, target));
+                        if let Some(dest) =
+                            vim_find_char_on_line(&chars, cur, chord, target, total_count)
+                        {
+                            if let Some(op_c) = op {
+                                let (lo, hi) = if dest >= cur {
+                                    (cur, (dest + 1).min(len))
+                                } else {
+                                    (dest, cur)
+                                };
+                                let rec = LastTextEdit::CharFindOp {
+                                    op: op_c,
+                                    kind: chord,
+                                    target,
+                                    count: total_count,
+                                    inserted: String::new(),
+                                };
+                                return self.apply_text_operator_recorded(
+                                    doc, &fid, &field_val, old_mod, op_c, lo, hi, false, Some(rec),
+                                );
+                            } else {
+                                self.insert_cursor = dest;
+                            }
+                        }
+                    }
+                    return AppCommand::Redraw;
+                }
+                'g' => {
+                    if key == KeyInput::Char('g') {
+                        let target_line = if total_count > 1 { total_count - 1 } else { 0 };
+                        let dest = vim_line_start_by_index(&chars, target_line);
+                        if let Some(op_c) = op {
+                            let (lo, hi) = vim_linewise_range(&chars, cur, dest);
+                            return self.apply_text_operator(
+                                doc, &fid, &field_val, old_mod, op_c, lo, hi, true,
+                            );
+                        } else {
+                            self.insert_cursor = dest;
+                        }
+                    }
+                    return AppCommand::Redraw;
+                }
+                'i' | 'a' => {
+                    if let (Some(op_c), KeyInput::Char(obj)) = (op, key) {
+                        if let Some((lo, hi)) =
+                            vim_text_object_range(&chars, cur, chord == 'a', obj)
+                        {
+                            let rec = LastTextEdit::TextObjectOp {
+                                op: op_c,
+                                around: chord == 'a',
+                                obj,
+                                inserted: String::new(),
+                            };
+                            return self.apply_text_operator_recorded(
+                                doc, &fid, &field_val, old_mod, op_c, lo, hi, false, Some(rec),
+                            );
+                        }
+                    }
+                    return AppCommand::Redraw;
+                }
+                _ => return AppCommand::Redraw,
+            }
+        }
+
+        // 3. Accumulate numeric count prefix (`1`–`9`, or `0` after a digit)
+        if let KeyInput::Char(c) = key {
+            if c.is_ascii_digit() && !(c == '0' && self.pending_count.is_none()) {
+                let d = (c as u8 - b'0') as usize;
+                self.pending_count = Some(
+                    self.pending_count
+                        .unwrap_or(0)
+                        .saturating_mul(10)
+                        .saturating_add(d)
+                        .min(9999),
+                );
+                return AppCommand::Redraw;
+            }
+        }
+
+        // 4. Operator-pending state (`d`, `c`, `y`)!
+        if let Some(op_c) = self.text_op {
+            // Text-object prefix (`diw`, `ci"`, `da(`, `yi[`, ...)
+            if matches!(key, KeyInput::Char('i') | KeyInput::Char('a')) {
+                self.text_motion_chord = match key {
+                    KeyInput::Char('i') => Some('i'),
+                    _ => Some('a'),
+                };
+                return AppCommand::Redraw;
+            }
+            // Chorded motion after operator (`df`, `dt`, `dgg`, ...)
+            if let KeyInput::Char(ch @ ('g' | 'f' | 'F' | 't' | 'T')) = key {
+                self.text_motion_chord = Some(ch);
+                return AppCommand::Redraw;
+            }
+
+            let op = self.text_op.take().unwrap();
+            let count = self
+                .text_op_count
+                .take()
+                .unwrap_or(1)
+                .saturating_mul(self.pending_count.take().unwrap_or(1))
+                .max(1);
+
+            // Doubled operator: `dd`, `cc`, `yy` -> operate on `count` whole lines!
+            if key == KeyInput::Char(op) {
+                let (lo, hi) = vim_count_lines_range(&chars, cur, count);
+                let rec = LastTextEdit::LineOp {
+                    op,
+                    count,
+                    inserted: String::new(),
+                };
+                return self.apply_text_operator_recorded(
+                    doc, &fid, &field_val, old_mod, op, lo, hi, true, Some(rec),
+                );
+            }
+
+            // Operator + direct motion (`dw`, `d3w`, `d$`, `d0`, `d^`, `db`, `de`, `dj`, `dk`, `dG`, `d%`, ...)
+            if let Some((lo, hi, linewise)) =
+                vim_operator_motion_range(&chars, cur, key.clone(), count, op == 'c', self.last_char_find)
+            {
+                let rec = LastTextEdit::MotionOp {
+                    op,
+                    motion: key,
+                    count,
+                    inserted: String::new(),
+                };
+                return self.apply_text_operator_recorded(
+                    doc, &fid, &field_val, old_mod, op, lo, hi, linewise, Some(rec),
+                );
+            }
+            let _ = op_c;
+            return AppCommand::Redraw;
+        }
+
+        // 5. Normal (non-operator-pending) commands inside the text box
+        let raw_count = self.pending_count.take();
+        let count = raw_count.unwrap_or(1).max(1);
+        match key {
+            // Start composable operators: `d`, `c`, `y`
+            KeyInput::Char(op @ ('d' | 'c' | 'y')) => {
+                self.text_op = Some(op);
+                self.text_op_count = raw_count;
+                AppCommand::Redraw
+            }
+            // Start motion / replace chords: `g`, `f`, `F`, `t`, `T`, `r`
+            KeyInput::Char(ch @ ('g' | 'f' | 'F' | 't' | 'T' | 'r')) => {
+                self.text_op_count = raw_count;
+                self.text_motion_chord = Some(ch);
+                AppCommand::Redraw
+            }
+            // Repeat char find (`;` / `,`)
+            KeyInput::Char(';') | KeyInput::Char(',') => {
+                if let Some((kind, target)) = self.last_char_find {
+                    let eff = if key == KeyInput::Char(',') {
+                        match kind {
+                            'f' => 'F',
+                            'F' => 'f',
+                            't' => 'T',
+                            _ => 't',
+                        }
+                    } else {
+                        kind
+                    };
+                    if let Some(dest) = vim_find_char_on_line(&chars, cur, eff, target, count) {
+                        self.insert_cursor = dest;
+                    }
+                }
+                AppCommand::Redraw
+            }
+            // Motions inside text box
+            KeyInput::Char('h') | KeyInput::Left => {
+                let (lstart, _) = vim_line_bounds(&chars, cur);
+                self.insert_cursor = cur.saturating_sub(count).max(lstart);
+                AppCommand::Redraw
+            }
+            KeyInput::Char('l') | KeyInput::Right => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                let line_max = lend.saturating_sub(1).max(vim_line_bounds(&chars, cur).0);
+                self.insert_cursor = (cur + count).min(line_max).min(max_idx);
+                AppCommand::Redraw
+            }
+            KeyInput::Char('j') | KeyInput::Down => {
+                let mut pos = cur;
+                for _ in 0..count {
+                    pos = move_cursor_vertical_line(&field_val, pos, 1);
+                }
+                self.insert_cursor = pos.min(max_idx);
+                AppCommand::Redraw
+            }
+            KeyInput::Char('k') | KeyInput::Up => {
+                let mut pos = cur;
+                for _ in 0..count {
+                    pos = move_cursor_vertical_line(&field_val, pos, -1);
+                }
+                self.insert_cursor = pos.min(max_idx);
+                AppCommand::Redraw
+            }
+            KeyInput::Char('w') | KeyInput::Char('W') => {
+                let big = key == KeyInput::Char('W');
+                let mut pos = cur;
+                for _ in 0..count {
+                    pos = vim_next_word_start(&chars, pos, big);
+                }
+                self.insert_cursor = pos.min(max_idx);
+                AppCommand::Redraw
+            }
+            KeyInput::Char('b') | KeyInput::Char('B') => {
+                let big = key == KeyInput::Char('B');
+                let mut pos = cur;
+                for _ in 0..count {
+                    pos = vim_prev_word_start(&chars, pos, big);
+                }
+                self.insert_cursor = pos;
+                AppCommand::Redraw
+            }
+            KeyInput::Char('e') | KeyInput::Char('E') => {
+                let big = key == KeyInput::Char('E');
+                let mut pos = cur;
+                for _ in 0..count {
+                    pos = vim_word_end(&chars, pos, big);
+                }
+                self.insert_cursor = pos.min(max_idx);
+                AppCommand::Redraw
+            }
+            KeyInput::Char('0') | KeyInput::Home => {
+                self.insert_cursor = vim_line_bounds(&chars, cur).0;
+                AppCommand::Redraw
+            }
+            KeyInput::Char('^') => {
+                self.insert_cursor = vim_first_non_blank(&chars, cur);
+                AppCommand::Redraw
+            }
+            KeyInput::Char('$') | KeyInput::End => {
+                let (lstart, lend) = vim_line_bounds(&chars, cur);
+                self.insert_cursor = lend.saturating_sub(1).max(lstart).min(max_idx);
+                AppCommand::Redraw
+            }
+            KeyInput::Char('G') => {
+                if let Some(n) = raw_count {
+                    self.insert_cursor = vim_line_start_by_index(&chars, n.saturating_sub(1));
+                } else {
+                    self.insert_cursor = max_idx;
+                }
+                AppCommand::Redraw
+            }
+            KeyInput::Char('%') => {
+                if let Some(dest) = vim_matching_bracket(&chars, cur) {
+                    self.insert_cursor = dest;
+                }
+                AppCommand::Redraw
+            }
+            KeyInput::Char('{') => {
+                let mut pos = cur;
+                for _ in 0..count {
+                    pos = vim_paragraph_motion(&chars, pos, false);
+                }
+                self.insert_cursor = pos;
+                AppCommand::Redraw
+            }
+            KeyInput::Char('}') => {
+                let mut pos = cur;
+                for _ in 0..count {
+                    pos = vim_paragraph_motion(&chars, pos, true);
+                }
+                self.insert_cursor = pos.min(max_idx);
+                AppCommand::Redraw
+            }
+            // Dot-repeat (`.`): replays the last Text-Box Normal edit (with optional count override!)
+            KeyInput::Char('.') => {
+                return self.replay_last_text_edit(doc, &fid, raw_count);
+            }
+            // Shortcuts: `D` (`d$`), `C` (`c$`), `Y` (`yy`), `S` (`cc`)
+            KeyInput::Char('D') => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                let rec = LastTextEdit::DeleteToEol {
+                    change: false,
+                    inserted: String::new(),
+                };
+                self.apply_text_operator_recorded(
+                    doc, &fid, &field_val, old_mod, 'd', cur, lend, false, Some(rec),
+                )
+            }
+            KeyInput::Char('C') => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                let rec = LastTextEdit::DeleteToEol {
+                    change: true,
+                    inserted: String::new(),
+                };
+                self.apply_text_operator_recorded(
+                    doc, &fid, &field_val, old_mod, 'c', cur, lend, false, Some(rec),
+                )
+            }
+            KeyInput::Char('Y') => {
+                let (lo, hi) = vim_count_lines_range(&chars, cur, count);
+                self.apply_text_operator(doc, &fid, &field_val, old_mod, 'y', lo, hi, true)
+            }
+            KeyInput::Char('S') => {
+                let (lo, hi) = vim_count_lines_range(&chars, cur, count);
+                let rec = LastTextEdit::LineOp {
+                    op: 'c',
+                    count,
+                    inserted: String::new(),
+                };
+                self.apply_text_operator_recorded(
+                    doc, &fid, &field_val, old_mod, 'c', lo, hi, true, Some(rec),
+                )
+            }
+            // Char edits: `x`, `X`, `s`, `~`, `J`
+            KeyInput::Char('x') | KeyInput::Delete => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                let hi = (cur + count).min(lend);
+                let rec = LastTextEdit::DeleteChar {
+                    count,
+                    backward: false,
+                    change: false,
+                    inserted: String::new(),
+                };
+                self.apply_text_operator_recorded(
+                    doc, &fid, &field_val, old_mod, 'd', cur, hi, false, Some(rec),
+                )
+            }
+            KeyInput::Char('X') | KeyInput::Backspace => {
+                let (lstart, _) = vim_line_bounds(&chars, cur);
+                let lo = cur.saturating_sub(count).max(lstart);
+                let rec = LastTextEdit::DeleteChar {
+                    count,
+                    backward: true,
+                    change: false,
+                    inserted: String::new(),
+                };
+                self.apply_text_operator_recorded(
+                    doc, &fid, &field_val, old_mod, 'd', lo, cur, false, Some(rec),
+                )
+            }
+            KeyInput::Char('s') => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                let hi = (cur + count).min(lend);
+                let rec = LastTextEdit::DeleteChar {
+                    count,
+                    backward: false,
+                    change: true,
+                    inserted: String::new(),
+                };
+                self.apply_text_operator_recorded(
+                    doc, &fid, &field_val, old_mod, 'c', cur, hi, false, Some(rec),
+                )
+            }
+            KeyInput::Char('~') => {
+                if len > 0 && cur < len {
+                    let (_, lend) = vim_line_bounds(&chars, cur);
+                    let hi = (cur + count).min(lend);
+                    let mut next = chars.clone();
+                    for c in &mut next[cur..hi] {
+                        if c.is_lowercase() {
+                            if let Some(u) = c.to_uppercase().next() {
+                                *c = u;
+                            }
+                        } else if c.is_uppercase() {
+                            if let Some(l) = c.to_lowercase().next() {
+                                *c = l;
+                            }
+                        }
+                    }
+                    let new_val: String = next.into_iter().collect();
+                    doc.execute(UndoAction::SetFieldValue {
+                        page_index: self.page_index,
+                        field_id: fid,
+                        old_value: field_val,
+                        new_value: new_val,
+                        old_user_modified: old_mod,
+                    });
+                    self.last_text_edit = Some(LastTextEdit::ToggleCase { count });
+                    self.insert_cursor = hi.min(lend.saturating_sub(1));
+                }
+                AppCommand::Redraw
+            }
+            KeyInput::Char('J') => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                if lend < len && chars[lend] == '\n' {
+                    let mut skip = lend + 1;
+                    while skip < len && (chars[skip] == ' ' || chars[skip] == '\t') {
+                        skip += 1;
+                    }
+                    let mut new_val = String::with_capacity(field_val.len());
+                    for &c in &chars[..lend] {
+                        new_val.push(c);
+                    }
+                    if lend > 0 && chars[lend - 1] != ' ' {
+                        new_val.push(' ');
+                    }
+                    for &c in &chars[skip..] {
+                        new_val.push(c);
+                    }
+                    doc.execute(UndoAction::SetFieldValue {
+                        page_index: self.page_index,
+                        field_id: fid,
+                        old_value: field_val,
+                        new_value: new_val,
+                        old_user_modified: old_mod,
+                    });
+                    self.last_text_edit = Some(LastTextEdit::JoinLines { count });
+                    self.insert_cursor = lend;
+                }
+                AppCommand::Redraw
+            }
+            // OS Clipboard Paste (`p` after cursor, `P` before cursor) — NEVER enters Pen mode!
+            KeyInput::Char('p') => {
+                self.pending_paste_before = false;
+                self.pending_paste_count = count;
+                AppCommand::RequestPaste
+            }
+            KeyInput::Char('P') => {
+                self.pending_paste_before = true;
+                self.pending_paste_count = count;
+                AppCommand::RequestPaste
+            }
+            // Enter Insert Mode at cursor (`i`), after (`a`), line start (`I`), line end (`A`),
+            // new line below (`o`), new line above (`O`)
+            KeyInput::Char('i') => {
+                let cmd = self.enter_insert_mode(doc, false, false);
+                self.insert_cursor = cur;
+                self.text_box_normal = false;
+                self.start_recording_insert(
+                    LastTextEdit::InsertText {
+                        entry: 'i',
+                        inserted: String::new(),
+                    },
+                    cur,
+                    field_val,
+                );
+                cmd
+            }
+            KeyInput::Char('a') => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                let after = if len == 0 || cur >= lend { cur } else { cur + 1 };
+                let cmd = self.enter_insert_mode(doc, false, false);
+                self.insert_cursor = after.min(len);
+                self.text_box_normal = false;
+                self.start_recording_insert(
+                    LastTextEdit::InsertText {
+                        entry: 'a',
+                        inserted: String::new(),
+                    },
+                    self.insert_cursor,
+                    field_val,
+                );
+                cmd
+            }
+            KeyInput::Char('I') => {
+                let pos = vim_first_non_blank(&chars, cur);
+                let cmd = self.enter_insert_mode(doc, false, false);
+                self.insert_cursor = pos;
+                self.text_box_normal = false;
+                self.start_recording_insert(
+                    LastTextEdit::InsertText {
+                        entry: 'I',
+                        inserted: String::new(),
+                    },
+                    pos,
+                    field_val,
+                );
+                cmd
+            }
+            KeyInput::Char('A') => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                let cmd = self.enter_insert_mode(doc, false, false);
+                self.insert_cursor = lend;
+                self.text_box_normal = false;
+                self.start_recording_insert(
+                    LastTextEdit::InsertText {
+                        entry: 'A',
+                        inserted: String::new(),
+                    },
+                    lend,
+                    field_val,
+                );
+                cmd
+            }
+            KeyInput::Char('o') => {
+                if is_multiline {
+                    let (_, lend) = vim_line_bounds(&chars, cur);
+                    let mut new_val = String::with_capacity(field_val.len() + 1);
+                    for &c in &chars[..lend] {
+                        new_val.push(c);
+                    }
+                    new_val.push('\n');
+                    for &c in &chars[lend..] {
+                        new_val.push(c);
+                    }
+                    doc.execute(UndoAction::SetFieldValue {
+                        page_index: self.page_index,
+                        field_id: fid,
+                        old_value: field_val,
+                        new_value: new_val.clone(),
+                        old_user_modified: old_mod,
+                    });
+                    let cmd = self.enter_insert_mode(doc, false, false);
+                    self.insert_cursor = lend + 1;
+                    self.text_box_normal = false;
+                    self.start_recording_insert(
+                        LastTextEdit::InsertText {
+                            entry: 'o',
+                            inserted: String::new(),
+                        },
+                        lend + 1,
+                        new_val,
+                    );
+                    cmd
+                } else {
+                    let cmd = self.enter_insert_mode(doc, true, false);
+                    self.text_box_normal = false;
+                    cmd
+                }
+            }
+            KeyInput::Char('O') => {
+                if is_multiline {
+                    let (lstart, _) = vim_line_bounds(&chars, cur);
+                    let mut new_val = String::with_capacity(field_val.len() + 1);
+                    for &c in &chars[..lstart] {
+                        new_val.push(c);
+                    }
+                    new_val.push('\n');
+                    for &c in &chars[lstart..] {
+                        new_val.push(c);
+                    }
+                    doc.execute(UndoAction::SetFieldValue {
+                        page_index: self.page_index,
+                        field_id: fid,
+                        old_value: field_val,
+                        new_value: new_val.clone(),
+                        old_user_modified: old_mod,
+                    });
+                    let cmd = self.enter_insert_mode(doc, false, false);
+                    self.insert_cursor = lstart;
+                    self.text_box_normal = false;
+                    self.start_recording_insert(
+                        LastTextEdit::InsertText {
+                            entry: 'O',
+                            inserted: String::new(),
+                        },
+                        lstart,
+                        new_val,
+                    );
+                    cmd
+                } else {
+                    let cmd = self.enter_insert_mode(doc, false, false);
+                    self.insert_cursor = 0;
+                    self.text_box_normal = false;
+                    cmd
+                }
+            }
+            // Visual mode inside text box
+            KeyInput::Char('v') | KeyInput::Char('V') => {
+                self.insert_selection_anchor = Some(cur);
+                self.visual_linewise = key == KeyInput::Char('V');
+                self.mode = AppMode::Visual;
+                self.set_toast(if self.visual_linewise {
+                    "-- VISUAL LINE --  hjkl/wbe:select  y:yank  d:delete  c:change  p:paste  Esc:Normal"
+                } else {
+                    "-- VISUAL --  hjkl/wbe/0$:select  y:yank  d:delete  c:change  p:paste  Esc:Normal"
+                });
+                AppCommand::Redraw
+            }
+            // Undo inside Text-Box Normal mode
+            KeyInput::Char('u') => {
+                if doc.undo() {
+                    self.set_toast("Undo");
+                } else {
+                    self.set_toast("Already at oldest change");
+                }
+                if let Some(nlen) = doc
+                    .pages
+                    .get(self.page_index)
+                    .and_then(|p| p.find_field(&fid))
+                    .map(|f| f.value.chars().count())
+                {
+                    self.insert_cursor = self.insert_cursor.min(nlen.saturating_sub(1));
+                }
+                AppCommand::Redraw
+            }
+            // Command mode (`:w`, `:q`, etc.) directly from Text-Box Normal mode
+            KeyInput::Char(':') => {
+                self.mode = AppMode::Command;
+                self.command_buffer.clear();
+                self.command_suggest_selected = 0;
+                AppCommand::Redraw
+            }
+            // Tab / Shift+Tab jumps cleanly to the next/prev field
+            KeyInput::Tab => {
+                self.text_box_normal = false;
+                let prev_page = self.page_index;
+                self.move_field_reading_order(doc, 1);
+                if self.page_index != prev_page {
+                    AppCommand::PageChanged {
+                        page_index: self.page_index,
+                    }
+                } else {
+                    AppCommand::Redraw
+                }
+            }
+            KeyInput::BackTab => {
+                self.text_box_normal = false;
+                let prev_page = self.page_index;
+                self.move_field_reading_order(doc, -1);
+                if self.page_index != prev_page {
+                    AppCommand::PageChanged {
+                        page_index: self.page_index,
+                    }
+                } else {
+                    AppCommand::Redraw
+                }
+            }
+            _ => AppCommand::None,
+        }
+    }
+
+    fn start_recording_insert(&mut self, template: LastTextEdit, start_cursor: usize, base_val: String) {
+        self.recording_text_edit = Some((template, start_cursor, base_val));
+    }
+
+    fn finish_recording_insert(&mut self, final_val: &str, final_cursor: usize) {
+        let Some((mut edit, start_cursor, base_val)) = self.recording_text_edit.take() else {
+            return;
+        };
+        let base_chars: Vec<char> = base_val.chars().collect();
+        let final_chars: Vec<char> = final_val.chars().collect();
+        let inserted = if final_cursor >= start_cursor && final_cursor <= final_chars.len() {
+            final_chars[start_cursor..final_cursor].iter().collect()
+        } else if final_chars.len() > base_chars.len() && start_cursor <= final_chars.len() {
+            let delta = final_chars.len() - base_chars.len();
+            let end = (start_cursor + delta).min(final_chars.len());
+            final_chars[start_cursor..end].iter().collect()
+        } else {
+            String::new()
+        };
+        match &mut edit {
+            LastTextEdit::LineOp { inserted: ins, .. }
+            | LastTextEdit::MotionOp { inserted: ins, .. }
+            | LastTextEdit::TextObjectOp { inserted: ins, .. }
+            | LastTextEdit::CharFindOp { inserted: ins, .. }
+            | LastTextEdit::DeleteToEol { inserted: ins, .. }
+            | LastTextEdit::DeleteChar { inserted: ins, .. }
+            | LastTextEdit::InsertText { inserted: ins, .. } => {
+                *ins = inserted;
+            }
+            _ => {}
+        }
+        self.last_text_edit = Some(edit);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_text_operator(
+        &mut self,
+        doc: &mut Document,
+        fid: &FieldId,
+        field_val: &str,
+        old_mod: bool,
+        op: char,
+        lo: usize,
+        hi: usize,
+        linewise: bool,
+    ) -> AppCommand {
+        self.apply_text_operator_recorded(doc, fid, field_val, old_mod, op, lo, hi, linewise, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_text_operator_recorded(
+        &mut self,
+        doc: &mut Document,
+        fid: &FieldId,
+        field_val: &str,
+        old_mod: bool,
+        op: char,
+        lo: usize,
+        hi: usize,
+        linewise: bool,
+        recorded: Option<LastTextEdit>,
+    ) -> AppCommand {
+        let chars: Vec<char> = field_val.chars().collect();
+        let len = chars.len();
+        let lo = lo.min(len);
+        let hi = hi.min(len);
+        if hi <= lo {
+            if op == 'c' {
+                let cmd = self.enter_insert_mode(doc, false, false);
+                self.insert_cursor = lo;
+                self.text_box_normal = false;
+                if let Some(rec) = recorded {
+                    self.start_recording_insert(rec, lo, field_val.to_string());
+                }
+                return cmd;
+            }
+            return AppCommand::Redraw;
+        }
+        let mut extracted: String = chars[lo..hi].iter().collect();
+        if linewise && !extracted.ends_with('\n') {
+            extracted.push('\n');
+        }
+        if op == 'y' {
+            self.set_toast(format!("Yanked {} chars", extracted.chars().count()));
+            return AppCommand::CopyToClipboard { text: extracted };
+        }
+        // Delete (`d`) or Change (`c`)
+        let (del_lo, del_hi) = if op == 'c' && linewise {
+            // `cc` keeps the line's newline so the user types directly on that line!
+            let trim_hi = if hi > lo && chars[hi - 1] == '\n' {
+                hi - 1
+            } else {
+                hi
+            };
+            (lo, trim_hi)
+        } else if linewise && hi == len && lo > 0 && chars[lo - 1] == '\n' {
+            // Deleting the last line also strips the preceding newline cleanly
+            (lo - 1, hi)
+        } else {
+            (lo, hi)
+        };
+        let mut new_val = String::with_capacity(field_val.len());
+        for &c in &chars[..del_lo] {
+            new_val.push(c);
+        }
+        for &c in &chars[del_hi..] {
+            new_val.push(c);
+        }
+        let new_len = new_val.chars().count();
+        doc.execute(UndoAction::SetFieldValue {
+            page_index: self.page_index,
+            field_id: fid.clone(),
+            old_value: field_val.to_string(),
+            new_value: new_val.clone(),
+            old_user_modified: old_mod,
+        });
+        if op == 'c' {
+            let cmd = self.enter_insert_mode(doc, false, false);
+            self.insert_cursor = del_lo.min(new_len);
+            self.text_box_normal = false;
+            if let Some(rec) = recorded {
+                self.start_recording_insert(rec, self.insert_cursor, new_val);
+            }
+            let _ = cmd;
+            return AppCommand::CopyToClipboard { text: extracted };
+        }
+        if let Some(rec) = recorded {
+            self.last_text_edit = Some(rec);
+        }
+        self.insert_cursor = if new_len == 0 {
+            0
+        } else {
+            del_lo.min(new_len - 1)
+        };
+        self.set_toast(format!("Deleted {} chars", extracted.chars().count()));
+        AppCommand::CopyToClipboard { text: extracted }
+    }
+
+    /// Replays `self.last_text_edit` (Vim `.` dot-repeat) cleanly as a single undoable step.
+    fn replay_last_text_edit(
+        &mut self,
+        doc: &mut Document,
+        fid: &FieldId,
+        count_override: Option<usize>,
+    ) -> AppCommand {
+        let Some(edit) = self.last_text_edit.clone() else {
+            return AppCommand::None;
+        };
+        let Some((field_val, old_mod)) = doc
+            .pages
+            .get(self.page_index)
+            .and_then(|p| p.find_field(fid))
+            .map(|f| (f.value.clone(), f.user_modified))
+        else {
+            return AppCommand::None;
+        };
+        let chars: Vec<char> = field_val.chars().collect();
+        let len = chars.len();
+        let cur = if len == 0 { 0 } else { self.insert_cursor.min(len - 1) };
+
+        let apply_replace = |this: &mut Self,
+                             doc: &mut Document,
+                             del_lo: usize,
+                             del_hi: usize,
+                             ins: &str,
+                             linewise: bool,
+                             is_change: bool| {
+            let (dlo, dhi) = if is_change && linewise {
+                let trim_hi = if del_hi > del_lo && chars[del_hi - 1] == '\n' {
+                    del_hi - 1
+                } else {
+                    del_hi
+                };
+                (del_lo, trim_hi)
+            } else if linewise && del_hi == len && del_lo > 0 && chars[del_lo - 1] == '\n' {
+                (del_lo - 1, del_hi)
+            } else {
+                (del_lo, del_hi)
+            };
+            let mut next = String::with_capacity(field_val.len() + ins.len());
+            for &c in &chars[..dlo.min(len)] {
+                next.push(c);
+            }
+            next.push_str(ins);
+            for &c in &chars[dhi.min(len)..] {
+                next.push(c);
+            }
+            let nlen = next.chars().count();
+            doc.execute(UndoAction::SetFieldValue {
+                page_index: this.page_index,
+                field_id: fid.clone(),
+                old_value: field_val.clone(),
+                new_value: next,
+                old_user_modified: old_mod,
+            });
+            let end_pos = dlo + ins.chars().count();
+            this.insert_cursor = if nlen == 0 {
+                0
+            } else if is_change && !ins.is_empty() {
+                end_pos.saturating_sub(1).min(nlen - 1)
+            } else {
+                dlo.min(nlen - 1)
+            };
+        };
+
+        match edit {
+            LastTextEdit::LineOp { op, count, inserted } => {
+                let c = count_override.unwrap_or(count).max(1);
+                let (lo, hi) = vim_count_lines_range(&chars, cur, c);
+                apply_replace(self, doc, lo, hi, if op == 'c' { &inserted } else { "" }, true, op == 'c');
+            }
+            LastTextEdit::MotionOp {
+                op,
+                motion,
+                count,
+                inserted,
+            } => {
+                let c = count_override.unwrap_or(count).max(1);
+                if let Some((lo, hi, lw)) =
+                    vim_operator_motion_range(&chars, cur, motion, c, op == 'c', self.last_char_find)
+                {
+                    apply_replace(self, doc, lo, hi, if op == 'c' { &inserted } else { "" }, lw, op == 'c');
+                }
+            }
+            LastTextEdit::TextObjectOp {
+                op,
+                around,
+                obj,
+                inserted,
+            } => {
+                if let Some((lo, hi)) = vim_text_object_range(&chars, cur, around, obj) {
+                    apply_replace(self, doc, lo, hi, if op == 'c' { &inserted } else { "" }, false, op == 'c');
+                }
+            }
+            LastTextEdit::CharFindOp {
+                op,
+                kind,
+                target,
+                count,
+                inserted,
+            } => {
+                let c = count_override.unwrap_or(count).max(1);
+                if let Some(dest) = vim_find_char_on_line(&chars, cur, kind, target, c) {
+                    let (lo, hi) = if dest >= cur {
+                        (cur, (dest + 1).min(len))
+                    } else {
+                        (dest, cur)
+                    };
+                    apply_replace(self, doc, lo, hi, if op == 'c' { &inserted } else { "" }, false, op == 'c');
+                }
+            }
+            LastTextEdit::DeleteToEol { change, inserted } => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                apply_replace(self, doc, cur, lend, if change { &inserted } else { "" }, false, change);
+            }
+            LastTextEdit::DeleteChar {
+                count,
+                backward,
+                change,
+                inserted,
+            } => {
+                let c = count_override.unwrap_or(count).max(1);
+                let (lstart, lend) = vim_line_bounds(&chars, cur);
+                let (lo, hi) = if backward {
+                    (cur.saturating_sub(c).max(lstart), cur)
+                } else {
+                    (cur, (cur + c).min(lend))
+                };
+                apply_replace(self, doc, lo, hi, if change { &inserted } else { "" }, false, change);
+            }
+            LastTextEdit::ReplaceChar { count, ch } => {
+                if len > 0 && cur < len {
+                    let c = count_override.unwrap_or(count).max(1);
+                    let end = (cur + c).min(len);
+                    let mut next = chars.clone();
+                    for x in &mut next[cur..end] {
+                        if *x != '\n' {
+                            *x = ch;
+                        }
+                    }
+                    doc.execute(UndoAction::SetFieldValue {
+                        page_index: self.page_index,
+                        field_id: fid.clone(),
+                        old_value: field_val,
+                        new_value: next.into_iter().collect(),
+                        old_user_modified: old_mod,
+                    });
+                    self.insert_cursor = end.saturating_sub(1);
+                }
+            }
+            LastTextEdit::ToggleCase { count } => {
+                if len > 0 && cur < len {
+                    let c = count_override.unwrap_or(count).max(1);
+                    let (_, lend) = vim_line_bounds(&chars, cur);
+                    let hi = (cur + c).min(lend);
+                    let mut next = chars.clone();
+                    for x in &mut next[cur..hi] {
+                        if x.is_lowercase() {
+                            if let Some(u) = x.to_uppercase().next() {
+                                *x = u;
+                            }
+                        } else if x.is_uppercase() {
+                            if let Some(l) = x.to_lowercase().next() {
+                                *x = l;
+                            }
+                        }
+                    }
+                    doc.execute(UndoAction::SetFieldValue {
+                        page_index: self.page_index,
+                        field_id: fid.clone(),
+                        old_value: field_val,
+                        new_value: next.into_iter().collect(),
+                        old_user_modified: old_mod,
+                    });
+                    self.insert_cursor = hi.min(lend.saturating_sub(1));
+                }
+            }
+            LastTextEdit::JoinLines { .. } => {
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                if lend < len && chars[lend] == '\n' {
+                    let mut skip = lend + 1;
+                    while skip < len && (chars[skip] == ' ' || chars[skip] == '\t') {
+                        skip += 1;
+                    }
+                    let mut next = String::with_capacity(field_val.len());
+                    for &c in &chars[..lend] {
+                        next.push(c);
+                    }
+                    if lend > 0 && chars[lend - 1] != ' ' {
+                        next.push(' ');
+                    }
+                    for &c in &chars[skip..] {
+                        next.push(c);
+                    }
+                    doc.execute(UndoAction::SetFieldValue {
+                        page_index: self.page_index,
+                        field_id: fid.clone(),
+                        old_value: field_val,
+                        new_value: next,
+                        old_user_modified: old_mod,
+                    });
+                    self.insert_cursor = lend;
+                }
+            }
+            LastTextEdit::InsertText { entry, inserted } => {
+                let (lstart, lend) = vim_line_bounds(&chars, cur);
+                let (pos, payload) = match entry {
+                    'a' => (if len == 0 || cur >= lend { cur } else { cur + 1 }, inserted),
+                    'I' => (vim_first_non_blank(&chars, cur), inserted),
+                    'A' => (lend, inserted),
+                    'o' => (lend, format!("\n{inserted}")),
+                    'O' => (lstart, format!("{inserted}\n")),
+                    _ => (cur, inserted),
+                };
+                apply_replace(self, doc, pos, pos, &payload, false, true);
+            }
+            LastTextEdit::Paste {
+                before,
+                count,
+                text,
+            } => {
+                let c = count_override.unwrap_or(count).max(1);
+                let repeated = text.repeat(c);
+                let (_, lend) = vim_line_bounds(&chars, cur);
+                let pos = if before {
+                    cur
+                } else if len == 0 || cur >= lend {
+                    cur
+                } else {
+                    cur + 1
+                };
+                apply_replace(self, doc, pos, pos, &repeated, false, true);
+            }
+        }
+        AppCommand::Redraw
     }
 
     fn handle_insert_key(
@@ -3039,6 +4909,16 @@ impl AppController {
         if mods.ctrl && matches!(key, KeyInput::Char('v') | KeyInput::Char('V')) {
             return AppCommand::RequestPaste;
         }
+        // Ctrl+D deletes the focused text box cleanly (single Undo step)
+        if mods.ctrl && matches!(key, KeyInput::Char('d') | KeyInput::Char('D')) {
+            self.ime_preedit = None;
+            self.insert_selection_anchor = None;
+            self.insert_text_dragging = false;
+            if self.delete_focused_field(doc) {
+                self.set_toast("Deleted text box (Ctrl+Z to undo)");
+            }
+            return AppCommand::Redraw;
+        }
         // Rich text formatting shortcuts while editing a text box: Ctrl+B (Bold), Ctrl+I (Italic), Ctrl+U (Underline)
         if mods.ctrl && matches!(key, KeyInput::Char('b') | KeyInput::Char('B')) {
             self.toggle_text_bold(doc, config);
@@ -3064,7 +4944,28 @@ impl AppController {
                 self.insert_selection_anchor = None;
                 self.insert_text_dragging = false;
                 self.commit_insert_undo(doc);
-                self.exit_to_idle();
+                self.clear_text_vim_pending();
+                if let Some(f) = doc
+                    .pages
+                    .get(self.page_index)
+                    .and_then(|p| p.find_field(&fid))
+                {
+                    let val_snap = f.value.clone();
+                    let cur_before = self.insert_cursor;
+                    self.finish_recording_insert(&val_snap, cur_before);
+                    if self.insert_cursor > 0 {
+                        // Classic Vim: Esc moves cursor 1 char left onto the last typed char (if not at line start)
+                        let chars: Vec<char> = val_snap.chars().collect();
+                        if self.insert_cursor <= chars.len()
+                            && chars[self.insert_cursor - 1] != '\n'
+                        {
+                            self.insert_cursor -= 1;
+                        }
+                    }
+                }
+                // Enter Text-Box Normal mode (first Esc); pressing Esc again exits to Document Normal!
+                self.mode = AppMode::Normal;
+                self.text_box_normal = true;
                 AppCommand::Redraw
             }
             KeyInput::Tab => {
@@ -3134,39 +5035,43 @@ impl AppController {
                 if self.delete_insert_selection(doc, &fid) {
                     return AppCommand::Redraw;
                 }
-                if let Some(f) = doc
-                    .pages
-                    .get_mut(self.page_index)
-                    .and_then(|p| p.find_field_mut(&fid))
-                {
-                    if self.insert_cursor > 0 {
-                        if mods.ctrl {
-                            let mut cur = self.insert_cursor;
-                            if delete_prev_word(&mut f.value, &mut cur) {
-                                f.user_modified = true;
-                                self.insert_cursor = cur;
-                                doc.dirty = true;
-                                doc.bump_revision();
-                            }
-                        } else {
-                            let mut prev_byte = None;
-                            let mut count = 0usize;
-                            for (b, _) in f.value.char_indices() {
-                                if count < self.insert_cursor {
-                                    prev_byte = Some((count, b));
-                                } else {
-                                    break;
+                if let Some(page) = doc.pages.get_mut(self.page_index) {
+                    let mut changed = false;
+                    if let Some(f) = page.find_field_mut(&fid) {
+                        if self.insert_cursor > 0 {
+                            if mods.ctrl {
+                                let mut cur = self.insert_cursor;
+                                if delete_prev_word(&mut f.value, &mut cur) {
+                                    f.user_modified = true;
+                                    self.insert_cursor = cur;
+                                    changed = true;
                                 }
-                                count += 1;
-                            }
-                            if let Some((new_pos, b)) = prev_byte {
-                                f.value.remove(b);
-                                f.user_modified = true;
-                                self.insert_cursor = new_pos;
-                                doc.dirty = true;
-                                doc.bump_revision();
+                            } else {
+                                let mut prev_byte = None;
+                                let mut count = 0usize;
+                                for (b, _) in f.value.char_indices() {
+                                    if count < self.insert_cursor {
+                                        prev_byte = Some((count, b));
+                                    } else {
+                                        break;
+                                    }
+                                    count += 1;
+                                }
+                                if let Some((new_pos, b)) = prev_byte {
+                                    f.value.remove(b);
+                                    f.user_modified = true;
+                                    self.insert_cursor = new_pos;
+                                    changed = true;
+                                }
                             }
                         }
+                    }
+                    if changed {
+                        if page.is_dynamic_note {
+                            page.sync_dynamic_note_layout();
+                        }
+                        doc.dirty = true;
+                        doc.bump_revision();
                     }
                 }
                 AppCommand::Redraw
@@ -3175,24 +5080,26 @@ impl AppController {
                 if self.delete_insert_selection(doc, &fid) {
                     return AppCommand::Redraw;
                 }
-                if let Some(f) = doc
-                    .pages
-                    .get_mut(self.page_index)
-                    .and_then(|p| p.find_field_mut(&fid))
-                {
-                    if mods.ctrl {
-                        if delete_next_word(&mut f.value, self.insert_cursor) {
-                            f.user_modified = true;
-                            doc.dirty = true;
-                            doc.bump_revision();
-                        }
-                    } else {
-                        if let Some((b, _)) = f.value.char_indices().nth(self.insert_cursor) {
+                if let Some(page) = doc.pages.get_mut(self.page_index) {
+                    let mut changed = false;
+                    if let Some(f) = page.find_field_mut(&fid) {
+                        if mods.ctrl {
+                            if delete_next_word(&mut f.value, self.insert_cursor) {
+                                f.user_modified = true;
+                                changed = true;
+                            }
+                        } else if let Some((b, _)) = f.value.char_indices().nth(self.insert_cursor) {
                             f.value.remove(b);
                             f.user_modified = true;
-                            doc.dirty = true;
-                            doc.bump_revision();
+                            changed = true;
                         }
+                    }
+                    if changed {
+                        if page.is_dynamic_note {
+                            page.sync_dynamic_note_layout();
+                        }
+                        doc.dirty = true;
+                        doc.bump_revision();
                     }
                 }
                 AppCommand::Redraw
@@ -3293,6 +5200,7 @@ impl AppController {
         let auto_expand_margins = doc.auto_expand;
         let mut expanded_change = None;
         if let Some(page) = doc.pages.get_mut(self.page_index) {
+            let is_dyn_note = page.is_dynamic_note;
             let page_right_limit = page.effective_base_width() + page.margins.right - 12.0;
             if let Some(f) = page.find_field_mut(fid) {
                 let mut pos = 0usize;
@@ -3311,7 +5219,7 @@ impl AppController {
                 // By default, ONLY user-placed (`FieldSource::Manual`) text boxes auto-expand
                 // smoothly with their text so typing never clips or shrinks! PDF-detected fields
                 // keep their exact form bounding boxes.
-                if f.source == FieldSource::Manual && f.field_type != FieldType::Checkbox {
+                if !is_dyn_note && f.source == FieldSource::Manual && f.field_type != FieldType::Checkbox {
                     auto_expand_manual_field_rect(f, page_right_limit);
                     if auto_expand_margins {
                         let rect = f.rect;
@@ -3321,6 +5229,9 @@ impl AppController {
                         }
                     }
                 }
+            }
+            if is_dyn_note {
+                page.sync_dynamic_note_layout();
             }
         }
         if let Some((old_m, new_m)) = expanded_change {
@@ -3350,23 +5261,22 @@ impl AppController {
             return AppCommand::Redraw;
         }
         // While actively dragging a page margin edge, keys 1..4 switch expanded margin guide live
-        if let Some((edge, _, _)) = self.dragging_margin {
-            let _ = edge;
+        if let Some((drag_page, _, _, _, _)) = self.dragging_margin {
             match key {
                 KeyInput::Char('1') => {
-                    self.set_page_margin_guide(doc, self.page_index, PageGuide::Blank);
+                    self.set_page_margin_guide(doc, drag_page, PageGuide::Blank);
                     return AppCommand::Redraw;
                 }
                 KeyInput::Char('2') => {
-                    self.set_page_margin_guide(doc, self.page_index, PageGuide::Graph);
+                    self.set_page_margin_guide(doc, drag_page, PageGuide::Graph);
                     return AppCommand::Redraw;
                 }
                 KeyInput::Char('3') => {
-                    self.set_page_margin_guide(doc, self.page_index, PageGuide::Ruled);
+                    self.set_page_margin_guide(doc, drag_page, PageGuide::Ruled);
                     return AppCommand::Redraw;
                 }
                 KeyInput::Char('4') => {
-                    self.set_page_margin_guide(doc, self.page_index, PageGuide::DotGrid);
+                    self.set_page_margin_guide(doc, drag_page, PageGuide::DotGrid);
                     return AppCommand::Redraw;
                 }
                 _ => {}
@@ -3383,6 +5293,14 @@ impl AppController {
             if focused_is_text && matches!(key, KeyInput::Char(_) | KeyInput::Backspace) {
                 let _ = self.enter_insert_mode(doc, true, false);
                 return self.handle_insert_key(doc, config, key, mods);
+            }
+        }
+
+        // Ctrl+D deletes the focused text box cleanly when a field is focused in Pen/Casual mode
+        if mods.ctrl && matches!(key, KeyInput::Char('d') | KeyInput::Char('D')) {
+            if self.delete_focused_field(doc) {
+                self.set_toast("Deleted text box (Ctrl+Z to undo)");
+                return AppCommand::Redraw;
             }
         }
 
@@ -3552,13 +5470,12 @@ impl AppController {
                 AppCommand::Redraw
             }
             KeyInput::Char('f') => {
-                self.set_pen_tool(PenToolKind::TextField);
-                self.set_toast("Tool: Add Text Field (click or drag)");
+                self.activate_f_hints_and_textbox(doc);
                 AppCommand::Redraw
             }
             KeyInput::Char('s') => {
                 self.set_pen_tool(PenToolKind::Select);
-                self.set_toast("Tool: Select / Snip");
+                self.set_toast("Tool: Select / Snip (drag to select or snip)");
                 AppCommand::Redraw
             }
             // Quick shape hotkeys
@@ -3846,7 +5763,7 @@ impl AppController {
             }
             KeyInput::Char('f') => {
                 self.mode = AppMode::Normal;
-                self.activate_hints(doc);
+                self.activate_f_hints_and_textbox(doc);
                 AppCommand::Redraw
             }
             KeyInput::Char('p') => {
@@ -3913,6 +5830,16 @@ impl AppController {
         let len = field_val.chars().count();
         let max_idx = len.saturating_sub(1);
 
+        // Ctrl+D deletes the focused text box cleanly (single Undo step)
+        if mods.ctrl && matches!(key, KeyInput::Char('d') | KeyInput::Char('D')) {
+            self.visual_linewise = false;
+            self.insert_selection_anchor = None;
+            if self.delete_focused_field(doc) {
+                self.exit_to_idle();
+                self.set_toast("Deleted text box (Ctrl+Z to undo)");
+            }
+            return AppCommand::Redraw;
+        }
         // Ctrl+A selects all text inside the focused text box
         if mods.ctrl && matches!(key, KeyInput::Char('a') | KeyInput::Char('A')) {
             self.visual_linewise = false;
@@ -3957,7 +5884,13 @@ impl AppController {
                 self.insert_selection_anchor = None;
                 self.visual_linewise = false;
                 self.mode = AppMode::Normal;
+                self.text_box_normal = true;
                 AppCommand::Redraw
+            }
+            KeyInput::Char('p') | KeyInput::Char('P') => {
+                self.pending_paste_before = matches!(key, KeyInput::Char('P'));
+                self.pending_paste_count = count;
+                return AppCommand::RequestPaste;
             }
             KeyInput::Char('v') => {
                 if self.visual_linewise {
@@ -4045,19 +5978,21 @@ impl AppController {
                 self.insert_cursor = max_idx;
                 AppCommand::Redraw
             }
-            // Yank (`y`): copy selected text to clipboard & exit Visual
+            // Yank (`y`): copy selected text to OS clipboard & exit Visual to Text-Box Normal
             KeyInput::Char('y') => {
                 if let Some((lo, hi)) = self.active_field_selection_range(doc) {
                     let copied: String = field_val.chars().skip(lo).take(hi - lo).collect();
                     self.insert_selection_anchor = None;
                     self.visual_linewise = false;
                     self.mode = AppMode::Normal;
+                    self.text_box_normal = true;
                     self.set_toast(format!("Yanked {} chars", copied.chars().count()));
                     return AppCommand::CopyToClipboard { text: copied };
                 }
                 self.insert_selection_anchor = None;
                 self.visual_linewise = false;
                 self.mode = AppMode::Normal;
+                self.text_box_normal = true;
                 AppCommand::Redraw
             }
             // Delete (`d`/`x`) or Change (`c`): delete selected substring with single Undo step!
@@ -4096,6 +6031,7 @@ impl AppController {
                         return cmd;
                     }
                     self.mode = AppMode::Normal;
+                    self.text_box_normal = true;
                     self.set_toast(format!("Deleted {} chars", deleted.chars().count()));
                     return AppCommand::CopyToClipboard { text: deleted };
                 }
@@ -4104,6 +6040,7 @@ impl AppController {
                 self.mode = if enter_ins {
                     AppMode::Insert
                 } else {
+                    self.text_box_normal = true;
                     AppMode::Normal
                 };
                 AppCommand::Redraw
@@ -4178,6 +6115,144 @@ impl AppController {
         }
     }
 
+    /// Executes Vim `:s/old/new/[gi]` (current line) or `:%s/old/new/[gi]` (entire focused text box)
+    /// substitution cleanly as a single undoable step. Returns `None` if `line` is not a substitute command.
+    fn try_execute_text_substitute(&mut self, doc: &mut Document, line: &str) -> Option<AppCommand> {
+        let (whole_field, rest) = if let Some(r) = line.strip_prefix("%s") {
+            (true, r)
+        } else if let Some(r) = line.strip_prefix('s') {
+            (false, r)
+        } else {
+            return None;
+        };
+        let delim = rest.chars().next()?;
+        if !matches!(delim, '/' | '#' | '|' | ':') {
+            return None;
+        }
+        let body = &rest[delim.len_utf8()..];
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    if next == delim {
+                        cur.push(delim);
+                    } else if next == 'n' {
+                        cur.push('\n');
+                    } else {
+                        cur.push('\\');
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            } else if c == delim {
+                parts.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(c);
+            }
+        }
+        parts.push(cur);
+        if parts.len() < 2 || parts[0].is_empty() {
+            self.set_toast("Usage: :s/old/new/g or :%s/old/new/gi");
+            return Some(AppCommand::Redraw);
+        }
+        let pat = &parts[0];
+        let repl = &parts[1];
+        let flags = parts.get(2).map(String::as_str).unwrap_or("");
+        let global = flags.contains('g');
+        let ignore_case = flags.contains('i');
+
+        let Some(fid) = self.focused_field.clone() else {
+            self.set_toast("Focus a text box first to run :s/old/new/");
+            return Some(AppCommand::Redraw);
+        };
+        let Some((old_val, old_mod)) = doc
+            .pages
+            .get(self.page_index)
+            .and_then(|p| p.find_field(&fid))
+            .map(|f| (f.value.clone(), f.user_modified))
+        else {
+            return Some(AppCommand::Redraw);
+        };
+
+        let replace_in_str = |src: &str| -> (String, usize) {
+            if !ignore_case {
+                if global {
+                    let count = src.matches(pat.as_str()).count();
+                    (src.replace(pat.as_str(), repl.as_str()), count)
+                } else if let Some(idx) = src.find(pat.as_str()) {
+                    let mut out = String::with_capacity(src.len() + repl.len());
+                    out.push_str(&src[..idx]);
+                    out.push_str(repl);
+                    out.push_str(&src[idx + pat.len()..]);
+                    (out, 1)
+                } else {
+                    (src.to_string(), 0)
+                }
+            } else {
+                // Case-insensitive char-level search & replace
+                let src_chars: Vec<char> = src.chars().collect();
+                let pat_lower: Vec<char> = pat.chars().flat_map(|c| c.to_lowercase()).collect();
+                if pat_lower.is_empty() {
+                    return (src.to_string(), 0);
+                }
+                let src_lower: Vec<char> = src_chars
+                    .iter()
+                    .map(|c| c.to_lowercase().next().unwrap_or(*c))
+                    .collect();
+                let plen = pat_lower.len();
+                let mut out = String::with_capacity(src.len());
+                let mut i = 0usize;
+                let mut count = 0usize;
+                while i < src_chars.len() {
+                    if (global || count == 0)
+                        && i + plen <= src_lower.len()
+                        && src_lower[i..i + plen] == pat_lower[..]
+                    {
+                        out.push_str(repl);
+                        i += plen;
+                        count += 1;
+                    } else {
+                        out.push(src_chars[i]);
+                        i += 1;
+                    }
+                }
+                (out, count)
+            }
+        };
+
+        let (new_val, total_replaced) = if whole_field {
+            replace_in_str(&old_val)
+        } else {
+            let chars: Vec<char> = old_val.chars().collect();
+            let (lstart, lend) = vim_line_bounds(&chars, self.insert_cursor.min(chars.len()));
+            let prefix: String = chars[..lstart].iter().collect();
+            let line_str: String = chars[lstart..lend].iter().collect();
+            let suffix: String = chars[lend..].iter().collect();
+            let (rep_line, cnt) = replace_in_str(&line_str);
+            (format!("{prefix}{rep_line}{suffix}"), cnt)
+        };
+
+        if total_replaced == 0 {
+            self.set_toast(format!("Pattern not found: {pat}"));
+        } else {
+            let nlen = new_val.chars().count();
+            doc.execute(UndoAction::SetFieldValue {
+                page_index: self.page_index,
+                field_id: fid,
+                old_value: old_val,
+                new_value: new_val,
+                old_user_modified: old_mod,
+            });
+            self.insert_cursor = self.insert_cursor.min(nlen.saturating_sub(1));
+            self.text_box_normal = true;
+            self.set_toast(format!("Substituted {total_replaced} occurrence(s)"));
+        }
+        Some(AppCommand::Redraw)
+    }
+
     /// Executes a Vim `:` command line (also directly callable from unit tests!).
     pub fn execute_command_line(&mut self, doc: &mut Document, raw: &str) -> AppCommand {
         let mut cfg = AppConfig::default();
@@ -4195,6 +6270,10 @@ impl AppController {
         if line.is_empty() {
             return AppCommand::Redraw;
         }
+        // Vim `:s/old/new/[gi]` and `:%s/old/new/[gi]` substitution inside the focused text box!
+        if let Some(sub_res) = self.try_execute_text_substitute(doc, line) {
+            return sub_res;
+        }
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
         let rest: Vec<&str> = parts.collect();
@@ -4205,14 +6284,94 @@ impl AppController {
             "q" | "quit" => AppCommand::Quit { force: false },
             "q!" | "quit!" => AppCommand::Quit { force: true },
             "wq" | "x" => AppCommand::SaveAndQuit,
-            "export" => {
-                if let Some(p) = rest.first() {
-                    AppCommand::Export {
-                        path: PathBuf::from(p),
+            "mksession" | "mks" => AppCommand::SaveSession,
+            "bn" | "bnext" | "tabn" | "tabnext" => AppCommand::SwitchTabDelta { delta: 1 },
+            "bp" | "bprev" | "bprevious" | "tabp" | "tabprev" => {
+                AppCommand::SwitchTabDelta { delta: -1 }
+            }
+            "b" | "buffer" => {
+                let arg = rest.join(" ");
+                let trimmed = arg.trim();
+                if trimmed.is_empty() {
+                    AppCommand::ListTabs
+                } else if let Ok(n) = trimmed.parse::<usize>() {
+                    AppCommand::SwitchTabIndex {
+                        index: n.saturating_sub(1),
                     }
                 } else {
-                    self.set_toast("Usage: :export <path.pdf>");
+                    AppCommand::SwitchTabMatch {
+                        query: trimmed.to_string(),
+                    }
+                }
+            }
+            "bd" | "bdelete" | "tabc" | "tabclose" => AppCommand::CloseTab { force: false },
+            "bd!" | "bdelete!" | "tabc!" | "tabclose!" => AppCommand::CloseTab { force: true },
+            "ls" | "buffers" | "tabs" => AppCommand::ListTabs,
+            "e" | "edit" | "open" | "tabe" | "tabnew" | "badd" => {
+                let raw_arg = rest.join(" ");
+                let trimmed = raw_arg.trim();
+                if trimmed.is_empty() {
+                    self.set_toast("Usage: :e <file.pdf> or :tabnew <file.pdf>");
                     AppCommand::Redraw
+                } else {
+                    let candidate = PathBuf::from(trimmed);
+                    let resolved = if candidate.exists() {
+                        candidate
+                    } else if let Some(parent) = doc.pdf_path.parent() {
+                        let sibling = parent.join(trimmed);
+                        if sibling.exists() {
+                            sibling
+                        } else {
+                            list_sibling_pdfs(&doc.pdf_path, trimmed)
+                                .into_iter()
+                                .next()
+                                .map(|(_, p)| p)
+                                .unwrap_or(candidate)
+                        }
+                    } else {
+                        candidate
+                    };
+                    AppCommand::OpenDocumentTab { path: resolved }
+                }
+            }
+            "export" => {
+                // Supports:
+                //   :export out.pdf
+                //   :export 1-5,8 out.pdf
+                //   :export --clean out.pdf
+                //   :export 1-5,8 --clean out.pdf
+                let mut clean_copy = false;
+                let mut positional: Vec<&str> = Vec::new();
+                for &tok in &rest {
+                    if tok == "--clean" || tok == "clean" {
+                        clean_copy = true;
+                    } else {
+                        positional.push(tok);
+                    }
+                }
+                match positional.as_slice() {
+                    [out_path] => AppCommand::Export {
+                        path: PathBuf::from(out_path),
+                        page_range: None,
+                        clean_copy,
+                    },
+                    [range_spec, out_path] => {
+                        match crate::storage::parse_export_page_range(range_spec, doc.page_count()) {
+                            Ok(indices) => AppCommand::Export {
+                                path: PathBuf::from(out_path),
+                                page_range: Some(indices),
+                                clean_copy,
+                            },
+                            Err(e) => {
+                                self.set_toast(format!("Invalid page range: {e}"));
+                                AppCommand::Redraw
+                            }
+                        }
+                    }
+                    _ => {
+                        self.set_toast("Usage: :export [1-5,8] [--clean] <path.pdf>");
+                        AppCommand::Redraw
+                    }
                 }
             }
             "expand" => {
@@ -4811,19 +6970,21 @@ impl AppController {
                 is_eraser_end,
             } => {
                 // Spec §7: Stylus tip down auto-enters Pen mode!
-                if self.mode != AppMode::Pen {
-                    if self.mode == AppMode::Insert {
-                        self.commit_insert_undo(doc);
-                    }
-                    self.mode = AppMode::Pen;
-                }
-                self.stylus_eraser_active = is_eraser_end;
-                self.hover_page_pos = Some(page_pos);
                 let effective_tool = if is_eraser_end {
                     PenToolKind::Eraser
                 } else {
                     self.pen_tool
                 };
+                if effective_tool != PenToolKind::Cursor {
+                    self.unfocus_text_field(doc);
+                } else if self.mode != AppMode::Pen {
+                    if self.mode == AppMode::Insert {
+                        self.commit_insert_undo(doc);
+                    }
+                }
+                self.mode = AppMode::Pen;
+                self.stylus_eraser_active = is_eraser_end;
+                self.hover_page_pos = Some(page_pos);
 
                 // Always allow grabbing page margin handles directly with stylus too
                 if self.hit_test_margin_edge(doc, page_pos).is_some()
@@ -5086,6 +7247,7 @@ impl AppController {
 
         // If a reusable stamp is armed, clicking places it directly at page_pos!
         if let Some(stamp) = self.active_stamp.clone() {
+            self.unfocus_text_field(doc);
             if !mods.shift {
                 self.active_stamp = None;
             }
@@ -5098,16 +7260,29 @@ impl AppController {
 
         // Check if grabbing one of the 4 always-visible page margin edge handles
         if let Some(edge) = self.hit_test_margin_edge(doc, page_pos) {
+            self.unfocus_text_field(doc);
             if let Some(pg) = doc.pages.get_mut(self.page_index) {
                 if pg.margins == MarginExpansion::ZERO && pg.margin_guide == PageGuide::Blank {
                     pg.margin_guide = config.default_margin_guide;
                 }
-                self.dragging_margin = Some((edge, pg.margins, page_pos));
+                self.dragging_margin = Some((self.page_index, edge, pg.margins, page_pos, false));
                 return AppCommand::Redraw;
             }
         }
 
+        // If `f` hint + cursor text-box placement is active (in ANY mode, including Normal),
+        // clicking or dragging places the new text box right at the cursor and dismisses all hints!
+        if self.pen_tool == PenToolKind::TextField && (self.hint_mode || self.mode == AppMode::Pen)
+        {
+            self.unfocus_text_field(doc);
+            self.draft_field_start = Some(page_pos);
+            self.draft_field_rect = Some(Rect::new(page_pos.x, page_pos.y, 0.0, 0.0));
+            return AppCommand::Redraw;
+        }
+
         if self.mode == AppMode::Pen && self.pen_tool != PenToolKind::Cursor {
+            self.focused_field = None;
+            self.pinned_popover_field = None;
             match self.pen_tool {
                 PenToolKind::Cursor => {}
                 PenToolKind::Pen => {
@@ -5148,16 +7323,21 @@ impl AppController {
                     self.draft_shape_start = Some(page_pos);
                 }
                 PenToolKind::Select => {
-                    if !self.selected_strokes.is_empty()
-                        || !self.selected_shapes.is_empty()
-                        || !self.selected_fields.is_empty()
-                    {
-                        self.drag_move_anchor = Some(page_pos);
-                        self.drag_move_total = Point::new(0.0, 0.0);
-                    } else {
-                        self.selection_start = Some(page_pos);
-                        self.selection_rect = Some(Rect::new(page_pos.x, page_pos.y, 0.0, 0.0));
+                    if let Some(sel_box) = self.selected_objects_bbox(doc) {
+                        let pad = (8.0 / self.zoom.max(0.35)).max(6.0);
+                        if sel_box.inflate(pad).contains_point(page_pos) {
+                            self.pending_snip = None;
+                            self.drag_move_anchor = Some(page_pos);
+                            self.drag_move_total = Point::new(0.0, 0.0);
+                            return AppCommand::Redraw;
+                        }
                     }
+                    self.selected_strokes.clear();
+                    self.selected_shapes.clear();
+                    self.selected_fields.clear();
+                    self.pending_snip = None;
+                    self.selection_start = Some(page_pos);
+                    self.selection_rect = Some(Rect::new(page_pos.x, page_pos.y, 0.0, 0.0));
                 }
             }
             let _ = mods;
@@ -5170,7 +7350,8 @@ impl AppController {
             return AppCommand::Redraw;
         }
 
-        // Check focused text-field interactive handles FIRST: Delete (`x`), Corner Resize, Move Tab / Border!
+        // Check focused text-field interactive handles FIRST:
+        // Delete (`x`), Bottom-Right Resize, Top-Left Resize, Top-Middle Move Tab / Border!
         if let Some(fid) = self.focused_field.clone() {
             if let Some(focused) = doc
                 .pages
@@ -5179,25 +7360,39 @@ impl AppController {
                 .cloned()
             {
                 if focused.field_type != FieldType::Checkbox {
-                    let (move_tab, del_btn, rsz_corner) =
-                        crate::model::field_control_rects(focused.rect, self.zoom);
+                    let (move_tab, del_btn, rsz_tl, rsz_br) =
+                        crate::model::field_control_rects_full(focused.rect, self.zoom);
                     let inv_z = 1.0 / self.zoom.max(0.35);
-                    let rsz_hit = Rect::new(
-                        rsz_corner.x - 3.0 * inv_z,
-                        rsz_corner.y - 3.0 * inv_z,
-                        rsz_corner.w + 6.0 * inv_z,
-                        rsz_corner.h + 6.0 * inv_z,
+                    let rsz_br_hit = Rect::new(
+                        rsz_br.x - 3.0 * inv_z,
+                        rsz_br.y - 3.0 * inv_z,
+                        rsz_br.w + 6.0 * inv_z,
+                        rsz_br.h + 6.0 * inv_z,
+                    );
+                    let rsz_tl_hit = Rect::new(
+                        rsz_tl.x - 3.0 * inv_z,
+                        rsz_tl.y - 3.0 * inv_z,
+                        rsz_tl.w + 6.0 * inv_z,
+                        rsz_tl.h + 6.0 * inv_z,
                     );
                     if del_btn.contains_point(page_pos) {
                         self.delete_focused_field(doc);
                         return AppCommand::Redraw;
                     }
-                    if rsz_hit.contains_point(page_pos) {
+                    if rsz_br_hit.contains_point(page_pos) {
                         if self.mode == AppMode::Insert {
                             self.commit_insert_undo(doc);
                         }
                         self.dragging_field_resize =
-                            Some((fid, focused.rect, focused.field_type, page_pos));
+                            Some((fid, focused.rect, focused.field_type, false, page_pos));
+                        return AppCommand::Redraw;
+                    }
+                    if rsz_tl_hit.contains_point(page_pos) {
+                        if self.mode == AppMode::Insert {
+                            self.commit_insert_undo(doc);
+                        }
+                        self.dragging_field_resize =
+                            Some((fid, focused.rect, focused.field_type, true, page_pos));
                         return AppCommand::Redraw;
                     }
                     let edge_tol = 4.0 * inv_z;
@@ -5265,10 +7460,17 @@ impl AppController {
         self.focused_field = None;
         self.pinned_popover_field = None;
 
-        // Normal mode (or Pen mode with Cursor tool) drag outside a field starts browser-style text selection!
+        // Normal mode (or Pen mode with Cursor tool) drag outside a field performs pure
+        // browser-style PDF/OCR text selection (separate from the Select/Snip tool!).
         if self.mode == AppMode::Normal
             || (self.mode == AppMode::Pen && self.pen_tool == PenToolKind::Cursor)
         {
+            self.selected_strokes.clear();
+            self.selected_shapes.clear();
+            self.selected_fields.clear();
+            self.pending_snip = None;
+            self.selection_start = None;
+            self.selection_rect = None;
             self.text_selection_dragging = true;
             self.text_selection = Some(TextSelection {
                 page_index: self.page_index,
@@ -5282,6 +7484,45 @@ impl AppController {
         AppCommand::None
     }
 
+    fn selected_objects_bbox(&self, doc: &Document) -> Option<Rect> {
+        if self.selected_strokes.is_empty()
+            && self.selected_shapes.is_empty()
+            && self.selected_fields.is_empty()
+        {
+            return None;
+        }
+        let pg = doc.pages.get(self.page_index)?;
+        let mut acc: Option<Rect> = None;
+        for s in &pg.strokes {
+            if self.selected_strokes.contains(&s.id) {
+                if let Some(b) = s.bounding_box() {
+                    acc = Some(match acc {
+                        Some(a) => a.union(&b),
+                        None => b,
+                    });
+                }
+            }
+        }
+        for sh in &pg.shapes {
+            if self.selected_shapes.contains(&sh.id) {
+                let b = sh.bounding_box();
+                acc = Some(match acc {
+                    Some(a) => a.union(&b),
+                    None => b,
+                });
+            }
+        }
+        for f in &pg.fields {
+            if !f.deleted && self.selected_fields.contains(&f.id) {
+                acc = Some(match acc {
+                    Some(a) => a.union(&f.rect),
+                    None => f.rect,
+                });
+            }
+        }
+        acc
+    }
+
     pub fn handle_pointer_motion(
         &mut self,
         doc: &mut Document,
@@ -5292,8 +7533,8 @@ impl AppController {
     ) -> AppCommand {
         self.hover_page_pos = Some(page_pos);
 
-        if let Some((edge, orig_m, start_pos)) = self.dragging_margin {
-            if left_down {
+        if let Some((pidx, edge, orig_m, start_pos, is_screen)) = self.dragging_margin {
+            if left_down && !is_screen {
                 let mut m = orig_m;
                 match edge {
                     MarginEdge::Left => m.left = (orig_m.left + (start_pos.x - page_pos.x)).max(0.0),
@@ -5301,7 +7542,7 @@ impl AppController {
                     MarginEdge::Top => m.top = (orig_m.top + (start_pos.y - page_pos.y)).max(0.0),
                     MarginEdge::Bottom => m.bottom = (orig_m.bottom + (page_pos.y - start_pos.y)).max(0.0),
                 }
-                if let Some(pg) = doc.pages.get_mut(self.page_index) {
+                if let Some(pg) = doc.pages.get_mut(pidx) {
                     pg.margins = m;
                     doc.bump_revision();
                 }
@@ -5326,7 +7567,9 @@ impl AppController {
             }
         }
 
-        if let Some((fid, orig_rect, _orig_type, start_pt)) = self.dragging_field_resize.clone() {
+        if let Some((fid, orig_rect, _orig_type, is_top_left, start_pt)) =
+            self.dragging_field_resize.clone()
+        {
             if left_down {
                 let dx = page_pos.x - start_pt.x;
                 let dy = page_pos.y - start_pt.y;
@@ -5335,8 +7578,19 @@ impl AppController {
                     .get_mut(self.page_index)
                     .and_then(|p| p.find_field_mut(&fid))
                 {
-                    f.rect.w = (orig_rect.w + dx).max(32.0);
-                    f.rect.h = (orig_rect.h + dy).max(16.0);
+                    if is_top_left {
+                        let orig_right = orig_rect.right();
+                        let orig_bottom = orig_rect.bottom();
+                        let new_w = (orig_rect.w - dx).max(32.0);
+                        let new_h = (orig_rect.h - dy).max(16.0);
+                        f.rect.x = orig_right - new_w;
+                        f.rect.y = orig_bottom - new_h;
+                        f.rect.w = new_w;
+                        f.rect.h = new_h;
+                    } else {
+                        f.rect.w = (orig_rect.w + dx).max(32.0);
+                        f.rect.h = (orig_rect.h + dy).max(16.0);
+                    }
                     if f.rect.h >= 34.0 && f.field_type == FieldType::SingleLineText {
                         f.field_type = FieldType::MultiLineText;
                     }
@@ -5520,12 +7774,12 @@ impl AppController {
             return AppCommand::Redraw;
         }
 
-        if let Some((_edge, orig_m, _start)) = self.dragging_margin.take() {
-            if let Some(pg) = doc.pages.get(self.page_index) {
+        if let Some((pidx, _edge, orig_m, _start, _)) = self.dragging_margin.take() {
+            if let Some(pg) = doc.pages.get(pidx) {
                 let final_m = pg.margins;
                 if final_m != orig_m {
                     doc.undo_stack.push(UndoAction::SetMargins {
-                        changes: vec![(self.page_index, orig_m, final_m)],
+                        changes: vec![(pidx, orig_m, final_m)],
                     });
                     doc.dirty = true;
                 }
@@ -5555,7 +7809,7 @@ impl AppController {
             return AppCommand::Redraw;
         }
 
-        if let Some((fid, orig_rect, orig_type, _)) = self.dragging_field_resize.take() {
+        if let Some((fid, orig_rect, orig_type, _, _)) = self.dragging_field_resize.take() {
             if let Some(f) = doc
                 .pages
                 .get(self.page_index)
@@ -5678,7 +7932,8 @@ impl AppController {
                 page_index: self.page_index,
                 field,
             });
-            // Switch cleanly back to Cursor tool and immediately enter Insert mode so the user can type right away!
+            // Switch cleanly back to Cursor tool, dismiss any `f` hint badges, and enter Insert mode!
+            self.clear_hint_mode();
             self.pen_tool = PenToolKind::Cursor;
             self.focused_field = Some(fid);
             self.set_toast("Added Text Field — start typing");
@@ -5702,8 +7957,13 @@ impl AppController {
                         .map(|f| f.id.clone())
                         .collect();
                 }
-                // Snip is built directly into Select: any >= 8x8 marquee captures a crisp PNG
-                // for [Copy PNG | Place Right | Ask AI] alongside [To Text | To Math | +Stamp]!
+                // If user selected ink/shapes, prefer ink quick actions ([To Text | To Math | +Stamp])
+                // over underlying PDF text highlight; otherwise keep extracted PDF text selection!
+                if !self.selected_strokes.is_empty() || !self.selected_shapes.is_empty() {
+                    self.text_selection = None;
+                }
+                // Any >= 8x8 marquee captures a crisp PNG for [Copy PNG | Place Right | Ask AI]
+                // alongside [To Text | To Math | +Stamp] / [Copy | Highlight]!
                 if sel.w >= 8.0 && sel.h >= 8.0 {
                     self.pending_snip = Some((self.page_index, sel));
                     return AppCommand::CaptureSnip {
@@ -5711,11 +7971,15 @@ impl AppController {
                         rect: sel,
                     };
                 }
-                self.set_toast(format!(
-                    "Selected {} stroke(s), {} shape(s)",
-                    self.selected_strokes.len(),
-                    self.selected_shapes.len()
-                ));
+                if !self.selected_strokes.is_empty() || !self.selected_shapes.is_empty() {
+                    self.set_toast(format!(
+                        "Selected {} stroke(s), {} shape(s)",
+                        self.selected_strokes.len(),
+                        self.selected_shapes.len()
+                    ));
+                }
+            } else {
+                self.text_selection = None;
             }
             return AppCommand::Redraw;
         }
@@ -5787,13 +8051,27 @@ impl AppController {
         if self.search_input_active {
             self.search_query.push_str(text);
             self.run_search(doc);
-            self.search_hit_idx = 0;
+            self.pick_nearest_search_hit();
+            if !self.search_hits.is_empty() {
+                return self.jump_to_search_index(self.search_hit_idx);
+            }
             return AppCommand::Redraw;
         }
         if self.mode == AppMode::Command {
             self.command_buffer.push_str(text);
             self.command_suggest_selected = 0;
             return AppCommand::Redraw;
+        }
+        if let Some(after_idx) = self.pending_gap_insert_after {
+            let cfg = AppConfig::default();
+            if let Some(fid) = self.materialize_gap_note_page(doc, &cfg, after_idx) {
+                for ch in text.chars() {
+                    if ch != '\r' {
+                        self.insert_char_in_field(doc, &fid, ch);
+                    }
+                }
+                return AppCommand::Redraw;
+            }
         }
         if self.mode == AppMode::Insert {
             if let Some(fid) = self.focused_field.clone() {
@@ -5804,6 +8082,142 @@ impl AppController {
                     }
                 }
                 return AppCommand::Redraw;
+            }
+        }
+        // OS clipboard paste into Visual selection inside a focused text box (`p` / `P`)
+        if self.mode == AppMode::Visual {
+            if let Some(fid) = self.focused_field.clone() {
+                let clean: String = text.chars().filter(|&c| c != '\r').collect();
+                if let Some((lo, hi)) = self.active_field_selection_range(doc) {
+                    if let Some((old_val, old_mod)) = doc
+                        .pages
+                        .get(self.page_index)
+                        .and_then(|p| p.find_field(&fid))
+                        .map(|f| (f.value.clone(), f.user_modified))
+                    {
+                        let chars: Vec<char> = old_val.chars().collect();
+                        let mut new_val = String::with_capacity(old_val.len() + clean.len());
+                        for &c in &chars[..lo.min(chars.len())] {
+                            new_val.push(c);
+                        }
+                        new_val.push_str(&clean);
+                        let after_pos = lo + clean.chars().count();
+                        for &c in &chars[hi.min(chars.len())..] {
+                            new_val.push(c);
+                        }
+                        doc.execute(UndoAction::SetFieldValue {
+                            page_index: self.page_index,
+                            field_id: fid,
+                            old_value: old_val,
+                            new_value: new_val,
+                            old_user_modified: old_mod,
+                        });
+                        self.insert_cursor = after_pos.saturating_sub(1);
+                        self.insert_selection_anchor = None;
+                        self.visual_linewise = false;
+                        self.mode = AppMode::Normal;
+                        self.text_box_normal = true;
+                        self.set_toast(format!("Pasted {} chars", clean.chars().count()));
+                        return AppCommand::Redraw;
+                    }
+                }
+            }
+        }
+        // OS clipboard paste into Text-Box Normal mode (`p` after cursor / `P` before cursor)
+        if self.mode == AppMode::Normal {
+            if let Some(fid) = self.focused_field.clone() {
+                let clean: String = text.chars().filter(|&c| c != '\r').collect();
+                let before = self.pending_paste_before;
+                let repeat = self.pending_paste_count.max(1).min(100);
+                self.pending_paste_before = false;
+                self.pending_paste_count = 1;
+                if let Some((old_val, old_mod, is_multiline)) = doc
+                    .pages
+                    .get(self.page_index)
+                    .and_then(|p| p.find_field(&fid))
+                    .map(|f| {
+                        (
+                            f.value.clone(),
+                            f.user_modified,
+                            matches!(
+                                f.field_type,
+                                FieldType::MultiLineText
+                                    | FieldType::TableCell
+                                    | FieldType::DrawingMathBox
+                            ) || f.source == FieldSource::Manual,
+                        )
+                    })
+                {
+                    let chars: Vec<char> = old_val.chars().collect();
+                    let len = chars.len();
+                    let cur = self.insert_cursor.min(len);
+                    let linewise = is_multiline && clean.ends_with('\n');
+                    let mut pasted_block = String::with_capacity(clean.len() * repeat);
+                    for _ in 0..repeat {
+                        pasted_block.push_str(&clean);
+                    }
+                    let (new_val, new_cursor) = if linewise {
+                        let body = pasted_block.trim_end_matches('\n');
+                        let (lstart, lend) = vim_line_bounds(&chars, cur);
+                        if before {
+                            let mut s = String::with_capacity(old_val.len() + body.len() + 1);
+                            for &c in &chars[..lstart] {
+                                s.push(c);
+                            }
+                            s.push_str(body);
+                            s.push('\n');
+                            for &c in &chars[lstart..] {
+                                s.push(c);
+                            }
+                            (s, lstart)
+                        } else {
+                            let mut s = String::with_capacity(old_val.len() + body.len() + 1);
+                            for &c in &chars[..lend] {
+                                s.push(c);
+                            }
+                            s.push('\n');
+                            let pos = lend + 1;
+                            s.push_str(body);
+                            for &c in &chars[lend..] {
+                                s.push(c);
+                            }
+                            (s, pos)
+                        }
+                    } else {
+                        let insert_at = if before || len == 0 {
+                            cur
+                        } else if cur < len && chars[cur] != '\n' {
+                            (cur + 1).min(len)
+                        } else {
+                            cur
+                        };
+                        let mut s = String::with_capacity(old_val.len() + pasted_block.len());
+                        for &c in &chars[..insert_at] {
+                            s.push(c);
+                        }
+                        s.push_str(&pasted_block);
+                        let end_pos = insert_at + pasted_block.chars().count();
+                        for &c in &chars[insert_at..] {
+                            s.push(c);
+                        }
+                        (s, end_pos.saturating_sub(1))
+                    };
+                    doc.execute(UndoAction::SetFieldValue {
+                        page_index: self.page_index,
+                        field_id: fid,
+                        old_value: old_val,
+                        new_value: new_val,
+                        old_user_modified: old_mod,
+                    });
+                    self.last_text_edit = Some(LastTextEdit::Paste {
+                        before,
+                        count: repeat,
+                        text: clean,
+                    });
+                    self.insert_cursor = new_cursor;
+                    self.set_toast(format!("Pasted {} chars", pasted_block.chars().count()));
+                    return AppCommand::Redraw;
+                }
             }
         }
         AppCommand::None
@@ -5892,12 +8306,20 @@ impl AppController {
                 || self.mode == AppMode::Command
                 || self.search_input_active
                 || self.stamp_editor_open
-                || self.bookmark_editor_open)
+                || self.bookmark_editor_open
+                || self.pending_gap_insert_after.is_some())
     }
 
     pub fn set_pen_tool(&mut self, tool: PenToolKind) {
+        if tool != PenToolKind::TextField && self.hint_mode {
+            self.clear_hint_mode();
+        }
         if self.pen_tool != tool && matches!(self.pen_tool, PenToolKind::Cursor | PenToolKind::Select) {
             self.clear_all_selections();
+        }
+        if self.pen_tool != tool {
+            self.focused_field = None;
+            self.pinned_popover_field = None;
         }
         if tool != PenToolKind::Eraser && tool != PenToolKind::Pan {
             self.prev_non_eraser_tool = tool;
@@ -6360,6 +8782,18 @@ impl AppController {
         }
     }
 
+    /// Activates Vimium-style `f` field jump hints AND arms a live text box at the cursor
+    /// ready for click/drag placement (placing the text box dismisses all hint badges).
+    fn activate_f_hints_and_textbox(&mut self, doc: &Document) {
+        self.set_pen_tool(PenToolKind::TextField);
+        self.activate_hints(doc);
+        if self.hint_mode {
+            self.set_toast("Type hint key to jump, or click/drag to place text box (Esc to cancel)");
+        } else {
+            self.set_toast("Click or drag to place text box (Esc to cancel)");
+        }
+    }
+
     fn activate_hints(&mut self, doc: &Document) {
         let Some(page) = doc.pages.get(self.page_index) else {
             return;
@@ -6387,94 +8821,255 @@ impl AppController {
     }
 
     pub fn run_search(&mut self, doc: &Document) {
-        const MAX_SEARCH_HITS: usize = 2000;
-        // Find Bar dropdown displays only top results; avoid allocating thousands of unused
-        // snippet `String`s on every keystroke while still returning all hit rects for highlights.
-        const EAGER_SNIPPET_LIMIT: usize = 32;
+        const MAX_SEARCH_HITS: usize = 20_000;
+        const EAGER_SNIPPET_LIMIT: usize = 64;
         self.search_hits.clear();
-        let q_trimmed = self.search_query.trim();
-        if q_trimmed.is_empty() {
+        if self.search_query.trim().is_empty() {
             return;
         }
-        // Lowercase query once on stack for typical queries (<=128 bytes), falling back to heap
-        let mut stack_q = [0u8; 128];
-        let heap_q: String;
-        let q_bytes: &[u8] = if q_trimmed.len() <= stack_q.len() {
-            for (dst, &b) in stack_q.iter_mut().zip(q_trimmed.as_bytes()) {
-                *dst = b.to_ascii_lowercase();
+        // Normalize query to lowercase, collapsing runs of whitespace into a single space
+        // while keeping intentional leading/trailing spaces if the user typed them.
+        let mut norm_q = String::with_capacity(self.search_query.len());
+        let mut prev_ws = false;
+        for ch in self.search_query.chars() {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    norm_q.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                prev_ws = false;
+                for lc in ch.to_lowercase() {
+                    norm_q.push(lc);
+                }
             }
-            &stack_q[..q_trimmed.len()]
-        } else {
-            heap_q = q_trimmed.to_ascii_lowercase();
-            heap_q.as_bytes()
-        };
+        }
+        if norm_q.trim().is_empty() {
+            return;
+        }
+
+        // Reusable per-page scratch buffers (zero churn across pages)
+        let mut page_norm = String::with_capacity(4096);
+        let mut word_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(512);
 
         'pages: for (pidx, pg) in doc.pages.iter().enumerate() {
+            let page_hits_start = self.search_hits.len();
+
+            // 1. Browser-style exact character & multi-word search across OCR / digital PDF words
+            if !pg.ocr_words.is_empty() {
+                let ordered = order_words_into_lines(&pg.ocr_words);
+                page_norm.clear();
+                word_spans.clear();
+                for &(line_idx, word_idx) in &ordered {
+                    let text = pg.ocr_words[word_idx].text.trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if !page_norm.is_empty() && !page_norm.ends_with(' ') {
+                        page_norm.push(' ');
+                    }
+                    let w_start = page_norm.len();
+                    let mut inner_ws = false;
+                    for ch in text.chars() {
+                        if ch.is_whitespace() {
+                            if !inner_ws {
+                                page_norm.push(' ');
+                                inner_ws = true;
+                            }
+                        } else {
+                            inner_ws = false;
+                            for lc in ch.to_lowercase() {
+                                page_norm.push(lc);
+                            }
+                        }
+                    }
+                    let w_end = page_norm.len();
+                    if w_end > w_start {
+                        word_spans.push((word_idx, line_idx, w_start, w_end));
+                    }
+                }
+
+                let mut cursor = 0usize;
+                while cursor <= page_norm.len().saturating_sub(norm_q.len()) {
+                    let Some(rel) = page_norm[cursor..].find(&norm_q) else {
+                        break;
+                    };
+                    let m_start = cursor + rel;
+                    let m_end = m_start + norm_q.len();
+                    cursor = m_end.max(m_start + 1);
+
+                    let first_span = word_spans.partition_point(|&(_, _, _, w_end)| w_end <= m_start);
+                    let mut hit_rects: Vec<Rect> = Vec::with_capacity(2);
+                    let mut last_line: Option<usize> = None;
+                    let mut last_span = first_span;
+
+                    for (si, &(word_idx, line_idx, w_start, w_end)) in
+                        word_spans[first_span..].iter().enumerate()
+                    {
+                        if w_start >= m_end {
+                            break;
+                        }
+                        last_span = first_span + si;
+                        let local_lo = m_start.saturating_sub(w_start);
+                        let local_hi = m_end.min(w_end).saturating_sub(w_start);
+                        if local_lo < local_hi {
+                            let w = &pg.ocr_words[word_idx];
+                            let sub = slice_word_rect_for_norm_range(
+                                w.text.trim(),
+                                w.rect,
+                                local_lo,
+                                local_hi,
+                            );
+                            if last_line == Some(line_idx) {
+                                if let Some(prev) = hit_rects.last_mut() {
+                                    *prev = prev.union(&sub);
+                                }
+                            } else {
+                                hit_rects.push(sub);
+                                last_line = Some(line_idx);
+                            }
+                        }
+                    }
+
+                    if !hit_rects.is_empty() {
+                        let union_rect = hit_rects
+                            .iter()
+                            .copied()
+                            .reduce(|a, b| a.union(&b))
+                            .unwrap();
+                        let snippet = if self.search_hits.len() < EAGER_SNIPPET_LIMIT {
+                            let lo = first_span.saturating_sub(2);
+                            let hi = (last_span + 4).min(word_spans.len());
+                            let mut s = String::new();
+                            for (k, &(widx, _, _, _)) in word_spans[lo..hi].iter().enumerate() {
+                                if k > 0 {
+                                    s.push(' ');
+                                }
+                                s.push_str(pg.ocr_words[widx].text.trim());
+                            }
+                            s
+                        } else {
+                            String::new()
+                        };
+                        self.search_hits.push(SearchHit {
+                            page_index: pidx,
+                            rect: union_rect,
+                            rects: hit_rects,
+                            field_id: None,
+                            snippet,
+                        });
+                        if self.search_hits.len() >= MAX_SEARCH_HITS {
+                            break 'pages;
+                        }
+                    }
+                }
+            }
+
+            // 2. Also search user-typed text inside active FillableFields (exact substring slice
+            //    for single-line fields; fallback to label/prompt only on pages without OCR words).
+            let allow_label_fallback = pg.ocr_words.is_empty();
             for f in &pg.fields {
                 if f.deleted {
                     continue;
                 }
-                let hit = f
-                    .label
-                    .as_deref()
-                    .is_some_and(|s| contains_ascii_icase(s, q_bytes))
-                    || f.prompt
-                        .as_deref()
-                        .is_some_and(|s| contains_ascii_icase(s, q_bytes))
-                    || contains_ascii_icase(&f.value, q_bytes);
-                if hit {
-                    let snippet = if self.search_hits.len() < EAGER_SNIPPET_LIMIT {
-                        if !f.value.is_empty() {
-                            f.value.clone()
-                        } else if let Some(lbl) = &f.label {
-                            lbl.clone()
+                if !f.value.is_empty() {
+                    let val_norm: String = f.value.to_lowercase();
+                    let mut fcur = 0usize;
+                    let mut found_in_value = false;
+                    while fcur <= val_norm.len().saturating_sub(norm_q.len()) {
+                        let Some(rel) = val_norm[fcur..].find(&norm_q) else {
+                            break;
+                        };
+                        found_in_value = true;
+                        let m_start = fcur + rel;
+                        let m_end = m_start + norm_q.len();
+                        fcur = m_end.max(m_start + 1);
+
+                        let sub_rect = if f.field_type == FieldType::SingleLineText
+                            && !f.value.contains('\n')
+                        {
+                            let est_font = f
+                                .font_hint
+                                .as_ref()
+                                .map(|fh| fh.size_pt)
+                                .unwrap_or(11.0)
+                                .clamp(6.0, 24.0);
+                            let total_rel: f32 = f
+                                .value
+                                .chars()
+                                .map(char_rel_width)
+                                .sum::<f32>()
+                                .max(0.5);
+                            let text_w =
+                                (total_rel * est_font * 0.54).min((f.rect.w - 4.0).max(4.0));
+                            let text_box = Rect::new(
+                                f.rect.x + 2.0,
+                                f.rect.y,
+                                text_w.max(4.0),
+                                f.rect.h,
+                            );
+                            slice_word_rect_for_norm_range(&f.value, text_box, m_start, m_end)
                         } else {
-                            f.prompt.clone().unwrap_or_else(|| "Field".to_string())
+                            f.rect
+                        };
+                        let snippet = if self.search_hits.len() < EAGER_SNIPPET_LIMIT {
+                            f.value.clone()
+                        } else {
+                            String::new()
+                        };
+                        self.search_hits.push(SearchHit {
+                            page_index: pidx,
+                            rect: sub_rect,
+                            rects: vec![sub_rect],
+                            field_id: Some(f.id.clone()),
+                            snippet,
+                        });
+                        if self.search_hits.len() >= MAX_SEARCH_HITS {
+                            break 'pages;
                         }
-                    } else {
-                        String::new()
-                    };
-                    self.search_hits.push(SearchHit {
-                        page_index: pidx,
-                        rect: f.rect,
-                        field_id: Some(f.id.clone()),
-                        snippet,
-                    });
-                    if self.search_hits.len() >= MAX_SEARCH_HITS {
-                        break 'pages;
+                    }
+                    if found_in_value {
+                        continue;
+                    }
+                }
+                if allow_label_fallback {
+                    let hit_label = f
+                        .label
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(&norm_q))
+                        || f.prompt
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(&norm_q));
+                    if hit_label {
+                        let snippet = if self.search_hits.len() < EAGER_SNIPPET_LIMIT {
+                            f.label
+                                .clone()
+                                .or_else(|| f.prompt.clone())
+                                .unwrap_or_else(|| "Field".to_string())
+                        } else {
+                            String::new()
+                        };
+                        self.search_hits.push(SearchHit {
+                            page_index: pidx,
+                            rect: f.rect,
+                            rects: vec![f.rect],
+                            field_id: Some(f.id.clone()),
+                            snippet,
+                        });
+                        if self.search_hits.len() >= MAX_SEARCH_HITS {
+                            break 'pages;
+                        }
                     }
                 }
             }
-            let words = &pg.ocr_words;
-            for (wi, w) in words.iter().enumerate() {
-                if contains_ascii_icase(&w.text, q_bytes) {
-                    // Build surrounding context snippet directly without intermediate `Vec<&str>`
-                    // for the visible dropdown hits; keep remaining hits zero-alloc.
-                    let snippet = if self.search_hits.len() < EAGER_SNIPPET_LIMIT {
-                        let lo = wi.saturating_sub(2);
-                        let hi = (wi + 4).min(words.len());
-                        let cap: usize = words[lo..hi].iter().map(|x| x.text.len() + 1).sum();
-                        let mut s = String::with_capacity(cap);
-                        for (k, x) in words[lo..hi].iter().enumerate() {
-                            if k > 0 {
-                                s.push(' ');
-                            }
-                            s.push_str(&x.text);
-                        }
-                        s
-                    } else {
-                        String::new()
-                    };
-                    self.search_hits.push(SearchHit {
-                        page_index: pidx,
-                        rect: w.rect,
-                        field_id: None,
-                        snippet,
-                    });
-                    if self.search_hits.len() >= MAX_SEARCH_HITS {
-                        break 'pages;
-                    }
-                }
+
+            // Sort this page's combined OCR + Field hits into natural reading order (top->bottom, left->right)
+            if self.search_hits.len() > page_hits_start + 1 {
+                self.search_hits[page_hits_start..].sort_by(|a, b| {
+                    let ya = (a.rect.center().y / 6.0).round() as i32;
+                    let yb = (b.rect.center().y / 6.0).round() as i32;
+                    ya.cmp(&yb).then_with(|| a.rect.x.total_cmp(&b.rect.x))
+                });
             }
         }
     }
@@ -6853,6 +9448,35 @@ impl AppController {
             },
         );
     }
+
+    /// Sets the text color of the active highlighted text range inside the focused field
+    /// (or the entire focused text field if no range is highlighted), as a single undoable action.
+    pub fn set_text_color(&mut self, doc: &mut Document, config: &mut AppConfig, color: [u8; 4]) {
+        self.apply_text_style_patch(
+            doc,
+            config,
+            crate::model::TextStylePatch {
+                color: Some([color[0], color[1], color[2], 255]),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Returns the explicit text color at the start of the active selection (or focused field), if any.
+    pub fn active_text_color(&self, doc: &Document) -> Option<[u8; 4]> {
+        let fid = self.focused_field.as_ref()?;
+        let field = doc.pages.get(self.page_index)?.find_field(fid)?;
+        if let Some((lo, _hi)) = self.active_field_selection_range(doc) {
+            for sp in field.style_spans.iter().rev() {
+                if lo >= sp.start_char && lo < sp.end_char {
+                    if let Some(c) = sp.color {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+        field.font_hint.as_ref().and_then(|h| h.color)
+    }
 }
 
 /// Finds the previous word boundary (char index) before `cursor` for `Ctrl+Backspace` / `Ctrl+Left`.
@@ -6940,7 +9564,143 @@ fn move_cursor_vertical_line(text: &str, cursor: usize, dir: i32) -> usize {
     (start + col).min(end).min(len.saturating_sub(1))
 }
 
+/// Proportional relative character advance weight used to slice an `OcrWord` bounding box
+/// into exact per-character / substring highlights (so searching `"p"` in `"part"` highlights
+/// ONLY the `'p'`, not the whole word `"part"`).
+#[inline]
+fn char_rel_width(ch: char) -> f32 {
+    match ch {
+        'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.40,
+        '1' | 'j' | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\' | '-' => 0.58,
+        ' ' => 0.52,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' | '—' | '–' => 1.42,
+        'A'..='Z' => 1.12,
+        c if (c as u32) >= 0x2E80 => 1.80, // CJK / fullwidth glyphs
+        _ => 1.0,
+    }
+}
+
+/// Slices `word_rect` horizontally to cover ONLY the byte span `[norm_start..norm_end)` within
+/// the lowercase-normalized `word_text`.
+fn slice_word_rect_for_norm_range(
+    word_text: &str,
+    word_rect: Rect,
+    norm_start: usize,
+    norm_end: usize,
+) -> Rect {
+    if word_text.is_empty() || word_rect.w <= 0.0 || norm_start >= norm_end {
+        return word_rect;
+    }
+    let mut total_w = 0.0_f32;
+    let mut x0_w = 0.0_f32;
+    let mut x1_w = 0.0_f32;
+    let mut norm_pos = 0usize;
+    let mut inner_ws = false;
+
+    for ch in word_text.chars() {
+        let adv_bytes = if ch.is_whitespace() {
+            if inner_ws {
+                continue;
+            }
+            inner_ws = true;
+            1usize
+        } else {
+            inner_ws = false;
+            ch.to_lowercase().map(|lc| lc.len_utf8()).sum::<usize>()
+        };
+        let cw = char_rel_width(ch);
+        let ch_start = norm_pos;
+        let ch_end = norm_pos + adv_bytes;
+        if ch_end <= norm_start {
+            x0_w += cw;
+            x1_w += cw;
+        } else if ch_start < norm_end {
+            if ch_start < norm_start && adv_bytes > 0 {
+                let frac = (norm_start - ch_start) as f32 / adv_bytes as f32;
+                x0_w += cw * frac;
+            }
+            let covered_end = ch_end.min(norm_end);
+            let frac_end = if adv_bytes > 0 {
+                (covered_end - ch_start) as f32 / adv_bytes as f32
+            } else {
+                1.0
+            };
+            x1_w = total_w + cw * frac_end;
+        }
+        total_w += cw;
+        norm_pos = ch_end;
+    }
+
+    if total_w <= 1e-4 {
+        return word_rect;
+    }
+    let f0 = (x0_w / total_w).clamp(0.0, 1.0);
+    let f1 = (x1_w / total_w).clamp(f0, 1.0);
+    let x0 = word_rect.x + word_rect.w * f0;
+    let w = (word_rect.w * (f1 - f0)).max(2.0).min((word_rect.right() - x0).max(2.0));
+    Rect::new(x0, word_rect.y, w, word_rect.h)
+}
+
+/// Groups a page's `OcrWord`s into visual reading-order lines (top-to-bottom, left-to-right),
+/// returning `(line_idx, word_idx)` pairs.
+fn order_words_into_lines(words: &[crate::model::OcrWord]) -> Vec<(usize, usize)> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut by_y: Vec<usize> = (0..words.len()).collect();
+    by_y.sort_by(|&a, &b| {
+        words[a]
+            .rect
+            .center()
+            .y
+            .total_cmp(&words[b].rect.center().y)
+            .then_with(|| words[a].rect.x.total_cmp(&words[b].rect.x))
+    });
+
+    struct LineBuf {
+        avg_y: f32,
+        avg_h: f32,
+        words: Vec<usize>,
+    }
+    let mut lines: Vec<LineBuf> = Vec::with_capacity((words.len() / 6).max(8));
+    for wi in by_y {
+        let r = words[wi].rect;
+        let cy = r.center().y;
+        let placed = if let Some(last) = lines.last_mut() {
+            let tol = (last.avg_h.max(r.h) * 0.55).max(3.5);
+            if (cy - last.avg_y).abs() <= tol {
+                let n = last.words.len() as f32;
+                last.avg_y = (last.avg_y * n + cy) / (n + 1.0);
+                last.avg_h = (last.avg_h * n + r.h.max(4.0)) / (n + 1.0);
+                last.words.push(wi);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !placed {
+            lines.push(LineBuf {
+                avg_y: cy,
+                avg_h: r.h.max(4.0),
+                words: vec![wi],
+            });
+        }
+    }
+    let mut out = Vec::with_capacity(words.len());
+    for (line_idx, mut line) in lines.into_iter().enumerate() {
+        line.words
+            .sort_by(|&a, &b| words[a].rect.x.total_cmp(&words[b].rect.x));
+        for wi in line.words {
+            out.push((line_idx, wi));
+        }
+    }
+    out
+}
+
 /// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be pre-lowercased).
+#[allow(dead_code)]
 #[inline]
 fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
     let hb = haystack.as_bytes();
@@ -7390,6 +10150,75 @@ pub fn place_snip_right_with_answer_box(
     Some(answer_id)
 }
 
+/// Inserts a new expandable ~1/3-height blank note page directly below `page_index` (matching
+/// the normal PDF page width), places the snipped PNG in the top-left corner, and creates an
+/// editable answer text field right underneath it.
+pub fn place_snip_new_page_with_answer_box(
+    doc: &mut Document,
+    page_index: usize,
+    snip_rect: Rect,
+    png_bytes: Vec<u8>,
+    px_w: u32,
+    px_h: u32,
+    guide: PageGuide,
+) -> Option<(usize, FieldId)> {
+    let pg = doc.pages.get(page_index)?;
+    let page_w = pg.effective_base_width();
+    let normal_h = pg.effective_base_height();
+    let pad = 16.0_f32;
+    let max_img_w = (page_w - pad * 2.0).max(120.0);
+    let img_w = snip_rect.w.clamp(80.0, max_img_w);
+    let aspect = px_h as f32 / px_w.max(1) as f32;
+    let img_h = (img_w * aspect).clamp(28.0, normal_h * 0.50);
+
+    // ~1/3 of a normal PDF page height, guaranteed enough writing room under the snip & expandable!
+    let page_h = (normal_h / 3.0).max(img_h + 110.0);
+    let new_idx = (page_index + 1).min(doc.pages.len());
+    let new_page = PageState::new_blank(page_w, page_h, guide);
+
+    let dest_rect = Rect::new(pad, pad, img_w, img_h);
+    let tb_y = dest_rect.bottom() + 10.0;
+    let tb_h = (page_h - pad - tb_y).max(76.0);
+    let tb_rect = Rect::new(pad, tb_y, (page_w - pad * 2.0).max(120.0), tb_h);
+    let mut answer_field = FillableField::new(
+        new_idx,
+        tb_rect,
+        FieldType::MultiLineText,
+        FieldSource::Manual,
+    );
+    answer_field.font_hint = Some(crate::model::FontHint::new(
+        crate::model::FontFamilyHint::Sans,
+        11.5,
+        None,
+    ));
+    let answer_id = answer_field.id.clone();
+
+    let img_id = doc.alloc_id();
+    let placed = crate::model::PlacedImage {
+        id: format!("img_{}", img_id),
+        rect: dest_rect,
+        png_bytes,
+        width_px: px_w,
+        height_px: px_h,
+    };
+
+    doc.execute(UndoAction::Batch(vec![
+        UndoAction::InsertBlankPage {
+            page_index: new_idx,
+            page: new_page,
+        },
+        UndoAction::AddPlacedImage {
+            page_index: new_idx,
+            image: placed,
+        },
+        UndoAction::AddField {
+            page_index: new_idx,
+            field: answer_field,
+        },
+    ]));
+    Some((new_idx, answer_id))
+}
+
 struct CachedPdfEntry {
     fname: String,
     low: String,
@@ -7612,4 +10441,478 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
         ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
         ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Text-Box Vim Grammar Motion & Text-Object Helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn vim_char_class(c: char, big_word: bool) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if big_word || c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Returns `(line_start, line_end_before_newline)` for char index `idx`.
+fn vim_line_bounds(chars: &[char], idx: usize) -> (usize, usize) {
+    let len = chars.len();
+    let p = idx.min(len);
+    let mut start = p;
+    while start > 0 && chars[start - 1] != '\n' {
+        start -= 1;
+    }
+    let mut end = p;
+    while end < len && chars[end] != '\n' {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn vim_first_non_blank(chars: &[char], idx: usize) -> usize {
+    let (start, end) = vim_line_bounds(chars, idx);
+    let mut p = start;
+    while p < end && (chars[p] == ' ' || chars[p] == '\t') {
+        p += 1;
+    }
+    p
+}
+
+fn vim_next_word_start(chars: &[char], idx: usize, big_word: bool) -> usize {
+    let len = chars.len();
+    if len == 0 || idx >= len {
+        return len;
+    }
+    let mut p = idx;
+    let cls = vim_char_class(chars[p], big_word);
+    if cls != 0 {
+        while p < len && vim_char_class(chars[p], big_word) == cls {
+            p += 1;
+        }
+    }
+    while p < len && chars[p].is_whitespace() {
+        p += 1;
+    }
+    p
+}
+
+fn vim_prev_word_start(chars: &[char], idx: usize, big_word: bool) -> usize {
+    if chars.is_empty() || idx == 0 {
+        return 0;
+    }
+    let mut p = idx.min(chars.len());
+    while p > 0 && chars[p - 1].is_whitespace() {
+        p -= 1;
+    }
+    if p == 0 {
+        return 0;
+    }
+    let cls = vim_char_class(chars[p - 1], big_word);
+    while p > 0 && vim_char_class(chars[p - 1], big_word) == cls {
+        p -= 1;
+    }
+    p
+}
+
+fn vim_word_end(chars: &[char], idx: usize, big_word: bool) -> usize {
+    let len = chars.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut p = (idx + 1).min(len);
+    while p < len && chars[p].is_whitespace() {
+        p += 1;
+    }
+    if p >= len {
+        return len.saturating_sub(1);
+    }
+    let cls = vim_char_class(chars[p], big_word);
+    while p + 1 < len && vim_char_class(chars[p + 1], big_word) == cls {
+        p += 1;
+    }
+    p
+}
+
+fn vim_find_char_on_line(
+    chars: &[char],
+    idx: usize,
+    kind: char,
+    target: char,
+    count: usize,
+) -> Option<usize> {
+    let (lstart, lend) = vim_line_bounds(chars, idx);
+    let mut rem = count.max(1);
+    match kind {
+        'f' | 't' => {
+            for p in (idx + 1)..lend {
+                if chars[p] == target {
+                    rem -= 1;
+                    if rem == 0 {
+                        return Some(if kind == 't' { p.saturating_sub(1) } else { p });
+                    }
+                }
+            }
+            None
+        }
+        'F' | 'T' => {
+            for p in (lstart..idx).rev() {
+                if chars[p] == target {
+                    rem -= 1;
+                    if rem == 0 {
+                        return Some(if kind == 'T' { (p + 1).min(lend) } else { p });
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn vim_matching_bracket(chars: &[char], idx: usize) -> Option<usize> {
+    if chars.is_empty() {
+        return None;
+    }
+    let (_, lend) = vim_line_bounds(chars, idx);
+    let mut start = idx.min(chars.len() - 1);
+    let is_delim = |c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}');
+    if !is_delim(chars[start]) {
+        // Vim `%` scans forward on current line for the first bracket
+        let mut found = None;
+        for p in start..lend {
+            if is_delim(chars[p]) {
+                found = Some(p);
+                break;
+            }
+        }
+        start = found?;
+    }
+    let (open, close, forward) = match chars[start] {
+        '(' => ('(', ')', true),
+        '[' => ('[', ']', true),
+        '{' => ('{', '}', true),
+        ')' => ('(', ')', false),
+        ']' => ('[', ']', false),
+        '}' => ('{', '}', false),
+        _ => return None,
+    };
+    let mut depth = 0i32;
+    if forward {
+        for p in start..chars.len() {
+            if chars[p] == open {
+                depth += 1;
+            } else if chars[p] == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(p);
+                }
+            }
+        }
+    } else {
+        for p in (0..=start).rev() {
+            if chars[p] == close {
+                depth += 1;
+            } else if chars[p] == open {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn vim_paragraph_motion(chars: &[char], idx: usize, forward: bool) -> usize {
+    let len = chars.len();
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        let mut p = idx.min(len - 1);
+        while p + 1 < len {
+            if chars[p] == '\n' && chars[p + 1] == '\n' {
+                return (p + 1).min(len - 1);
+            }
+            p += 1;
+        }
+        len - 1
+    } else {
+        let mut p = idx.min(len - 1);
+        while p > 1 {
+            p -= 1;
+            if chars[p] == '\n' && chars[p - 1] == '\n' {
+                return p;
+            }
+        }
+        0
+    }
+}
+
+fn vim_line_start_by_index(chars: &[char], line_no: usize) -> usize {
+    if line_no == 0 {
+        return 0;
+    }
+    let mut cur_line = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\n' {
+            cur_line += 1;
+            if cur_line == line_no {
+                return (i + 1).min(chars.len());
+            }
+        }
+    }
+    vim_line_bounds(chars, chars.len().saturating_sub(1)).0
+}
+
+fn vim_linewise_range(chars: &[char], a: usize, b: usize) -> (usize, usize) {
+    let (lo_i, hi_i) = if a <= b { (a, b) } else { (b, a) };
+    let (lo, _) = vim_line_bounds(chars, lo_i);
+    let (_, hi_end) = vim_line_bounds(chars, hi_i);
+    let hi = if hi_end < chars.len() && chars[hi_end] == '\n' {
+        hi_end + 1
+    } else {
+        hi_end
+    };
+    (lo, hi)
+}
+
+fn vim_count_lines_range(chars: &[char], cur: usize, count: usize) -> (usize, usize) {
+    let (lo, mut hi) = vim_line_bounds(chars, cur);
+    let mut lines_left = count.max(1);
+    loop {
+        if hi < chars.len() && chars[hi] == '\n' {
+            hi += 1;
+        }
+        lines_left -= 1;
+        if lines_left == 0 || hi >= chars.len() {
+            break;
+        }
+        while hi < chars.len() && chars[hi] != '\n' {
+            hi += 1;
+        }
+    }
+    (lo, hi)
+}
+
+fn vim_text_object_range(
+    chars: &[char],
+    cur: usize,
+    around: bool,
+    obj: char,
+) -> Option<(usize, usize)> {
+    let len = chars.len();
+    if len == 0 {
+        return None;
+    }
+    let cur = cur.min(len - 1);
+    match obj {
+        'w' | 'W' => {
+            let big = obj == 'W';
+            let cls = vim_char_class(chars[cur], big);
+            let mut lo = cur;
+            while lo > 0 && vim_char_class(chars[lo - 1], big) == cls {
+                lo -= 1;
+            }
+            let mut hi = cur + 1;
+            while hi < len && vim_char_class(chars[hi], big) == cls {
+                hi += 1;
+            }
+            if around && cls != 0 {
+                let mut hi2 = hi;
+                while hi2 < len && (chars[hi2] == ' ' || chars[hi2] == '\t') {
+                    hi2 += 1;
+                }
+                if hi2 > hi {
+                    hi = hi2;
+                } else {
+                    while lo > 0 && (chars[lo - 1] == ' ' || chars[lo - 1] == '\t') {
+                        lo -= 1;
+                    }
+                }
+            }
+            Some((lo, hi))
+        }
+        '"' | '\'' | '`' => {
+            let (lstart, lend) = vim_line_bounds(chars, cur);
+            let quotes: Vec<usize> = (lstart..lend).filter(|&i| chars[i] == obj).collect();
+            for pair in quotes.chunks_exact(2) {
+                if cur <= pair[1] {
+                    let (lo, hi) = if around {
+                        (pair[0], pair[1] + 1)
+                    } else {
+                        (pair[0] + 1, pair[1])
+                    };
+                    return Some((lo, hi));
+                }
+            }
+            None
+        }
+        '(' | ')' | 'b' | '[' | ']' | '{' | '}' | 'B' | '<' | '>' => {
+            let (open, close) = match obj {
+                '(' | ')' | 'b' => ('(', ')'),
+                '[' | ']' => ('[', ']'),
+                '{' | '}' | 'B' => ('{', '}'),
+                _ => ('<', '>'),
+            };
+            // Search backward for unmatched `open`
+            let mut depth = 0i32;
+            let mut open_idx = None;
+            for p in (0..=cur).rev() {
+                if chars[p] == close && p != cur {
+                    depth += 1;
+                } else if chars[p] == open {
+                    if depth == 0 {
+                        open_idx = Some(p);
+                        break;
+                    }
+                    depth -= 1;
+                }
+            }
+            let oi = open_idx?;
+            let mut d2 = 0i32;
+            for p in oi..len {
+                if chars[p] == open {
+                    d2 += 1;
+                } else if chars[p] == close {
+                    d2 -= 1;
+                    if d2 == 0 {
+                        return Some(if around { (oi, p + 1) } else { (oi + 1, p) });
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn vim_operator_motion_range(
+    chars: &[char],
+    cur: usize,
+    key: KeyInput,
+    count: usize,
+    is_change: bool,
+    last_find: Option<(char, char)>,
+) -> Option<(usize, usize, bool)> {
+    let len = chars.len();
+    let max_idx = len.saturating_sub(1);
+    match key {
+        KeyInput::Char('h') | KeyInput::Left => {
+            let (lstart, _) = vim_line_bounds(chars, cur);
+            Some((cur.saturating_sub(count).max(lstart), cur, false))
+        }
+        KeyInput::Char('l') | KeyInput::Right => {
+            let (_, lend) = vim_line_bounds(chars, cur);
+            Some((cur, (cur + count).min(lend), false))
+        }
+        KeyInput::Char('j') | KeyInput::Down => {
+            let (lo, hi) = vim_count_lines_range(chars, cur, count + 1);
+            Some((lo, hi, true))
+        }
+        KeyInput::Char('k') | KeyInput::Up => {
+            let mut pos = cur;
+            let s: String = chars.iter().collect();
+            for _ in 0..count {
+                pos = move_cursor_vertical_line(&s, pos, -1);
+            }
+            let (lo, hi) = vim_linewise_range(chars, pos, cur);
+            Some((lo, hi, true))
+        }
+        KeyInput::Char('w') | KeyInput::Char('W') => {
+            let big = key == KeyInput::Char('W');
+            let mut pos = cur;
+            if is_change && count == 1 && cur < len && !chars[cur].is_whitespace() {
+                // Classic Vim `cw` acts like `ce` (preserves trailing whitespace)!
+                let end = vim_word_end(chars, cur, big);
+                return Some((cur, (end + 1).min(len), false));
+            }
+            for _ in 0..count {
+                pos = vim_next_word_start(chars, pos, big);
+            }
+            Some((cur, pos.min(len), false))
+        }
+        KeyInput::Char('b') | KeyInput::Char('B') => {
+            let big = key == KeyInput::Char('B');
+            let mut pos = cur;
+            for _ in 0..count {
+                pos = vim_prev_word_start(chars, pos, big);
+            }
+            Some((pos, cur, false))
+        }
+        KeyInput::Char('e') | KeyInput::Char('E') => {
+            let big = key == KeyInput::Char('E');
+            let mut pos = cur;
+            for _ in 0..count {
+                pos = vim_word_end(chars, pos, big);
+            }
+            Some((cur, (pos + 1).min(len), false))
+        }
+        KeyInput::Char('0') | KeyInput::Home => {
+            let (lstart, _) = vim_line_bounds(chars, cur);
+            Some((lstart, cur, false))
+        }
+        KeyInput::Char('^') => {
+            let pos = vim_first_non_blank(chars, cur);
+            if pos <= cur {
+                Some((pos, cur, false))
+            } else {
+                Some((cur, pos, false))
+            }
+        }
+        KeyInput::Char('$') | KeyInput::End => {
+            let (_, lend) = vim_line_bounds(chars, cur);
+            Some((cur, lend, false))
+        }
+        KeyInput::Char('G') => {
+            let (lo, hi) = vim_linewise_range(chars, cur, max_idx);
+            Some((lo, hi, true))
+        }
+        KeyInput::Char('%') => {
+            let dest = vim_matching_bracket(chars, cur)?;
+            if dest >= cur {
+                Some((cur, (dest + 1).min(len), false))
+            } else {
+                Some((dest, (cur + 1).min(len), false))
+            }
+        }
+        KeyInput::Char('{') => {
+            let mut pos = cur;
+            for _ in 0..count {
+                pos = vim_paragraph_motion(chars, pos, false);
+            }
+            Some((pos, cur, false))
+        }
+        KeyInput::Char('}') => {
+            let mut pos = cur;
+            for _ in 0..count {
+                pos = vim_paragraph_motion(chars, pos, true);
+            }
+            Some((cur, (pos + 1).min(len), false))
+        }
+        KeyInput::Char(';') | KeyInput::Char(',') => {
+            let (kind, target) = last_find?;
+            let eff = if key == KeyInput::Char(',') {
+                match kind {
+                    'f' => 'F',
+                    'F' => 'f',
+                    't' => 'T',
+                    _ => 't',
+                }
+            } else {
+                kind
+            };
+            let dest = vim_find_char_on_line(chars, cur, eff, target, count)?;
+            if dest >= cur {
+                Some((cur, (dest + 1).min(len), false))
+            } else {
+                Some((dest, cur, false))
+            }
+        }
+        _ => None,
+    }
 }

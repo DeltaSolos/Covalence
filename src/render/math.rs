@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::Pixmap;
 
 use crate::model::{FontFamilyHint, Point, Rect};
-use crate::render::text::{draw_text_rgba, measure_text_width, FontAtlas};
+use crate::render::text::{
+    draw_handwritten_text_rgba, draw_text_rgba, handwritten_font_cache_ptr,
+    handwritten_line_metrics, measure_handwritten_text_width, measure_text_width, FontAtlas,
+};
 
 const LATEX_PARSE_CACHE_CAP: usize = 64;
 const MATH_LAYOUT_CACHE_CAP: usize = 16;
@@ -145,6 +148,7 @@ struct LayoutCacheKey {
     avail_h_q: i32,
     base_px_q: i32,
     min_px_q: i32,
+    handwritten: bool,
 }
 
 struct CachedMathLayout {
@@ -862,15 +866,47 @@ fn lookup_latex_symbol(cmd: &str) -> String {
 }
 
 #[inline]
-fn serif_asc_desc(atlas: &FontAtlas, px: f32) -> (f32, f32) {
-    let (base_asc, base_desc, _) = atlas.line_metrics(FontFamilyHint::Serif, px);
+fn math_asc_desc(atlas: &FontAtlas, px: f32, handwritten: bool) -> (f32, f32) {
+    let (base_asc, base_desc, _) = if handwritten {
+        handwritten_line_metrics(atlas, px)
+    } else {
+        atlas.line_metrics(FontFamilyHint::Serif, px)
+    };
     (base_asc.max(px * 0.72), base_desc.abs().max(px * 0.22))
+}
+
+#[inline]
+fn measure_math_str(atlas: &FontAtlas, s: &str, px: f32, handwritten: bool) -> f32 {
+    if handwritten {
+        measure_handwritten_text_width(atlas, s, px)
+    } else {
+        measure_text_width(atlas, FontFamilyHint::Serif, s, px)
+    }
+}
+
+#[inline]
+fn draw_math_str(
+    pixmap: &mut Pixmap,
+    atlas: &FontAtlas,
+    s: &str,
+    x: f32,
+    baseline_y: f32,
+    px: f32,
+    color: [u8; 4],
+    handwritten: bool,
+) {
+    let mut pm = pixmap.as_mut();
+    if handwritten {
+        draw_handwritten_text_rgba(&mut pm, atlas, s, x, baseline_y, px, color);
+    } else {
+        draw_text_rgba(&mut pm, atlas, FontFamilyHint::Serif, s, x, baseline_y, px, color);
+    }
 }
 
 /// Measures a `MathNode` at font size `px` using `FontAtlas`.
 pub fn measure_math_node(atlas: &FontAtlas, node: &MathNode, px: f32) -> MathBoxMetrics {
-    let (asc, desc) = serif_asc_desc(atlas, px);
-    measure_math_node_fast(atlas, node, px, asc, desc)
+    let (asc, desc) = math_asc_desc(atlas, px, false);
+    measure_math_node_fast(atlas, node, px, asc, desc, false)
 }
 
 fn measure_math_node_fast(
@@ -879,15 +915,15 @@ fn measure_math_node_fast(
     px: f32,
     asc: f32,
     desc: f32,
+    handwritten: bool,
 ) -> MathBoxMetrics {
-    let family = FontFamilyHint::Serif;
     match node {
         MathNode::Text(s) | MathNode::Symbol(s) => {
             let is_big_op = matches!(s.as_str(), "∑" | "∏" | "∫" | "∮");
             if is_big_op {
                 let eff_px = px * 1.45;
-                let w = measure_text_width(atlas, family, s, eff_px);
-                let (a, d) = serif_asc_desc(atlas, eff_px);
+                let w = measure_math_str(atlas, s, eff_px, handwritten);
+                let (a, d) = math_asc_desc(atlas, eff_px, handwritten);
                 MathBoxMetrics {
                     width: w,
                     ascent: a,
@@ -895,7 +931,7 @@ fn measure_math_node_fast(
                 }
             } else {
                 MathBoxMetrics {
-                    width: measure_text_width(atlas, family, s, px),
+                    width: measure_math_str(atlas, s, px, handwritten),
                     ascent: asc,
                     descent: desc,
                 }
@@ -906,7 +942,7 @@ fn measure_math_node_fast(
             let mut max_a = asc * 0.8;
             let mut max_d = desc * 0.8;
             for item in items {
-                let m = measure_math_node_fast(atlas, item, px, asc, desc);
+                let m = measure_math_node_fast(atlas, item, px, asc, desc, handwritten);
                 w += m.width;
                 max_a = max_a.max(m.ascent);
                 max_d = max_d.max(m.descent);
@@ -919,9 +955,9 @@ fn measure_math_node_fast(
         }
         MathNode::Frac(num, den) => {
             let sub_px = (px * 0.82).max(6.0);
-            let (sa, sd) = serif_asc_desc(atlas, sub_px);
-            let nm = measure_math_node_fast(atlas, num, sub_px, sa, sd);
-            let dm = measure_math_node_fast(atlas, den, sub_px, sa, sd);
+            let (sa, sd) = math_asc_desc(atlas, sub_px, handwritten);
+            let nm = measure_math_node_fast(atlas, num, sub_px, sa, sd, handwritten);
+            let dm = measure_math_node_fast(atlas, den, sub_px, sa, sd, handwritten);
             let pad_x = px * 0.22;
             let axis = px * 0.30;
             let gap = px * 0.14;
@@ -932,12 +968,12 @@ fn measure_math_node_fast(
             }
         }
         MathNode::Sqrt { index, radicand } => {
-            let rm = measure_math_node_fast(atlas, radicand, px, asc, desc);
+            let rm = measure_math_node_fast(atlas, radicand, px, asc, desc, handwritten);
             let hook_w = px * 0.55;
             let idx_w = index.as_ref().map_or(0.0, |idx| {
                 let idx_px = (px * 0.55).max(5.0);
-                let (ia, id) = serif_asc_desc(atlas, idx_px);
-                measure_math_node_fast(atlas, idx, idx_px, ia, id).width * 0.65
+                let (ia, id) = math_asc_desc(atlas, idx_px, handwritten);
+                measure_math_node_fast(atlas, idx, idx_px, ia, id, handwritten).width * 0.65
             });
             MathBoxMetrics {
                 width: idx_w + hook_w + rm.width + px * 0.16,
@@ -946,19 +982,19 @@ fn measure_math_node_fast(
             }
         }
         MathNode::Script { base, sub, sup } => {
-            let bm = measure_math_node_fast(atlas, base, px, asc, desc);
+            let bm = measure_math_node_fast(atlas, base, px, asc, desc, handwritten);
             let spx = (px * 0.68).max(5.5);
             let (sa, sd) = if sub.is_some() || sup.is_some() {
-                serif_asc_desc(atlas, spx)
+                math_asc_desc(atlas, spx, handwritten)
             } else {
                 (asc, desc)
             };
             let subm = sub
                 .as_ref()
-                .map(|n| measure_math_node_fast(atlas, n, spx, sa, sd));
+                .map(|n| measure_math_node_fast(atlas, n, spx, sa, sd, handwritten));
             let supm = sup
                 .as_ref()
-                .map(|n| measure_math_node_fast(atlas, n, spx, sa, sd));
+                .map(|n| measure_math_node_fast(atlas, n, spx, sa, sd, handwritten));
             let sw = subm
                 .map_or(0.0, |m| m.width)
                 .max(supm.map_or(0.0, |m| m.width));
@@ -970,14 +1006,19 @@ fn measure_math_node_fast(
             if let Some(sm) = subm {
                 d = d.max(bm.descent + sm.height() * 0.55);
             }
+            let trail = if sub.is_some() || sup.is_some() {
+                px * 0.22
+            } else {
+                0.0
+            };
             MathBoxMetrics {
-                width: bm.width + sw + px * 0.08,
+                width: bm.width + sw + trail,
                 ascent: a,
                 descent: d,
             }
         }
         MathNode::Accent { inner, .. } => {
-            let im = measure_math_node_fast(atlas, inner, px, asc, desc);
+            let im = measure_math_node_fast(atlas, inner, px, asc, desc, handwritten);
             MathBoxMetrics {
                 width: im.width.max(px * 0.45),
                 ascent: im.ascent + px * 0.28,
@@ -985,7 +1026,7 @@ fn measure_math_node_fast(
             }
         }
         MathNode::Delimited { open, close, inner } => {
-            let im = measure_math_node_fast(atlas, inner, px, asc, desc);
+            let im = measure_math_node_fast(atlas, inner, px, asc, desc, handwritten);
             let dw = if *open != ' ' { px * 0.35 } else { 0.0 }
                 + if *close != ' ' { px * 0.35 } else { 0.0 };
             MathBoxMetrics {
@@ -996,7 +1037,7 @@ fn measure_math_node_fast(
         }
         MathNode::Matrix { open, close, rows } => {
             let cell_px = (px * 0.84).max(6.0);
-            let (ca, cd) = serif_asc_desc(atlas, cell_px);
+            let (ca, cd) = math_asc_desc(atlas, cell_px, handwritten);
             let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
             let mut col_w_stack = [0.0_f32; 16];
             let mut col_w_heap = Vec::new();
@@ -1012,7 +1053,7 @@ fn measure_math_node_fast(
             for row in rows {
                 let mut rh = cell_px;
                 for (c, cell) in row.iter().enumerate() {
-                    let cm = measure_math_node_fast(atlas, cell, cell_px, ca, cd);
+                    let cm = measure_math_node_fast(atlas, cell, cell_px, ca, cd, handwritten);
                     col_w[c] = col_w[c].max(cm.width);
                     rh = rh.max(cm.height());
                 }
@@ -1044,19 +1085,19 @@ fn measure_into_arena(
     px: f32,
     asc: f32,
     desc: f32,
+    handwritten: bool,
     arena: &mut MathLayoutArena,
 ) -> MathBoxMetrics {
     let my_idx = arena.nodes.len();
     arena.nodes.push(MeasuredNodeEntry::default());
-    let family = FontFamilyHint::Serif;
 
     let metrics = match node {
         MathNode::Text(s) | MathNode::Symbol(s) => {
             let is_big_op = matches!(s.as_str(), "∑" | "∏" | "∫" | "∮");
             if is_big_op {
                 let eff_px = px * 1.45;
-                let w = measure_text_width(atlas, family, s, eff_px);
-                let (a, d) = serif_asc_desc(atlas, eff_px);
+                let w = measure_math_str(atlas, s, eff_px, handwritten);
+                let (a, d) = math_asc_desc(atlas, eff_px, handwritten);
                 MathBoxMetrics {
                     width: w,
                     ascent: a,
@@ -1064,7 +1105,7 @@ fn measure_into_arena(
                 }
             } else {
                 MathBoxMetrics {
-                    width: measure_text_width(atlas, family, s, px),
+                    width: measure_math_str(atlas, s, px, handwritten),
                     ascent: asc,
                     descent: desc,
                 }
@@ -1075,7 +1116,7 @@ fn measure_into_arena(
             let mut max_a = asc * 0.8;
             let mut max_d = desc * 0.8;
             for item in items {
-                let m = measure_into_arena(atlas, item, px, asc, desc, arena);
+                let m = measure_into_arena(atlas, item, px, asc, desc, handwritten, arena);
                 w += m.width;
                 max_a = max_a.max(m.ascent);
                 max_d = max_d.max(m.descent);
@@ -1088,9 +1129,9 @@ fn measure_into_arena(
         }
         MathNode::Frac(num, den) => {
             let sub_px = (px * 0.82).max(6.0);
-            let (sa, sd) = serif_asc_desc(atlas, sub_px);
-            let nm = measure_into_arena(atlas, num, sub_px, sa, sd, arena);
-            let dm = measure_into_arena(atlas, den, sub_px, sa, sd, arena);
+            let (sa, sd) = math_asc_desc(atlas, sub_px, handwritten);
+            let nm = measure_into_arena(atlas, num, sub_px, sa, sd, handwritten, arena);
+            let dm = measure_into_arena(atlas, den, sub_px, sa, sd, handwritten, arena);
             let pad_x = px * 0.22;
             let axis = px * 0.30;
             let gap = px * 0.14;
@@ -1103,12 +1144,12 @@ fn measure_into_arena(
         MathNode::Sqrt { index, radicand } => {
             let idx_w = if let Some(idx) = index {
                 let idx_px = (px * 0.55).max(5.0);
-                let (ia, id) = serif_asc_desc(atlas, idx_px);
-                measure_into_arena(atlas, idx, idx_px, ia, id, arena).width * 0.65
+                let (ia, id) = math_asc_desc(atlas, idx_px, handwritten);
+                measure_into_arena(atlas, idx, idx_px, ia, id, handwritten, arena).width * 0.65
             } else {
                 0.0
             };
-            let rm = measure_into_arena(atlas, radicand, px, asc, desc, arena);
+            let rm = measure_into_arena(atlas, radicand, px, asc, desc, handwritten, arena);
             let hook_w = px * 0.55;
             MathBoxMetrics {
                 width: idx_w + hook_w + rm.width + px * 0.16,
@@ -1117,20 +1158,20 @@ fn measure_into_arena(
             }
         }
         MathNode::Script { base, sub, sup } => {
-            let bm = measure_into_arena(atlas, base, px, asc, desc, arena);
+            let bm = measure_into_arena(atlas, base, px, asc, desc, handwritten, arena);
             let spx = (px * 0.68).max(5.5);
             let (sa, sd) = if sub.is_some() || sup.is_some() {
-                serif_asc_desc(atlas, spx)
+                math_asc_desc(atlas, spx, handwritten)
             } else {
                 (asc, desc)
             };
             // Preorder: base, then sup, then sub (matches draw_measured_node order!)
             let supm = sup
                 .as_ref()
-                .map(|n| measure_into_arena(atlas, n, spx, sa, sd, arena));
+                .map(|n| measure_into_arena(atlas, n, spx, sa, sd, handwritten, arena));
             let subm = sub
                 .as_ref()
-                .map(|n| measure_into_arena(atlas, n, spx, sa, sd, arena));
+                .map(|n| measure_into_arena(atlas, n, spx, sa, sd, handwritten, arena));
             let sw = subm
                 .map_or(0.0, |m| m.width)
                 .max(supm.map_or(0.0, |m| m.width));
@@ -1142,14 +1183,19 @@ fn measure_into_arena(
             if let Some(sm) = subm {
                 d = d.max(bm.descent + sm.height() * 0.55);
             }
+            let trail = if sub.is_some() || sup.is_some() {
+                px * 0.22
+            } else {
+                0.0
+            };
             MathBoxMetrics {
-                width: bm.width + sw + px * 0.08,
+                width: bm.width + sw + trail,
                 ascent: a,
                 descent: d,
             }
         }
         MathNode::Accent { inner, .. } => {
-            let im = measure_into_arena(atlas, inner, px, asc, desc, arena);
+            let im = measure_into_arena(atlas, inner, px, asc, desc, handwritten, arena);
             MathBoxMetrics {
                 width: im.width.max(px * 0.45),
                 ascent: im.ascent + px * 0.28,
@@ -1157,7 +1203,7 @@ fn measure_into_arena(
             }
         }
         MathNode::Delimited { open, close, inner } => {
-            let im = measure_into_arena(atlas, inner, px, asc, desc, arena);
+            let im = measure_into_arena(atlas, inner, px, asc, desc, handwritten, arena);
             let dw = if *open != ' ' { px * 0.35 } else { 0.0 }
                 + if *close != ' ' { px * 0.35 } else { 0.0 };
             MathBoxMetrics {
@@ -1171,7 +1217,7 @@ fn measure_into_arena(
             arena.matrices.push(MeasuredMatrixLayout::default());
 
             let cell_px = (px * 0.84).max(6.0);
-            let (ca, cd) = serif_asc_desc(atlas, cell_px);
+            let (ca, cd) = math_asc_desc(atlas, cell_px, handwritten);
             let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
             let nrows = rows.len();
 
@@ -1200,7 +1246,7 @@ fn measure_into_arena(
                 let mut max_a = cell_px * 0.72;
                 let mut max_d = cell_px * 0.25;
                 for (c, cell) in row.iter().enumerate() {
-                    let cm = measure_into_arena(atlas, cell, cell_px, ca, cd, arena);
+                    let cm = measure_into_arena(atlas, cell, cell_px, ca, cd, handwritten, arena);
                     col_w[c] = col_w[c].max(cm.width);
                     max_a = max_a.max(cm.ascent);
                     max_d = max_d.max(cm.descent);
@@ -1263,8 +1309,8 @@ pub fn draw_math_node(
     MATH_ARENA.with(|cell| {
         let mut arena = cell.borrow_mut();
         arena.clear();
-        let (asc, desc) = serif_asc_desc(atlas, px);
-        measure_into_arena(atlas, node, px, asc, desc, &mut arena);
+        let (asc, desc) = math_asc_desc(atlas, px, false);
+        measure_into_arena(atlas, node, px, asc, desc, false, &mut arena);
         let mut cursor = 0usize;
         let mut mat_cursor = 0usize;
         let mut strokes = MathStrokeBatch::new();
@@ -1276,6 +1322,7 @@ pub fn draw_math_node(
             baseline_y,
             px,
             color,
+            false,
             &arena,
             &mut cursor,
             &mut mat_cursor,
@@ -1294,28 +1341,41 @@ fn draw_measured_node(
     baseline_y: f32,
     px: f32,
     color: [u8; 4],
+    handwritten: bool,
     arena: &MathLayoutArena,
     cursor: &mut usize,
     mat_cursor: &mut usize,
     strokes: &mut MathStrokeBatch,
 ) {
     *cursor += 1;
-    let family = FontFamilyHint::Serif;
-    let sw = (px * 0.068).clamp(0.9, 2.6);
+    let sw = if handwritten {
+        (px * 0.082).clamp(1.1, 3.0)
+    } else {
+        (px * 0.068).clamp(0.9, 2.6)
+    };
 
     match node {
         MathNode::Text(s) | MathNode::Symbol(s) => {
             let is_big_op = matches!(s.as_str(), "∑" | "∏" | "∫" | "∮");
             let eff_px = if is_big_op { px * 1.45 } else { px };
-            let mut pm = pixmap.as_mut();
-            draw_text_rgba(&mut pm, atlas, family, s, x, baseline_y, eff_px, color);
+            draw_math_str(pixmap, atlas, s, x, baseline_y, eff_px, color, handwritten);
         }
         MathNode::Row(items) => {
             let mut cx = x;
             for item in items {
                 let m = arena.nodes[*cursor].metrics;
                 draw_measured_node(
-                    pixmap, atlas, item, cx, baseline_y, px, color, arena, cursor, mat_cursor,
+                    pixmap,
+                    atlas,
+                    item,
+                    cx,
+                    baseline_y,
+                    px,
+                    color,
+                    handwritten,
+                    arena,
+                    cursor,
+                    mat_cursor,
                     strokes,
                 );
                 cx += m.width;
@@ -1345,13 +1405,35 @@ fn draw_measured_node(
             let nx = x + (w - nm.width) * 0.5;
             let ny = axis_y - gap - nm.descent;
             draw_measured_node(
-                pixmap, atlas, num, nx, ny, sub_px, color, arena, cursor, mat_cursor, strokes,
+                pixmap,
+                atlas,
+                num,
+                nx,
+                ny,
+                sub_px,
+                color,
+                handwritten,
+                arena,
+                cursor,
+                mat_cursor,
+                strokes,
             );
             // Denominator centered below bar
             let dx = x + (w - dm.width) * 0.5;
             let dy = axis_y + gap + dm.ascent;
             draw_measured_node(
-                pixmap, atlas, den, dx, dy, sub_px, color, arena, cursor, mat_cursor, strokes,
+                pixmap,
+                atlas,
+                den,
+                dx,
+                dy,
+                sub_px,
+                color,
+                handwritten,
+                arena,
+                cursor,
+                mat_cursor,
+                strokes,
             );
         }
         MathNode::Sqrt { index, radicand } => {
@@ -1376,6 +1458,7 @@ fn draw_measured_node(
                     top_y + px * 0.45,
                     idx_px,
                     color,
+                    handwritten,
                     arena,
                     cursor,
                     mat_cursor,
@@ -1392,14 +1475,35 @@ fn draw_measured_node(
             ];
             strokes.push_polyline(pixmap, &pts, color, sw);
             draw_measured_node(
-                pixmap, atlas, radicand, rx, baseline_y, px, color, arena, cursor, mat_cursor,
+                pixmap,
+                atlas,
+                radicand,
+                rx,
+                baseline_y,
+                px,
+                color,
+                handwritten,
+                arena,
+                cursor,
+                mat_cursor,
                 strokes,
             );
         }
         MathNode::Script { base, sub, sup } => {
             let bm = arena.nodes[*cursor].metrics;
             draw_measured_node(
-                pixmap, atlas, base, x, baseline_y, px, color, arena, cursor, mat_cursor, strokes,
+                pixmap,
+                atlas,
+                base,
+                x,
+                baseline_y,
+                px,
+                color,
+                handwritten,
+                arena,
+                cursor,
+                mat_cursor,
+                strokes,
             );
             let spx = (px * 0.68).max(5.5);
             let sx = x + bm.width + px * 0.04;
@@ -1407,21 +1511,54 @@ fn draw_measured_node(
                 let sm = arena.nodes[*cursor].metrics;
                 let sy = baseline_y - bm.ascent * 0.55 - sm.descent;
                 draw_measured_node(
-                    pixmap, atlas, sup_node, sx, sy, spx, color, arena, cursor, mat_cursor, strokes,
+                    pixmap,
+                    atlas,
+                    sup_node,
+                    sx,
+                    sy,
+                    spx,
+                    color,
+                    handwritten,
+                    arena,
+                    cursor,
+                    mat_cursor,
+                    strokes,
                 );
             }
             if let Some(sub_node) = sub {
                 let sm = arena.nodes[*cursor].metrics;
                 let sy = baseline_y + sm.ascent * 0.45;
                 draw_measured_node(
-                    pixmap, atlas, sub_node, sx, sy, spx, color, arena, cursor, mat_cursor, strokes,
+                    pixmap,
+                    atlas,
+                    sub_node,
+                    sx,
+                    sy,
+                    spx,
+                    color,
+                    handwritten,
+                    arena,
+                    cursor,
+                    mat_cursor,
+                    strokes,
                 );
             }
         }
         MathNode::Accent { kind, inner } => {
             let im = arena.nodes[*cursor].metrics;
             draw_measured_node(
-                pixmap, atlas, inner, x, baseline_y, px, color, arena, cursor, mat_cursor, strokes,
+                pixmap,
+                atlas,
+                inner,
+                x,
+                baseline_y,
+                px,
+                color,
+                handwritten,
+                arena,
+                cursor,
+                mat_cursor,
+                strokes,
             );
             let ay = baseline_y - im.ascent - px * 0.12;
             let x0 = x + px * 0.04;
@@ -1472,7 +1609,18 @@ fn draw_measured_node(
                 cx += px * 0.40;
             }
             draw_measured_node(
-                pixmap, atlas, inner, cx, baseline_y, px, color, arena, cursor, mat_cursor, strokes,
+                pixmap,
+                atlas,
+                inner,
+                cx,
+                baseline_y,
+                px,
+                color,
+                handwritten,
+                arena,
+                cursor,
+                mat_cursor,
+                strokes,
             );
             cx += im.width + px * 0.06;
             if *close != ' ' {
@@ -1513,6 +1661,7 @@ fn draw_measured_node(
                         row_bl,
                         cell_px,
                         color,
+                        handwritten,
                         arena,
                         cursor,
                         mat_cursor,
@@ -1541,8 +1690,13 @@ fn draw_measured_node(
     }
 }
 
-fn measure_doc_fit_dims(atlas: &FontAtlas, parsed: &[Vec<ParsedSegment>], px: f32) -> (f32, f32) {
-    let (asc, desc) = serif_asc_desc(atlas, px);
+fn measure_doc_fit_dims(
+    atlas: &FontAtlas,
+    parsed: &[Vec<ParsedSegment>],
+    px: f32,
+    handwritten: bool,
+) -> (f32, f32) {
+    let (asc, desc) = math_asc_desc(atlas, px, handwritten);
     let mut max_line_w = 0.0_f32;
     let mut total_h = 0.0_f32;
     for segs in parsed {
@@ -1551,12 +1705,16 @@ fn measure_doc_fit_dims(atlas: &FontAtlas, parsed: &[Vec<ParsedSegment>], px: f3
         for seg in segs {
             match seg {
                 ParsedSegment::Math(node) => {
-                    let m = measure_math_node_fast(atlas, node, px, asc, desc);
+                    let m = measure_math_node_fast(atlas, node, px, asc, desc, handwritten);
                     lw += m.width;
                     lh = lh.max(m.height());
                 }
                 ParsedSegment::Prose(txt) => {
-                    lw += measure_text_width(atlas, FontFamilyHint::Sans, txt, px * 0.92);
+                    lw += if handwritten {
+                        measure_handwritten_text_width(atlas, txt, px * 0.94)
+                    } else {
+                        measure_text_width(atlas, FontFamilyHint::Sans, txt, px * 0.92)
+                    };
                 }
             }
         }
@@ -1570,10 +1728,11 @@ fn measure_doc_into_arena(
     atlas: &FontAtlas,
     parsed: &[Vec<ParsedSegment>],
     px: f32,
+    handwritten: bool,
     arena: &mut MathLayoutArena,
 ) -> (f32, f32, f32) {
     arena.clear();
-    let (asc, desc) = serif_asc_desc(atlas, px);
+    let (asc, desc) = math_asc_desc(atlas, px, handwritten);
     let mut max_line_w = 0.0_f32;
     let mut fit_total_h = 0.0_f32;
     let mut render_total_h = 0.0_f32;
@@ -1586,14 +1745,18 @@ fn measure_doc_into_arena(
         for seg in segs {
             match seg {
                 ParsedSegment::Math(node) => {
-                    let m = measure_into_arena(atlas, node, px, asc, desc, arena);
+                    let m = measure_into_arena(atlas, node, px, asc, desc, handwritten, arena);
                     lw += m.width;
                     lh = lh.max(m.height());
                     max_a = max_a.max(m.ascent);
                     max_d = max_d.max(m.descent);
                 }
                 ParsedSegment::Prose(txt) => {
-                    let tw = measure_text_width(atlas, FontFamilyHint::Sans, txt, px * 0.92);
+                    let tw = if handwritten {
+                        measure_handwritten_text_width(atlas, txt, px * 0.94)
+                    } else {
+                        measure_text_width(atlas, FontFamilyHint::Sans, txt, px * 0.92)
+                    };
                     arena.prose_widths.push(tw);
                     lw += tw;
                 }
@@ -1622,13 +1785,35 @@ pub fn draw_latex_field_rendered(
     min_px: f32,
     color: [u8; 4],
 ) {
+    draw_latex_field_rendered_styled(pixmap, atlas, value, rect, pad_x, base_px, min_px, color, false);
+}
+
+/// Renders a math-containing field's text inside `rect` using either formal LaTeX typography
+/// (`handwritten = false`) or bundled handwritten math typography (`handwritten = true`,
+/// using `Excalifont` + round-capped fraction/radical/integral layout).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_latex_field_rendered_styled(
+    pixmap: &mut Pixmap,
+    atlas: &FontAtlas,
+    value: &str,
+    rect: Rect,
+    pad_x: f32,
+    base_px: f32,
+    min_px: f32,
+    color: [u8; 4],
+    handwritten: bool,
+) {
     let avail_w = (rect.w - pad_x * 2.0).max(8.0);
     let avail_h = (rect.h - 6.0).max(8.0);
 
     let layout_key = LayoutCacheKey {
-        serif_font_ptr: atlas
-            .font(FontFamilyHint::Serif)
-            .map_or(0, |f| f as *const _ as usize),
+        serif_font_ptr: if handwritten {
+            handwritten_font_cache_ptr()
+        } else {
+            atlas
+                .font(FontFamilyHint::Serif)
+                .map_or(0, |f| f as *const _ as usize)
+        },
         sans_font_ptr: atlas
             .font(FontFamilyHint::Sans)
             .map_or(0, |f| f as *const _ as usize),
@@ -1636,6 +1821,7 @@ pub fn draw_latex_field_rendered(
         avail_h_q: (avail_h * 10.0).round() as i32,
         base_px_q: (base_px * 10.0).round() as i32,
         min_px_q: (min_px * 10.0).round() as i32,
+        handwritten,
     };
 
     MATH_LAYOUT_CACHE.with(|cell| {
@@ -1697,7 +1883,7 @@ pub fn draw_latex_field_rendered(
             // we draw in a single `O(N)` measurement pass with zero extra passes!
             let mut px = target_max_px.max(min_px);
             let (max_w, fit_h, mut total_h) =
-                measure_doc_into_arena(atlas, parsed, px, &mut slot.arena);
+                measure_doc_into_arena(atlas, parsed, px, handwritten, &mut slot.arena);
             if (max_w > avail_w || fit_h > avail_h) && px > min_px {
                 // Binary search largest font size in `[min_px, px]` that fits cleanly inside `rect`.
                 let mut lo = min_px;
@@ -1705,7 +1891,7 @@ pub fn draw_latex_field_rendered(
                 let mut best = min_px;
                 for _ in 0..6 {
                     let mid = (lo + hi) * 0.5;
-                    let (w, h) = measure_doc_fit_dims(atlas, parsed, mid);
+                    let (w, h) = measure_doc_fit_dims(atlas, parsed, mid, handwritten);
                     if w <= avail_w && h <= avail_h {
                         best = mid;
                         lo = mid;
@@ -1714,7 +1900,8 @@ pub fn draw_latex_field_rendered(
                     }
                 }
                 px = best;
-                let (_, _, rh) = measure_doc_into_arena(atlas, parsed, px, &mut slot.arena);
+                let (_, _, rh) =
+                    measure_doc_into_arena(atlas, parsed, px, handwritten, &mut slot.arena);
                 total_h = rh;
             }
             slot.px = px;
@@ -1728,10 +1915,15 @@ pub fn draw_latex_field_rendered(
         let total_h = entry.total_h;
         let arena = &entry.arena;
 
-        let mut cur_y = if rect.h >= total_h + 6.0 {
+        let mut cur_y = if rect.h >= total_h {
             rect.y + (rect.h - total_h) * 0.5
+                + if handwritten && parsed.len() == 1 {
+                    px * 0.08
+                } else {
+                    0.0
+                }
         } else {
-            rect.y + 3.0
+            rect.y + 2.0
         };
 
         let mut node_cursor = 0usize;
@@ -1745,9 +1937,9 @@ pub fn draw_latex_field_rendered(
             if baseline_y - la > rect.bottom() {
                 break;
             }
-            // Center pure math display lines in spacious boxes; left-align mixed prose
+            // Center pure math display lines in spacious boxes; left-align handwritten inline answers & mixed prose
             let pure_math = segs.len() == 1 && matches!(segs[0], ParsedSegment::Math(_));
-            let mut cx = if pure_math && rect.h >= px * 2.0 && lw < avail_w {
+            let mut cx = if pure_math && !handwritten && rect.h >= px * 2.0 && lw < avail_w {
                 rect.x + pad_x + (avail_w - lw) * 0.5
             } else {
                 rect.x + pad_x
@@ -1764,6 +1956,7 @@ pub fn draw_latex_field_rendered(
                             baseline_y,
                             px,
                             color,
+                            handwritten,
                             arena,
                             &mut node_cursor,
                             &mut mat_cursor,
@@ -1775,16 +1968,28 @@ pub fn draw_latex_field_rendered(
                         let tw = arena.prose_widths[prose_cursor];
                         prose_cursor += 1;
                         let mut pm = pixmap.as_mut();
-                        draw_text_rgba(
-                            &mut pm,
-                            atlas,
-                            FontFamilyHint::Sans,
-                            txt,
-                            cx,
-                            baseline_y,
-                            px * 0.92,
-                            color,
-                        );
+                        if handwritten {
+                            draw_handwritten_text_rgba(
+                                &mut pm,
+                                atlas,
+                                txt,
+                                cx,
+                                baseline_y,
+                                px * 0.94,
+                                color,
+                            );
+                        } else {
+                            draw_text_rgba(
+                                &mut pm,
+                                atlas,
+                                FontFamilyHint::Sans,
+                                txt,
+                                cx,
+                                baseline_y,
+                                px * 0.92,
+                                color,
+                            );
+                        }
                         cx += tw;
                     }
                 }

@@ -274,6 +274,37 @@ impl IpcClient {
     }
 }
 
+/// Attempts to forward one or more PDF paths to an already-running Covalence GUI instance via its
+/// local Unix domain socket so they open as new Waybar tabs instead of spawning a second window.
+/// Returns `true` if a live instance accepted the tabs, `false` if no instance is running.
+pub fn try_forward_open_tabs(socket_path: &Path, pdf_paths: &[PathBuf]) -> bool {
+    if pdf_paths.is_empty() || !socket_path.exists() {
+        return false;
+    }
+    let resolved: Vec<String> = pdf_paths
+        .iter()
+        .map(|p| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| {
+                    if p.is_absolute() {
+                        p.clone()
+                    } else {
+                        std::env::current_dir()
+                            .map(|cwd| cwd.join(p))
+                            .unwrap_or_else(|_| p.clone())
+                    }
+                })
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let req = IpcRequest {
+        tool: "covalence/open_tabs".to_string(),
+        args: serde_json::json!({ "paths": resolved }),
+    };
+    matches!(IpcClient::call_typed(socket_path, &req), Ok(resp) if resp.ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

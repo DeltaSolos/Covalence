@@ -15,7 +15,7 @@ use crate::model::{
     Point, ProposalKind, QuickShapeTool, Rect, Shape, ShapeKind, Stroke,
     StrokeTool,
 };
-use crate::render::math::draw_latex_field_rendered;
+use crate::render::math::draw_latex_field_rendered_styled;
 use crate::render::text::{
     draw_styled_char_rgba, draw_text_rgba, fit_font_size, measure_styled_char_width,
     measure_text_width, wrap_lines, FontAtlas,
@@ -26,7 +26,7 @@ use crate::render::theme::{contrast_text, mix_rgb, with_alpha, Theme};
 pub const STATUSLINE_HEIGHT: f32 = 26.0;
 
 /// Vertical gap between consecutive pages in continuous multi-page layout (PDF points).
-pub const PAGE_GAP_PT: f32 = 24.0;
+pub const PAGE_GAP_PT: f32 = 38.0;
 
 /// Top (and bottom) padding around the continuous document stack (PDF points).
 pub const PAGE_TOP_PAD_PT: f32 = 24.0;
@@ -187,6 +187,8 @@ pub enum QuickActionKind {
     AskAi,
     ToText,
     ToMath,
+    Calculate,
+    RevertInk,
     SaveStamp,
     FontDropdown,
     FontSizeDec,
@@ -195,6 +197,7 @@ pub enum QuickActionKind {
     FormatItalic,
     FormatUnderline,
     FormatStrike,
+    TextColor(usize),
 }
 
 impl QuickActionKind {
@@ -207,6 +210,8 @@ impl QuickActionKind {
             Self::AskAi => "Ask AI",
             Self::ToText => "To Text",
             Self::ToMath => "To Math",
+            Self::Calculate => "= Calculate",
+            Self::RevertInk => "Revert Ink",
             Self::SaveStamp => "+Stamp",
             Self::FontDropdown => "Font v",
             Self::FontSizeDec => "A-",
@@ -215,6 +220,7 @@ impl QuickActionKind {
             Self::FormatItalic => "I",
             Self::FormatUnderline => "U",
             Self::FormatStrike => "S",
+            Self::TextColor(_) => "",
         }
     }
 
@@ -229,6 +235,10 @@ impl QuickActionKind {
                 | Self::FormatUnderline
                 | Self::FormatStrike
         )
+    }
+
+    pub const fn is_color_action(self) -> bool {
+        matches!(self, Self::TextColor(_))
     }
 }
 
@@ -494,6 +504,7 @@ pub struct StampHitRect {
 pub enum SnipMenuHit {
     CopyPng,
     PlaceRight,
+    NewPageWith,
     AskAi,
     Cancel,
 }
@@ -502,6 +513,22 @@ pub enum SnipMenuHit {
 pub struct SnipMenuHitRect {
     pub rect: Rect,
     pub action: SnipMenuHit,
+}
+
+/// Display entry for a Waybar-style open document tab/buffer in the bottom statusline.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DocTabDisplay {
+    pub index: usize,
+    pub title: String,
+    pub active: bool,
+    pub dirty: bool,
+}
+
+/// Clickable logical screen-space rectangle for one document tab in the bottom statusline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusTabHitRect {
+    pub rect: Rect,
+    pub tab_index: usize,
 }
 
 /// Optional extended UI & document rendering state (defaults cleanly for headless/unit tests).
@@ -557,6 +584,12 @@ pub struct RenderExtras<'a> {
     pub search_query: &'a str,
     pub search_results: &'a [SearchHitDisplay],
     pub search_selected: usize,
+    /// True document-wide match count (not truncated to the Find bar preview rows).
+    pub search_total_hits: usize,
+    /// 0-based global index of the currently active match across the document.
+    pub search_active_index: usize,
+    /// Exact character-level search match highlights across visible pages: `(page_index, rect, is_active)`.
+    pub search_page_matches: &'a [(usize, Rect, bool)],
     /// Close-application save confirmation modal state.
     pub close_confirm_open: bool,
     pub close_confirm_selected: usize,
@@ -565,6 +598,20 @@ pub struct RenderExtras<'a> {
     pub bookmark_editor_name: &'a str,
     /// Whether the docked Right Inspector (Photoshop layout) is active instead of the legacy floating bar.
     pub use_docked_chrome: bool,
+    /// True when focused inside a text box in Text-Box Normal mode (shows block caret + `TEXT NORMAL` badge).
+    pub text_box_normal: bool,
+    /// Pending Vim operator/count/motion chord (e.g. `2d`, `ci`, `3`) shown in the statusline.
+    pub pending_vim_cmd: &'a str,
+    /// Pending inter-page gap note insertion (user clicked gap after page `i`; typing creates a new note page).
+    pub pending_gap_insert_after: Option<usize>,
+    /// Inter-page gap currently hovered by the pointer (`Some(after_page_idx)`).
+    pub hovered_gap_after: Option<usize>,
+    /// Persistent background save status shown on the left of the bottom statusline (`""`, `"Saving..."`, `"Saved"`).
+    pub save_status: &'a str,
+    /// Open document tabs / buffers rendered in Waybar workspace style on the bottom statusline.
+    pub doc_tabs: &'a [DocTabDisplay],
+    /// Interactive PDF hyperlink currently hovered (`(page_index, link_index)`).
+    pub hovered_link: Option<(usize, usize)>,
 }
 
 impl Default for RenderExtras<'_> {
@@ -600,7 +647,7 @@ impl Default for RenderExtras<'_> {
             right_panel_width: 228.0,
             right_panel_popped_out: false,
             right_panel_float_size: (248.0, 560.0),
-            right_section_weights: [0.10, 0.22, 0.08, 0.12, 0.13, 0.17, 0.18],
+            right_section_weights: [0.10, 0.26, 0.08, 0.12, 0.12, 0.16, 0.16],
             active_text_family: "Sans",
             active_text_size_pt: 12.0,
             active_text_bold: false,
@@ -615,11 +662,21 @@ impl Default for RenderExtras<'_> {
             search_query: "",
             search_results: &[],
             search_selected: 0,
+            search_total_hits: 0,
+            search_active_index: 0,
+            search_page_matches: &[],
             close_confirm_open: false,
             close_confirm_selected: 0,
             bookmark_editor_open: false,
             bookmark_editor_name: "",
             use_docked_chrome: false,
+            text_box_normal: false,
+            pending_vim_cmd: "",
+            pending_gap_insert_after: None,
+            hovered_gap_after: None,
+            save_status: "",
+            doc_tabs: &[],
+            hovered_link: None,
         }
     }
 }
@@ -892,6 +949,117 @@ impl ViewportTransform {
         ))
     }
 
+    /// Directly hit-tests ALL visible pages' outer margin edges in logical screen space so dragging
+    /// `MarginEdge::Top` on any page `> 0` locks onto the intended page without colliding with the page above.
+    pub fn hit_test_margin_edge_screen(
+        &self,
+        doc: &Document,
+        screen_pt: Point,
+        tol_px: f32,
+    ) -> Option<(usize, crate::app::MarginEdge)> {
+        use crate::app::MarginEdge;
+        let s = self.scale();
+        let mut best: Option<(f32, usize, MarginEdge)> = None;
+        let mut y_pt = PAGE_TOP_PAD_PT;
+        for (i, page) in doc.pages.iter().enumerate() {
+            let total_w = page.total_width() * s;
+            let total_h = page.total_height() * s;
+            let x = (self.width - total_w) * 0.5 + self.pan_x;
+            let y = y_pt * s + self.pan_y;
+            let r = Rect::new(x, y, total_w, total_h);
+            let candidates = [
+                (
+                    MarginEdge::Top,
+                    (screen_pt.y - r.y).abs(),
+                    screen_pt.x >= r.x - tol_px && screen_pt.x <= r.right() + tol_px,
+                ),
+                (
+                    MarginEdge::Bottom,
+                    (screen_pt.y - r.bottom()).abs(),
+                    screen_pt.x >= r.x - tol_px && screen_pt.x <= r.right() + tol_px,
+                ),
+                (
+                    MarginEdge::Left,
+                    (screen_pt.x - r.x).abs(),
+                    screen_pt.y >= r.y - tol_px && screen_pt.y <= r.bottom() + tol_px,
+                ),
+                (
+                    MarginEdge::Right,
+                    (screen_pt.x - r.right()).abs(),
+                    screen_pt.y >= r.y - tol_px && screen_pt.y <= r.bottom() + tol_px,
+                ),
+            ];
+            for (edge, dist, in_span) in candidates {
+                if in_span && dist <= tol_px {
+                    if best.map_or(true, |(bd, _, _)| dist < bd) {
+                        best = Some((dist, i, edge));
+                    }
+                }
+            }
+            y_pt += page.total_height() + PAGE_GAP_PT;
+        }
+        best.map(|(_, idx, edge)| (idx, edge))
+    }
+
+    /// Returns the logical screen rectangle of the gap directly below `after_page_index`
+    /// (works both between consecutive pages AND directly after the final page!).
+    pub fn page_gap_screen_rect(&self, doc: &Document, after_page_index: usize) -> Option<Rect> {
+        let page_a = doc.pages.get(after_page_index)?;
+        let s = self.scale();
+        let y_a_bot = (Self::page_y_offset_pt(doc, after_page_index) + page_a.total_height()) * s
+            + self.pan_y;
+        let gap_h = PAGE_GAP_PT * s;
+        let w = if let Some(page_b) = doc.pages.get(after_page_index + 1) {
+            page_a.total_width().max(page_b.total_width()) * s
+        } else {
+            page_a.total_width() * s
+        };
+        let x = (self.width - w) * 0.5 + self.pan_x;
+        Some(Rect::new(x, y_a_bot, w, gap_h))
+    }
+
+    /// Hit-tests the center band of every inter-page gap AND the post-page gap directly below
+    /// the last page (leaving a safe margin near each page's top/bottom edge so margin dragging
+    /// never collides with gap clicking).
+    pub fn hit_test_page_gap(&self, doc: &Document, screen_pt: Point) -> Option<usize> {
+        if doc.pages.is_empty() {
+            return None;
+        }
+        let s = self.scale();
+        let gap_px = PAGE_GAP_PT * s;
+        if gap_px < 10.0 {
+            return None;
+        }
+        // Keep the top/bottom 8px (or 24% of gap) reserved for margin edge handles!
+        let edge_pad = (gap_px * 0.24).clamp(4.0, 9.0);
+        let mut y_pt = PAGE_TOP_PAD_PT;
+        for i in 0..doc.pages.len() {
+            let page_a = &doc.pages[i];
+            let is_last = i + 1 >= doc.pages.len();
+            let bot_y = (y_pt + page_a.total_height()) * s + self.pan_y;
+            let next_top = bot_y + gap_px;
+            // Below the last page, there is no next page's top-margin handle to avoid!
+            let bot_limit = if is_last {
+                next_top + edge_pad
+            } else {
+                next_top - edge_pad
+            };
+            if screen_pt.y >= bot_y + edge_pad && screen_pt.y <= bot_limit {
+                let w = if let Some(page_b) = doc.pages.get(i + 1) {
+                    page_a.total_width().max(page_b.total_width()) * s
+                } else {
+                    page_a.total_width() * s
+                };
+                let x = (self.width - w) * 0.5 + self.pan_x;
+                if screen_pt.x >= x && screen_pt.x <= x + w {
+                    return Some(i);
+                }
+            }
+            y_pt += page_a.total_height() + PAGE_GAP_PT;
+        }
+        None
+    }
+
     /// Returns the index of the page containing or closest to the vertical center of the viewport.
     pub fn closest_page_to_center(&self, doc: &Document) -> usize {
         if doc.pages.is_empty() {
@@ -998,11 +1166,30 @@ struct PageProjector {
 
 impl PageProjector {
     fn for_page(vp: ViewportTransform, doc: &Document, page_index: usize, sf: f32) -> Self {
-        let origin_logical = vp.pdf_origin_in_doc(doc, page_index);
-        Self {
-            origin_px: Point::new(origin_logical.x * sf, origin_logical.y * sf),
-            scale_px: vp.scale() * sf,
-            sf,
+        let s_px = vp.scale() * sf;
+        if let Some(page) = doc.pages.get(page_index) {
+            // Snap total page top-left to the exact integer physical pixel used by
+            // `render_pan_fast_path` so pan frames and settled frames share identical sub-pixel phase
+            // (eliminating 0.5–1px PDF shaking when zoomed in!).
+            let ts = vp.page_total_screen_rect(doc, page_index);
+            Self {
+                origin_px: Point::new(
+                    (ts.x * sf).round() + page.margins.left * s_px,
+                    (ts.y * sf).round() + page.margins.top * s_px,
+                ),
+                scale_px: s_px,
+                sf,
+            }
+        } else {
+            let origin_logical = vp.pdf_origin_in_doc(doc, page_index);
+            Self {
+                origin_px: Point::new(
+                    (origin_logical.x * sf).round(),
+                    (origin_logical.y * sf).round(),
+                ),
+                scale_px: s_px,
+                sf,
+            }
         }
     }
 
@@ -1552,6 +1739,8 @@ pub fn quick_action_bar_hit_rects(
             QuickActionKind::AskAi => 54.0,
             QuickActionKind::ToText => 58.0,
             QuickActionKind::ToMath => 60.0,
+            QuickActionKind::Calculate => 76.0,
+            QuickActionKind::RevertInk => 72.0,
             QuickActionKind::SaveStamp => 58.0,
             QuickActionKind::FontDropdown => 86.0,
             QuickActionKind::FontSizeDec => 26.0,
@@ -1560,6 +1749,7 @@ pub fn quick_action_bar_hit_rects(
             QuickActionKind::FormatItalic => 22.0,
             QuickActionKind::FormatUnderline => 22.0,
             QuickActionKind::FormatStrike => 22.0,
+            QuickActionKind::TextColor(_) => 18.0,
         }
     };
 
@@ -1568,69 +1758,85 @@ pub fn quick_action_bar_hit_rects(
         .copied()
         .filter(|a| a.is_format_action())
         .collect();
+    let color_acts: Vec<QuickActionKind> = actions
+        .iter()
+        .copied()
+        .filter(|a| a.is_color_action())
+        .collect();
     let other_acts: Vec<QuickActionKind> = actions
         .iter()
         .copied()
-        .filter(|a| !a.is_format_action())
+        .filter(|a| !a.is_format_action() && !a.is_color_action())
         .collect();
-    let two_rows = !fmt_acts.is_empty() && !other_acts.is_empty();
+
+    let mut rows: Vec<(Vec<QuickActionKind>, f32)> = Vec::with_capacity(3);
+    if !fmt_acts.is_empty() {
+        rows.push((fmt_acts, btn_h));
+    }
+    if !color_acts.is_empty() {
+        rows.push((color_acts, 18.0));
+    }
+    if !other_acts.is_empty() {
+        rows.push((other_acts, btn_h));
+    }
+    if rows.is_empty() {
+        return None;
+    }
 
     let row_width = |row: &[QuickActionKind]| -> f32 {
         row.iter().map(|a| btn_w(*a)).sum::<f32>()
             + gap * row.len().saturating_sub(1) as f32
     };
-    let bar_w = if two_rows {
-        pad * 2.0 + row_width(&fmt_acts).max(row_width(&other_acts))
-    } else {
-        pad * 2.0 + row_width(actions)
-    };
-    let bar_h = if two_rows {
-        pad * 2.0 + btn_h * 2.0 + gap
-    } else {
-        pad * 2.0 + btn_h
-    };
+    let max_row_w = rows
+        .iter()
+        .map(|(r, _)| row_width(r))
+        .fold(0.0_f32, f32::max);
+    let bar_w = pad * 2.0 + max_row_w;
+    let bar_h = pad * 2.0
+        + rows.iter().map(|(_, h)| *h).sum::<f32>()
+        + gap * rows.len().saturating_sub(1) as f32;
 
     let usable_h = (logical_h - STATUSLINE_HEIGHT).max(bar_h + 16.0);
+    // Give focused text/math field Quick Action Bars extra clearance above `anchor.y` so they
+    // NEVER cover the top-middle Move grip (12px) or top-right `x` delete button (13px).
+    let is_field_anchored = actions.iter().any(|a| {
+        matches!(
+            a,
+            QuickActionKind::Calculate
+                | QuickActionKind::RevertInk
+                | QuickActionKind::FontDropdown
+                | QuickActionKind::FormatBold
+                | QuickActionKind::FormatItalic
+                | QuickActionKind::FormatUnderline
+                | QuickActionKind::FormatStrike
+                | QuickActionKind::TextColor(_)
+        )
+    }) && !actions.contains(&QuickActionKind::ToText)
+        && !actions.contains(&QuickActionKind::ToMath);
+    let top_clearance = if is_field_anchored { 19.0 } else { 6.0 };
+    let bot_clearance = if is_field_anchored { 10.0 } else { 6.0 };
     let mut bx = (anchor.x + (anchor.w - bar_w) * 0.5)
         .clamp(8.0, (logical_w - bar_w - 8.0).max(8.0));
-    let mut by = anchor.y - bar_h - 6.0;
+    let mut by = anchor.y - bar_h - top_clearance;
     if by < 8.0 {
-        by = (anchor.bottom() + 6.0).min((usable_h - bar_h - 8.0).max(8.0));
+        by = (anchor.bottom() + bot_clearance).min((usable_h - bar_h - 8.0).max(8.0));
     }
     bx = bx.clamp(8.0, (logical_w - bar_w - 8.0).max(8.0));
 
     let panel = Rect::new(bx, by, bar_w, bar_h);
     let mut hits = Vec::with_capacity(actions.len());
-    if two_rows {
+    let mut cur_y = by + pad;
+    for (row, rh) in &rows {
         let mut cx = bx + pad;
-        for act in &fmt_acts {
+        for act in row {
             let w = btn_w(*act);
             hits.push(QuickActionHitRect {
-                rect: Rect::new(cx, by + pad, w, btn_h),
+                rect: Rect::new(cx, cur_y, w, *rh),
                 action: *act,
             });
             cx += w + gap;
         }
-        let mut cx2 = bx + pad;
-        let row2_y = by + pad + btn_h + gap;
-        for act in &other_acts {
-            let w = btn_w(*act);
-            hits.push(QuickActionHitRect {
-                rect: Rect::new(cx2, row2_y, w, btn_h),
-                action: *act,
-            });
-            cx2 += w + gap;
-        }
-    } else {
-        let mut cx = bx + pad;
-        for act in actions {
-            let w = btn_w(*act);
-            hits.push(QuickActionHitRect {
-                rect: Rect::new(cx, by + pad, w, btn_h),
-                action: *act,
-            });
-            cx += w + gap;
-        }
+        cur_y += *rh + gap;
     }
     Some((panel, hits))
 }
@@ -2318,9 +2524,10 @@ pub fn snip_menu_hit_rects(
     );
     let sr = Rect::from_ltrb(tl.x, tl.y, br.x, br.y);
 
-    let btns: [(SnipMenuHit, f32); 4] = [
+    let btns: [(SnipMenuHit, f32); 5] = [
         (SnipMenuHit::CopyPng, 66.0),
         (SnipMenuHit::PlaceRight, 76.0),
+        (SnipMenuHit::NewPageWith, 72.0),
         (SnipMenuHit::AskAi, 54.0),
         (SnipMenuHit::Cancel, 24.0),
     ];
@@ -2437,6 +2644,26 @@ impl TinySkiaCanvas {
 
     pub fn with_default_font_path(path: Option<&Path>) -> Self {
         Self::with_font_atlas(FontAtlas::new(path))
+    }
+
+    /// Clears all document/page/tile render caches when switching tabs while keeping `font_atlas`
+    /// and scratch buffers hot.
+    pub fn clear_document_caches(&mut self) {
+        self.scaled_tiles.clear();
+        self.decoded_placed_images.clear();
+        self.page_bgra_cache.clear();
+        self.page_tile_bgra_cache.clear();
+        self.toolbar_bgra_cache = None;
+        self.right_bar_bgra_cache = None;
+        self.statusline_bgra_cache = None;
+        self.last_scene_key = None;
+        self.last_chrome_key = None;
+        self.last_pan_pos = None;
+        self.last_zoom = None;
+        self.last_pan_doc_rev = None;
+        self.last_ink_revision = 0;
+        self.prev_dynamic_damage = None;
+        self.overflowed_fields.clear();
     }
 
     pub fn with_font_atlas(font_atlas: FontAtlas) -> Self {
@@ -2681,6 +2908,7 @@ impl Canvas for TinySkiaCanvas {
 
             let cur_dmg = draw_dynamic_overlays(
                 composited_pixmap,
+                base_pixmap,
                 font_atlas,
                 vp,
                 phys_w,
@@ -2748,128 +2976,268 @@ impl Canvas for TinySkiaCanvas {
                             }
 
                             if !fallback_full_ink && !dirty_px.is_empty() {
-                                let mut need_redraw_palette = false;
-                                let eff_folded = state.mode != RenderMode::Pen || state.toolbar_folded;
-                                let layout = compute_pen_palette_layout_full(
-                                    logical_w.round().max(1.0) as u32,
-                                    logical_h.round().max(1.0) as u32,
-                                    state.toolbar_cols,
-                                    state.toolbar_color_rows,
-                                    state.toolbar_y_offset,
-                                    eff_folded,
-                                    state.palette_colors.len(),
-                                );
-                                let pal_px = rect_to_damage(
-                                    scale_rect(layout.panel, sf),
-                                    6.0 * sf,
-                                    phys_w,
-                                    usable_h_px,
-                                );
-                                if damage_intersects(dirty_px, pal_px) {
-                                    dirty_px = clamp_damage(
-                                        dirty_px.union(pal_px),
+                                let mut need_redraw_legacy_palette = false;
+                                let mut need_redraw_left_rail = false;
+                                let mut need_redraw_right_inspector = false;
+
+                                if state.extras.use_docked_chrome {
+                                    if state.extras.show_left_rail {
+                                        let (lr_panel, lr_tab) = left_rail_panel_and_tab_rects(
+                                            logical_w,
+                                            logical_h,
+                                            state.toolbar_folded,
+                                        );
+                                        let lp_px =
+                                            rect_to_clip_damage(lr_panel, sf, phys_w, usable_h_px);
+                                        let lt_px =
+                                            rect_to_clip_damage(lr_tab, sf, phys_w, usable_h_px);
+                                        if damage_intersects(dirty_px, lp_px)
+                                            || damage_intersects(dirty_px, lt_px)
+                                        {
+                                            need_redraw_left_rail = true;
+                                        }
+                                    }
+                                    if state.extras.show_right_bar {
+                                        let (rp_panel, rp_tab) = right_inspector_panel_and_tab_rects(
+                                            logical_w,
+                                            logical_h,
+                                            state.extras.right_panel_folded,
+                                            state.extras.right_panel_width,
+                                            state.extras.right_panel_popped_out,
+                                            state.extras.right_panel_float_size,
+                                        );
+                                        let rp_px =
+                                            rect_to_clip_damage(rp_panel, sf, phys_w, usable_h_px);
+                                        let rt_px =
+                                            rect_to_clip_damage(rp_tab, sf, phys_w, usable_h_px);
+                                        if damage_intersects(dirty_px, rp_px)
+                                            || damage_intersects(dirty_px, rt_px)
+                                        {
+                                            need_redraw_right_inspector = true;
+                                        }
+                                        if state.color_picker_open
+                                            && !state.extras.right_panel_folded
+                                        {
+                                            fallback_full_ink = true;
+                                        }
+                                    }
+                                } else {
+                                    let eff_folded =
+                                        state.mode != RenderMode::Pen || state.toolbar_folded;
+                                    let layout = compute_pen_palette_layout_full(
+                                        logical_w.round().max(1.0) as u32,
+                                        logical_h.round().max(1.0) as u32,
+                                        state.toolbar_cols,
+                                        state.toolbar_color_rows,
+                                        state.toolbar_y_offset,
+                                        eff_folded,
+                                        state.palette_colors.len(),
+                                    );
+                                    let pal_px = rect_to_damage(
+                                        scale_rect(layout.panel, sf),
+                                        6.0 * sf,
                                         phys_w,
                                         usable_h_px,
                                     );
-                                    need_redraw_palette = true;
-                                    // Expand page-space intersection query to cover the palette area.
-                                    let tl = vp.screen_to_page_in_doc(
-                                        state.doc,
-                                        dirty_page,
-                                        Point::new(
-                                            dirty_px.x as f32 / sf,
-                                            dirty_px.y as f32 / sf,
-                                        ),
-                                    );
-                                    let br = vp.screen_to_page_in_doc(
-                                        state.doc,
-                                        dirty_page,
-                                        Point::new(
-                                            (dirty_px.x + dirty_px.w) as f32 / sf,
-                                            (dirty_px.y + dirty_px.h) as f32 / sf,
-                                        ),
-                                    );
-                                    dirty_page_rect =
-                                        dirty_page_rect.union(&Rect::from_points(tl, br));
+                                    if damage_intersects(dirty_px, pal_px) {
+                                        dirty_px = clamp_damage(
+                                            dirty_px.union(pal_px),
+                                            phys_w,
+                                            usable_h_px,
+                                        );
+                                        need_redraw_legacy_palette = true;
+                                        // Expand page-space intersection query to cover the palette area.
+                                        let tl = vp.screen_to_page_in_doc(
+                                            state.doc,
+                                            dirty_page,
+                                            Point::new(
+                                                dirty_px.x as f32 / sf,
+                                                dirty_px.y as f32 / sf,
+                                            ),
+                                        );
+                                        let br = vp.screen_to_page_in_doc(
+                                            state.doc,
+                                            dirty_page,
+                                            Point::new(
+                                                (dirty_px.x + dirty_px.w) as f32 / sf,
+                                                (dirty_px.y + dirty_px.h) as f32 / sf,
+                                            ),
+                                        );
+                                        dirty_page_rect =
+                                            dirty_page_rect.union(&Rect::from_points(tl, br));
+                                    }
                                 }
 
-                                let pw = dirty_px.w as u32;
-                                let ph = dirty_px.h as u32;
-                                let reuse = self
-                                    .patch_pixmap
-                                    .as_ref()
-                                    .is_some_and(|pm| pm.width() == pw && pm.height() == ph);
-                                if !reuse {
-                                    self.patch_pixmap = Pixmap::new(pw, ph);
-                                }
+                                if !fallback_full_ink {
+                                    let pw = dirty_px.w as u32;
+                                    let ph = dirty_px.h as u32;
+                                    let reuse = self
+                                        .patch_pixmap
+                                        .as_ref()
+                                        .is_some_and(|pm| pm.width() == pw && pm.height() == ph);
+                                    if !reuse {
+                                        self.patch_pixmap = Pixmap::new(pw, ph);
+                                    }
 
-                                if let Some(patch_pm) = self.patch_pixmap.as_mut() {
-                                    // 1. Restore old dynamic overlay region before mutating base_pixmap.
-                                    if !prev_dmg.is_empty() {
+                                    if let Some(patch_pm) = self.patch_pixmap.as_mut() {
+                                        // 1. Restore old dynamic overlay region before mutating base_pixmap.
+                                        if !prev_dmg.is_empty() {
+                                            restore_damage_region(
+                                                composited_pixmap,
+                                                base_pixmap,
+                                                prev_dmg,
+                                            );
+                                        }
+
+                                        // 2. Copy ONLY dirty_px from page_scene_pixmap into scratch patch.
+                                        copy_rect_between_pixmaps(
+                                            patch_pm,
+                                            0,
+                                            0,
+                                            page_scene_pixmap,
+                                            dirty_px.x,
+                                            dirty_px.y,
+                                            dirty_px.w,
+                                            dirty_px.h,
+                                        );
+
+                                        // 3. Draw ONLY intersecting strokes & shapes onto scratch patch.
+                                        let patch_proj =
+                                            proj.shifted(-(dirty_px.x as f32), -(dirty_px.y as f32));
+                                        let is_active_page = dirty_page == state.page_index;
+                                        let is_hover_page = dirty_page == state.hover_page_index;
+                                        draw_page_ink_filtered(
+                                            patch_pm,
+                                            font_atlas,
+                                            page,
+                                            patch_proj,
+                                            is_active_page,
+                                            is_hover_page,
+                                            state,
+                                            Some(dirty_page_rect),
+                                        );
+
+                                        // 4. Copy scratch patch row-by-row back into base_pixmap.
+                                        copy_rect_between_pixmaps(
+                                            base_pixmap,
+                                            dirty_px.x,
+                                            dirty_px.y,
+                                            patch_pm,
+                                            0,
+                                            0,
+                                            dirty_px.w,
+                                            dirty_px.h,
+                                        );
+
+                                        // 5. Restore docked Left Tool Rail / Right Inspector cleanly on top
+                                        //    (NEVER draw the old deleted floating Pen palette in docked mode!).
+                                        if need_redraw_left_rail {
+                                            let (lr_panel, lr_tab) = left_rail_panel_and_tab_rects(
+                                                logical_w,
+                                                logical_h,
+                                                state.toolbar_folded,
+                                            );
+                                            if let Some(tb) = &self.toolbar_bgra_cache {
+                                                let lp_px = rect_to_clip_damage(
+                                                    lr_panel,
+                                                    sf,
+                                                    phys_w,
+                                                    usable_h_px,
+                                                );
+                                                let lt_px = rect_to_clip_damage(
+                                                    lr_tab,
+                                                    sf,
+                                                    phys_w,
+                                                    usable_h_px,
+                                                );
+                                                let r1 = intersect_damage(dirty_px, lp_px);
+                                                let r2 = intersect_damage(dirty_px, lt_px);
+                                                blit_bgra_buf_replace_rect_rgba_pixmap(
+                                                    base_pixmap,
+                                                    &tb.bgra,
+                                                    tb.width,
+                                                    tb.height,
+                                                    tb.x,
+                                                    tb.y,
+                                                    r1,
+                                                );
+                                                blit_bgra_buf_replace_rect_rgba_pixmap(
+                                                    base_pixmap,
+                                                    &tb.bgra,
+                                                    tb.width,
+                                                    tb.height,
+                                                    tb.x,
+                                                    tb.y,
+                                                    r2,
+                                                );
+                                            }
+                                        }
+                                        if need_redraw_right_inspector {
+                                            let (rp_panel, rp_tab) =
+                                                right_inspector_panel_and_tab_rects(
+                                                    logical_w,
+                                                    logical_h,
+                                                    state.extras.right_panel_folded,
+                                                    state.extras.right_panel_width,
+                                                    state.extras.right_panel_popped_out,
+                                                    state.extras.right_panel_float_size,
+                                                );
+                                            if let Some(rb) = &self.right_bar_bgra_cache {
+                                                let rp_px = rect_to_clip_damage(
+                                                    rp_panel,
+                                                    sf,
+                                                    phys_w,
+                                                    usable_h_px,
+                                                );
+                                                let rt_px = rect_to_clip_damage(
+                                                    rp_tab,
+                                                    sf,
+                                                    phys_w,
+                                                    usable_h_px,
+                                                );
+                                                let r1 = intersect_damage(dirty_px, rp_px);
+                                                let r2 = intersect_damage(dirty_px, rt_px);
+                                                blit_bgra_buf_replace_rect_rgba_pixmap(
+                                                    base_pixmap,
+                                                    &rb.bgra,
+                                                    rb.width,
+                                                    rb.height,
+                                                    rb.x,
+                                                    rb.y,
+                                                    r1,
+                                                );
+                                                blit_bgra_buf_replace_rect_rgba_pixmap(
+                                                    base_pixmap,
+                                                    &rb.bgra,
+                                                    rb.width,
+                                                    rb.height,
+                                                    rb.x,
+                                                    rb.y,
+                                                    r2,
+                                                );
+                                            }
+                                        }
+                                        if need_redraw_legacy_palette {
+                                            draw_pen_palette(
+                                                base_pixmap,
+                                                font_atlas,
+                                                logical_w,
+                                                logical_h,
+                                                sf,
+                                                state,
+                                            );
+                                        }
+
+                                        // 6. Copy ONLY dirty_px into composited_pixmap.
                                         restore_damage_region(
                                             composited_pixmap,
                                             base_pixmap,
-                                            prev_dmg,
+                                            dirty_px,
                                         );
+                                        ink_dmg = dirty_px;
+                                    } else {
+                                        fallback_full_ink = true;
                                     }
-
-                                    // 2. Copy ONLY dirty_px from page_scene_pixmap into scratch patch.
-                                    copy_rect_between_pixmaps(
-                                        patch_pm,
-                                        0,
-                                        0,
-                                        page_scene_pixmap,
-                                        dirty_px.x,
-                                        dirty_px.y,
-                                        dirty_px.w,
-                                        dirty_px.h,
-                                    );
-
-                                    // 3. Draw ONLY intersecting strokes & shapes onto scratch patch.
-                                    let patch_proj =
-                                        proj.shifted(-(dirty_px.x as f32), -(dirty_px.y as f32));
-                                    let is_active_page = dirty_page == state.page_index;
-                                    let is_hover_page = dirty_page == state.hover_page_index;
-                                    draw_page_ink_filtered(
-                                        patch_pm,
-                                        font_atlas,
-                                        page,
-                                        patch_proj,
-                                        is_active_page,
-                                        is_hover_page,
-                                        state,
-                                        Some(dirty_page_rect),
-                                    );
-
-                                    // 4. Copy scratch patch row-by-row back into base_pixmap.
-                                    copy_rect_between_pixmaps(
-                                        base_pixmap,
-                                        dirty_px.x,
-                                        dirty_px.y,
-                                        patch_pm,
-                                        0,
-                                        0,
-                                        dirty_px.w,
-                                        dirty_px.h,
-                                    );
-
-                                    // 5. Redraw Pen palette only when dirty_px overlaps it.
-                                    if need_redraw_palette {
-                                        draw_pen_palette(
-                                            base_pixmap,
-                                            font_atlas,
-                                            logical_w,
-                                            logical_h,
-                                            sf,
-                                            state,
-                                        );
-                                    }
-
-                                    // 6. Copy ONLY dirty_px into composited_pixmap.
-                                    restore_damage_region(composited_pixmap, base_pixmap, dirty_px);
-                                    ink_dmg = dirty_px;
-                                } else {
-                                    fallback_full_ink = true;
                                 }
                             }
                         }
@@ -2896,6 +3264,7 @@ impl Canvas for TinySkiaCanvas {
 
                         let cur_dmg = draw_dynamic_overlays(
                             composited_pixmap,
+                            base_pixmap,
                             font_atlas,
                             vp,
                             phys_w,
@@ -2950,20 +3319,27 @@ impl Canvas for TinySkiaCanvas {
                     page.effective_base_width(),
                     page.effective_base_height(),
                 ));
-                let is_active_page = page_idx == state.page_index;
 
-                // Drop shadow (crisp 1px Mango-rice border)
-                draw_drop_shadow(page_scene_pixmap, total_screen, theme.page_shadow, sf);
+                // Drop shadow (skip heavy white-paper shadow on seamless GTK dynamic note pages)
+                if !page.is_dynamic_note {
+                    draw_drop_shadow(page_scene_pixmap, total_screen, theme.page_shadow, sf);
+                }
 
-                // Seamless paper surface (white normally, dark GTK surface in Invert-Paper mode)
-                let paper_bg = if state.extras.invert_paper {
-                    theme.paper_dark_bg()
+                // Seamless paper surface (GTK window background for dynamic inter-/post-page notes)
+                if page.is_dynamic_note {
+                    fill_rect_replace(page_scene_pixmap, total_screen, theme.canvas_bg);
+                    draw_obsidian_note_page_chrome(page_scene_pixmap, font_atlas, total_screen, theme, sf);
                 } else {
-                    [255, 255, 255, 255]
-                };
-                fill_rect(page_scene_pixmap, total_screen, paper_bg);
+                    let paper_bg = if state.extras.invert_paper {
+                        theme.paper_dark_bg()
+                    } else {
+                        [255, 255, 255, 255]
+                    };
+                    fill_rect(page_scene_pixmap, total_screen, paper_bg);
+                }
 
                 // Optional page guides on BlankInserted pages, OR expanded-margin guides on Original pages
+                let guide_dark = state.extras.invert_paper || (page.is_dynamic_note && theme.is_dark());
                 match page.kind {
                     PageKind::BlankInserted { guide } => {
                         draw_page_guides(
@@ -2972,7 +3348,7 @@ impl Canvas for TinySkiaCanvas {
                             proj,
                             guide,
                             state.doc.guide_spacing_pt,
-                            state.extras.invert_paper,
+                            guide_dark,
                             None,
                             None,
                         );
@@ -3055,14 +3431,8 @@ impl Canvas for TinySkiaCanvas {
                 // Always-visible crisp GTK4 page-margin drag handles (75% at rest; 100% accent on hover/drag)
                 draw_margin_handle_tabs(page_scene_pixmap, total_screen, theme, sf, None);
 
-                // Search match highlights (active page) & Vimium-style `f` hint badges
-                if is_active_page {
-                    for m in state.search_matches {
-                        let sr = proj.rect(*m);
-                        fill_rect(page_scene_pixmap, sr, [255, 220, 60, 105]);
-                        stroke_rect(page_scene_pixmap, sr, [215, 160, 0, 220], 1.0 * sf, None);
-                    }
-                }
+                // Browser-style exact character search match highlights (all visible pages; active = orange!)
+                draw_page_search_matches(page_scene_pixmap, page_idx, proj, sf, state, None);
                 draw_hint_badges(page_scene_pixmap, font_atlas, page, proj, state);
             }
         }
@@ -3132,8 +3502,13 @@ impl Canvas for TinySkiaCanvas {
                     }
                 }
                 if let Some(tb) = &self.toolbar_bgra_cache {
-                    blit_bgra_buf_premul_over_rgba_pixmap(
-                        base_pixmap, &tb.bgra, tb.width, tb.height, tb.x, tb.y,
+                    let lp_px = rect_to_clip_damage(lr_panel, sf, phys_w, usable_h_px);
+                    let lt_px = rect_to_clip_damage(lr_tab, sf, phys_w, usable_h_px);
+                    blit_bgra_buf_replace_rect_rgba_pixmap(
+                        base_pixmap, &tb.bgra, tb.width, tb.height, tb.x, tb.y, lp_px,
+                    );
+                    blit_bgra_buf_replace_rect_rgba_pixmap(
+                        base_pixmap, &tb.bgra, tb.width, tb.height, tb.x, tb.y, lt_px,
                     );
                 }
             }
@@ -3186,8 +3561,13 @@ impl Canvas for TinySkiaCanvas {
                     }
                 }
                 if let Some(rb) = &self.right_bar_bgra_cache {
-                    blit_bgra_buf_premul_over_rgba_pixmap(
-                        base_pixmap, &rb.bgra, rb.width, rb.height, rb.x, rb.y,
+                    let rp_dmg = rect_to_clip_damage(rp_panel, sf, phys_w, usable_h_px);
+                    let rt_dmg = rect_to_clip_damage(rp_tab, sf, phys_w, usable_h_px);
+                    blit_bgra_buf_replace_rect_rgba_pixmap(
+                        base_pixmap, &rb.bgra, rb.width, rb.height, rb.x, rb.y, rp_dmg,
+                    );
+                    blit_bgra_buf_replace_rect_rgba_pixmap(
+                        base_pixmap, &rb.bgra, rb.width, rb.height, rb.x, rb.y, rt_dmg,
                     );
                 }
             }
@@ -3284,6 +3664,7 @@ impl Canvas for TinySkiaCanvas {
         // Paint dynamic overlays (active_stroke, draft_shape, selection_rect, popover, cursor LAST)
         let cur_dmg = draw_dynamic_overlays(
             composited_pixmap,
+            base_pixmap,
             font_atlas,
             vp,
             phys_w,
@@ -3358,23 +3739,29 @@ impl TinySkiaCanvas {
             || total_screen.right() <= pm_rect.w + 2.0 * sf
             || total_screen.bottom() <= pm_rect.h + 2.0 * sf;
         if !pdf_covers_tile {
-            if touches_border {
+            if touches_border && !page.is_dynamic_note {
                 draw_drop_shadow(pm, total_screen, theme.page_shadow, sf);
             }
-            let paper_bg = if state.extras.invert_paper {
-                theme.paper_dark_bg()
+            if page.is_dynamic_note {
+                fill_rect_replace(pm, total_screen, theme.canvas_bg);
+                draw_obsidian_note_page_chrome(pm, &self.font_atlas, total_screen, theme, sf);
             } else {
-                [255, 255, 255, 255]
-            };
-            if total_screen.x <= 0.0
-                && total_screen.y <= 0.0
-                && total_screen.right() >= pm_rect.w
-                && total_screen.bottom() >= pm_rect.h
-            {
-                pm.fill(to_color(paper_bg));
-            } else {
-                fill_rect(pm, total_screen, paper_bg);
+                let paper_bg = if state.extras.invert_paper {
+                    theme.paper_dark_bg()
+                } else {
+                    [255, 255, 255, 255]
+                };
+                if total_screen.x <= 0.0
+                    && total_screen.y <= 0.0
+                    && total_screen.right() >= pm_rect.w
+                    && total_screen.bottom() >= pm_rect.h
+                {
+                    pm.fill(to_color(paper_bg));
+                } else {
+                    fill_rect(pm, total_screen, paper_bg);
+                }
             }
+            let guide_dark = state.extras.invert_paper || (page.is_dynamic_note && theme.is_dark());
             match page.kind {
                 PageKind::BlankInserted { guide } => draw_page_guides(
                     pm,
@@ -3382,7 +3769,7 @@ impl TinySkiaCanvas {
                     proj,
                     guide,
                     state.doc.guide_spacing_pt,
-                    state.extras.invert_paper,
+                    guide_dark,
                     clip_page_rect,
                     None,
                 ),
@@ -3447,18 +3834,7 @@ impl TinySkiaCanvas {
         if touches_border {
             draw_margin_handle_tabs(pm, total_screen, theme, sf, None);
         }
-        if page_idx == state.page_index {
-            for m in state.search_matches {
-                if let Some(cr) = clip_page_rect {
-                    if !m.intersects(&cr) {
-                        continue;
-                    }
-                }
-                let sr = proj.rect(*m);
-                fill_rect(pm, sr, [255, 220, 60, 105]);
-                stroke_rect(pm, sr, [215, 160, 0, 220], 1.0 * sf, None);
-            }
-        }
+        draw_page_search_matches(pm, page_idx, proj, sf, state, clip_page_rect);
         draw_hint_badges(pm, &self.font_atlas, page, proj, state);
         draw_page_ink_filtered(
             pm,
@@ -3990,8 +4366,13 @@ impl TinySkiaCanvas {
                     }
                 }
                 if let Some(tb) = &self.toolbar_bgra_cache {
-                    blit_bgra_buf_premul_over(
-                        buf, phys_w, usable_h_px, &tb.bgra, tb.width, tb.height, tb.x, tb.y,
+                    let lp_px = rect_to_clip_damage(lr_panel, sf, phys_w, usable_h_px);
+                    let lt_px = rect_to_clip_damage(lr_tab, sf, phys_w, usable_h_px);
+                    blit_bgra_buf_replace_rect(
+                        buf, phys_w, usable_h_px, &tb.bgra, tb.width, tb.height, tb.x, tb.y, lp_px,
+                    );
+                    blit_bgra_buf_replace_rect(
+                        buf, phys_w, usable_h_px, &tb.bgra, tb.width, tb.height, tb.x, tb.y, lt_px,
                     );
                 }
             }
@@ -4044,8 +4425,13 @@ impl TinySkiaCanvas {
                     }
                 }
                 if let Some(rb) = &self.right_bar_bgra_cache {
-                    blit_bgra_buf_premul_over(
-                        buf, phys_w, usable_h_px, &rb.bgra, rb.width, rb.height, rb.x, rb.y,
+                    let rp_dmg = rect_to_clip_damage(rp_panel, sf, phys_w, usable_h_px);
+                    let rt_dmg = rect_to_clip_damage(rp_tab, sf, phys_w, usable_h_px);
+                    blit_bgra_buf_replace_rect(
+                        buf, phys_w, usable_h_px, &rb.bgra, rb.width, rb.height, rb.x, rb.y, rp_dmg,
+                    );
+                    blit_bgra_buf_replace_rect(
+                        buf, phys_w, usable_h_px, &rb.bgra, rb.width, rb.height, rb.x, rb.y, rt_dmg,
                     );
                 }
             }
@@ -4179,37 +4565,90 @@ impl TinySkiaCanvas {
             Some(vp.page_to_screen_in_doc(state.doc, state.hover_page_index, hpos))
         });
         if let Some(cp) = cursor_screen_pos {
-            let sp = Point::new(cp.x * sf, cp.y * sf);
-            let half = ((state.eraser_radius * vp.scale() * sf).max(24.0 * sf) + 12.0 * sf)
-                .ceil()
-                .min(128.0) as i32;
-            let patch_side = (half * 2) as u32;
-            let reuse = self
-                .cursor_patch_pixmap
-                .as_ref()
-                .is_some_and(|pm| pm.width() == patch_side && pm.height() == patch_side);
-            if !reuse {
-                self.cursor_patch_pixmap = Pixmap::new(patch_side, patch_side);
-            }
-            if let Some(cpm) = self.cursor_patch_pixmap.as_mut() {
-                cpm.data_mut().fill(0);
-                let local_sp = Point::new(half as f32, half as f32);
-                if state.pan_grab_active {
-                    let _ = draw_pan_grab_cursor(cpm, local_sp, sf, state.theme, patch_side, patch_side);
-                } else if state.mode == RenderMode::Pen || state.pen_tool == PenToolKind::Eraser {
-                    let _ = draw_pen_cursor_preview(
-                        cpm,
-                        local_sp,
-                        vp.scale() * sf,
-                        sf,
-                        state,
-                        patch_side,
-                        patch_side,
-                    );
+            let over_bars = cp.y >= (logical_h - STATUSLINE_HEIGHT).max(0.0)
+                || (state.extras.use_docked_chrome
+                    && state.extras.show_left_rail
+                    && {
+                        let (lp, lt) = left_rail_panel_and_tab_rects(
+                            logical_w,
+                            logical_h,
+                            state.toolbar_folded,
+                        );
+                        lp.contains_point(cp) || lt.contains_point(cp)
+                    })
+                || (state.extras.use_docked_chrome
+                    && state.extras.show_right_bar
+                    && {
+                        let (rp, rt) = right_inspector_panel_and_tab_rects(
+                            logical_w,
+                            logical_h,
+                            state.extras.right_panel_folded,
+                            state.extras.right_panel_width,
+                            state.extras.right_panel_popped_out,
+                            state.extras.right_panel_float_size,
+                        );
+                        rp.contains_point(cp) || rt.contains_point(cp)
+                    });
+            let draw_tool_cursor = state.extras.using_stylus
+                || !state.extras.use_docked_chrome
+                || matches!(
+                    state.pen_tool,
+                    PenToolKind::Pen
+                        | PenToolKind::Highlighter
+                        | PenToolKind::Eraser
+                        | PenToolKind::Pan
+                        | PenToolKind::Shape(_)
+                );
+            let want_custom = if state.pan_grab_active {
+                !over_bars || state.extras.using_stylus
+            } else if over_bars {
+                state.extras.using_stylus
+            } else {
+                (state.mode == RenderMode::Pen || state.pen_tool == PenToolKind::Eraser)
+                    && draw_tool_cursor
+            };
+            if want_custom {
+                let sp = Point::new(cp.x * sf, cp.y * sf);
+                let half = ((state.eraser_radius * vp.scale() * sf).max(24.0 * sf) + 12.0 * sf)
+                    .ceil()
+                    .min(128.0) as i32;
+                let patch_side = (half * 2) as u32;
+                let reuse = self
+                    .cursor_patch_pixmap
+                    .as_ref()
+                    .is_some_and(|pm| pm.width() == patch_side && pm.height() == patch_side);
+                if !reuse {
+                    self.cursor_patch_pixmap = Pixmap::new(patch_side, patch_side);
                 }
-                let ox = sp.x.round() as i32 - half;
-                let oy = sp.y.round() as i32 - half;
-                blit_rgba_pixmap_premul_over_bgra_buf(buf, phys_w, phys_h, cpm, ox, oy);
+                if let Some(cpm) = self.cursor_patch_pixmap.as_mut() {
+                    cpm.data_mut().fill(0);
+                    let local_sp = Point::new(half as f32, half as f32);
+                    if state.pan_grab_active {
+                        let _ = draw_pan_grab_cursor(
+                            cpm,
+                            local_sp,
+                            sf,
+                            state.theme,
+                            patch_side,
+                            patch_side,
+                        );
+                    } else if over_bars {
+                        let _ = draw_ui_pointer_cursor(cpm, local_sp, sf, patch_side, patch_side);
+                    } else {
+                        let _ = draw_pen_cursor_preview(
+                            cpm,
+                            local_sp,
+                            vp.scale() * sf,
+                            sf,
+                            state,
+                            patch_side,
+                            patch_side,
+                        );
+                    }
+                    let ox = sp.x.round() as i32 - half;
+                    let oy = sp.y.round() as i32 - half;
+                    blit_rgba_pixmap_premul_over_bgra_buf(buf, phys_w, phys_h, cpm, ox, oy);
+                }
             }
         }
     }
@@ -4388,6 +4827,132 @@ fn premul_over_u32(d_px: u32, s_px: u32) -> u32 {
     (s_rb + out_rb) | ((s_ga + out_ga) << 8)
 }
 
+#[inline]
+fn intersect_damage(a: DamageRect, b: DamageRect) -> DamageRect {
+    if a.is_empty() || b.is_empty() {
+        return DamageRect::empty();
+    }
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    if x1 <= x0 || y1 <= y0 {
+        DamageRect::empty()
+    } else {
+        DamageRect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+#[inline]
+fn rect_to_clip_damage(r: Rect, sf: f32, max_w: u32, max_h: u32) -> DamageRect {
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return DamageRect::empty();
+    }
+    let sr = scale_rect(r, sf);
+    let x0 = sr.x.floor() as i32;
+    let y0 = sr.y.floor() as i32;
+    let x1 = sr.right().ceil() as i32;
+    let y1 = sr.bottom().ceil() as i32;
+    clamp_damage(DamageRect::new(x0, y0, x1 - x0, y1 - y0), max_w, max_h)
+}
+
+/// Replaces pixels inside `target_px` directly from a premultiplied BGRA strip into a BGRA
+/// destination buffer (preserving exact system-wide Wayland alpha regardless of PDF content below).
+#[allow(clippy::too_many_arguments)]
+fn blit_bgra_buf_replace_rect(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    strip_x: i32,
+    strip_y: i32,
+    target_px: DamageRect,
+) {
+    if target_px.is_empty() || src_w == 0 || src_h == 0 {
+        return;
+    }
+    let strip_bounds = DamageRect::new(strip_x, strip_y, src_w as i32, src_h as i32);
+    let clip = clamp_damage(intersect_damage(target_px, strip_bounds), dst_w, dst_h);
+    if clip.is_empty() {
+        return;
+    }
+    let sx0 = (clip.x - strip_x) as usize;
+    let sy0 = (clip.y - strip_y) as usize;
+    let dx0 = clip.x as usize;
+    let dy0 = clip.y as usize;
+    let cw_bytes = clip.w as usize * 4;
+    let s_stride = src_w as usize * 4;
+    let d_stride = dst_w as usize * 4;
+    for row in 0..clip.h as usize {
+        let s_off = (sy0 + row) * s_stride + sx0 * 4;
+        let d_off = (dy0 + row) * d_stride + dx0 * 4;
+        dst[d_off..d_off + cw_bytes].copy_from_slice(&src_bgra[s_off..s_off + cw_bytes]);
+    }
+}
+
+/// Replaces pixels inside `target_px` directly from a premultiplied BGRA strip into an RGBA
+/// `Pixmap` (swapping R/B channels and preserving exact Wayland system-wide alpha).
+#[allow(clippy::too_many_arguments)]
+fn blit_bgra_buf_replace_rect_rgba_pixmap(
+    dst: &mut Pixmap,
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    strip_x: i32,
+    strip_y: i32,
+    target_px: DamageRect,
+) {
+    if target_px.is_empty() || src_w == 0 || src_h == 0 {
+        return;
+    }
+    let dw = dst.width();
+    let dh = dst.height();
+    let strip_bounds = DamageRect::new(strip_x, strip_y, src_w as i32, src_h as i32);
+    let clip = clamp_damage(intersect_damage(target_px, strip_bounds), dw, dh);
+    if clip.is_empty() {
+        return;
+    }
+    let sx0 = (clip.x - strip_x) as usize;
+    let sy0 = (clip.y - strip_y) as usize;
+    let dx0 = clip.x as usize;
+    let dy0 = clip.y as usize;
+    let cw = clip.w as usize;
+    let ddata = dst.data_mut();
+    let (dp, dst_u32, ds) = unsafe { ddata.align_to_mut::<u32>() };
+    let (sp, src_u32, ss) = unsafe { src_bgra.align_to::<u32>() };
+    if dp.is_empty() && ds.is_empty() && sp.is_empty() && ss.is_empty() {
+        let s_stride = src_w as usize;
+        let d_stride = dw as usize;
+        for row in 0..clip.h as usize {
+            let s_off = (sy0 + row) * s_stride + sx0;
+            let d_off = (dy0 + row) * d_stride + dx0;
+            let s_row = &src_u32[s_off..s_off + cw];
+            let d_row = &mut dst_u32[d_off..d_off + cw];
+            for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
+                *d = swap_rb_u32(s);
+            }
+        }
+        return;
+    }
+    let s_stride = src_w as usize * 4;
+    let d_stride = dw as usize * 4;
+    for row in 0..clip.h as usize {
+        let s_off = (sy0 + row) * s_stride + sx0 * 4;
+        let d_off = (dy0 + row) * d_stride + dx0 * 4;
+        for (d, s) in ddata[d_off..d_off + cw * 4]
+            .chunks_exact_mut(4)
+            .zip(src_bgra[s_off..s_off + cw * 4].chunks_exact(4))
+        {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+}
+
 #[inline(always)]
 fn swap_rb_u32(px: u32) -> u32 {
     (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16)
@@ -4461,87 +5026,6 @@ fn blit_bgra_buf_premul_over(
                 d[0] = (s[0] as u32 + div255_u32(d[0] as u32 * inv)).min(255) as u8;
                 d[1] = (s[1] as u32 + div255_u32(d[1] as u32 * inv)).min(255) as u8;
                 d[2] = (s[2] as u32 + div255_u32(d[2] as u32 * inv)).min(255) as u8;
-                d[3] = (sa + div255_u32(d[3] as u32 * inv)).min(255) as u8;
-            }
-        }
-    }
-}
-
-/// Blits a cached BGRA strip (premultiplied) onto an RGBA `Pixmap` via SWAR `u32` SourceOver.
-fn blit_bgra_buf_premul_over_rgba_pixmap(
-    dst: &mut Pixmap,
-    src_bgra: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_x: i32,
-    dst_y: i32,
-) {
-    let dw = dst.width() as i64;
-    let dh = dst.height() as i64;
-    let sw = src_w as i64;
-    let sh = src_h as i64;
-    let sx0 = (-(dst_x as i64)).max(0);
-    let sy0 = (-(dst_y as i64)).max(0);
-    let dx0 = (dst_x as i64).max(0);
-    let dy0 = (dst_y as i64).max(0);
-    let cw = (sw - sx0).min(dw - dx0);
-    let ch = (sh - sy0).min(dh - dy0);
-    if cw <= 0 || ch <= 0 {
-        return;
-    }
-    let cw_u = cw as usize;
-    let ddata = dst.data_mut();
-    let (dp, dst_u32, ds) = unsafe { ddata.align_to_mut::<u32>() };
-    let (sp, src_u32, ss) = unsafe { src_bgra.align_to::<u32>() };
-    if dp.is_empty() && ds.is_empty() && sp.is_empty() && ss.is_empty() {
-        let s_stride = sw as usize;
-        let d_stride = dw as usize;
-        let sx0_u = sx0 as usize;
-        let dx0_u = dx0 as usize;
-        for row in 0..ch as usize {
-            let s_off = (sy0 as usize + row) * s_stride + sx0_u;
-            let d_off = (dy0 as usize + row) * d_stride + dx0_u;
-            let s_row = &src_u32[s_off..s_off + cw_u];
-            let d_row = &mut dst_u32[d_off..d_off + cw_u];
-            for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
-                let sa = s >> 24;
-                if sa == 0 {
-                    continue;
-                }
-                let s_rgba = swap_rb_u32(s);
-                if sa == 255 {
-                    *d = s_rgba;
-                } else {
-                    *d = premul_over_u32(*d, s_rgba);
-                }
-            }
-        }
-        return;
-    }
-    let s_stride = sw as usize * 4;
-    let d_stride = dw as usize * 4;
-    let sx0_b = sx0 as usize * 4;
-    let dx0_b = dx0 as usize * 4;
-    for row in 0..ch as usize {
-        let s_row = (sy0 as usize + row) * s_stride + sx0_b;
-        let d_row = (dy0 as usize + row) * d_stride + dx0_b;
-        let s_slice = &src_bgra[s_row..s_row + cw_u * 4];
-        let d_slice = &mut ddata[d_row..d_row + cw_u * 4];
-        for (d, s) in d_slice.chunks_exact_mut(4).zip(s_slice.chunks_exact(4)) {
-            let sa = s[3] as u32;
-            if sa == 0 {
-                continue;
-            }
-            if sa == 255 {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            } else {
-                let inv = 255 - sa;
-                d[0] = (s[2] as u32 + div255_u32(d[0] as u32 * inv)).min(255) as u8;
-                d[1] = (s[1] as u32 + div255_u32(d[1] as u32 * inv)).min(255) as u8;
-                d[2] = (s[0] as u32 + div255_u32(d[2] as u32 * inv)).min(255) as u8;
                 d[3] = (sa + div255_u32(d[3] as u32 * inv)).min(255) as u8;
             }
         }
@@ -4653,7 +5137,17 @@ fn compute_page_base_key(page_idx: usize, sf: f32, state: &RenderState<'_>) -> u
         state.text_selection_rects.len().hash(&mut h);
     }
     state.hint_labels.len().hash(&mut h);
-    if page_idx == state.page_index {
+    if !state.extras.search_page_matches.is_empty() {
+        for &(pidx, r, is_active) in state.extras.search_page_matches {
+            if pidx == page_idx {
+                r.x.to_bits().hash(&mut h);
+                r.y.to_bits().hash(&mut h);
+                r.w.to_bits().hash(&mut h);
+                r.h.to_bits().hash(&mut h);
+                is_active.hash(&mut h);
+            }
+        }
+    } else if page_idx == state.page_index {
         state.search_matches.len().hash(&mut h);
     }
     hash_theme(&mut h, state.theme);
@@ -4822,6 +5316,7 @@ fn compute_scene_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>)
     state.pan_x.to_bits().hash(&mut h);
     state.pan_y.to_bits().hash(&mut h);
     (state.mode as u8).hash(&mut h);
+    state.extras.text_box_normal.hash(&mut h);
     state.focused_field.hash(&mut h);
     state.insert_cursor_char.hash(&mut h);
     state.insert_selection.hash(&mut h);
@@ -4848,6 +5343,15 @@ fn compute_scene_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>)
         r.y.to_bits().hash(&mut h);
         r.w.to_bits().hash(&mut h);
         r.h.to_bits().hash(&mut h);
+    }
+    state.extras.search_page_matches.len().hash(&mut h);
+    for &(pidx, r, is_active) in state.extras.search_page_matches {
+        pidx.hash(&mut h);
+        r.x.to_bits().hash(&mut h);
+        r.y.to_bits().hash(&mut h);
+        r.w.to_bits().hash(&mut h);
+        r.h.to_bits().hash(&mut h);
+        is_active.hash(&mut h);
     }
 
     state.min_font_size_pt.to_bits().hash(&mut h);
@@ -4904,6 +5408,8 @@ fn compute_chrome_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>
         state.extras.search_query.hash(&mut h);
         state.extras.search_results.len().hash(&mut h);
         state.extras.search_selected.hash(&mut h);
+        state.extras.search_total_hits.hash(&mut h);
+        state.extras.search_active_index.hash(&mut h);
     }
     state.extras.stamp_editor_open.hash(&mut h);
     if state.extras.stamp_editor_open {
@@ -4945,6 +5451,10 @@ fn compute_chrome_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>
     state.extras.stamps.len().hash(&mut h);
     state.extras.split_active.hash(&mut h);
     state.extras.is_active_pane.hash(&mut h);
+    state.extras.text_box_normal.hash(&mut h);
+    state.extras.pending_vim_cmd.hash(&mut h);
+    state.extras.save_status.hash(&mut h);
+    state.extras.doc_tabs.hash(&mut h);
     state.pen_width.to_bits().hash(&mut h);
     state.highlighter_color.hash(&mut h);
     state.highlighter_width.to_bits().hash(&mut h);
@@ -5105,6 +5615,41 @@ fn shape_intersects_page_rect(shape: &Shape, rect: &Rect, selected: bool) -> boo
     inflate_rect(shape.bounding_box(), extra).intersects(rect)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InkColorMode {
+    Normal,
+    DarkPaper,
+    LightDynamicNote,
+}
+
+impl InkColorMode {
+    #[inline]
+    fn for_page(is_dynamic_note: bool, invert_paper: bool, theme: &Theme) -> Self {
+        if is_dynamic_note {
+            if theme.is_dark() {
+                Self::Normal
+            } else {
+                Self::LightDynamicNote
+            }
+        } else if invert_paper {
+            Self::DarkPaper
+        } else {
+            Self::Normal
+        }
+    }
+
+    #[inline]
+    fn map_color(self, raw: [u8; 4], theme: &Theme) -> [u8; 4] {
+        match self {
+            Self::Normal => raw,
+            Self::DarkPaper => invert_ink_color_for_dark_theme(raw, theme),
+            Self::LightDynamicNote => {
+                crate::storage::exporter::invert_light_ink_for_white_export(raw)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_page_ink_filtered(
     pixmap: &mut Pixmap,
@@ -5117,7 +5662,10 @@ fn draw_page_ink_filtered(
     filter_rect: Option<Rect>,
 ) {
     let theme = state.theme;
-    let invert = state.extras.invert_paper;
+    // Dynamic note pages render natively in the user's GTK theme; under Light GTK, white and
+    // light-gray ink (e.g. drawn in Dark GTK) auto-inverts to crisp dark ink just like PDF export!
+    let invert_hl = state.extras.invert_paper && !page.is_dynamic_note;
+    let ink_mode = InkColorMode::for_page(page.is_dynamic_note, state.extras.invert_paper, theme);
 
     // 1. Translucent completed highlighter strokes
     for stroke in &page.strokes {
@@ -5129,7 +5677,7 @@ fn draw_page_ink_filtered(
                     continue;
                 }
             }
-            draw_highlighter_stroke(pixmap, stroke, proj, selected, invert, theme);
+            draw_highlighter_stroke(pixmap, stroke, proj, selected, invert_hl, theme);
         }
     }
 
@@ -5143,7 +5691,7 @@ fn draw_page_ink_filtered(
                     continue;
                 }
             }
-            draw_pen_stroke(pixmap, stroke, proj, state.pressure_gamma, selected, invert, theme);
+            draw_pen_stroke(pixmap, stroke, proj, state.pressure_gamma, selected, ink_mode, theme);
         }
     }
 
@@ -5155,7 +5703,7 @@ fn draw_page_ink_filtered(
                 continue;
             }
         }
-        draw_shape(pixmap, font_atlas, shape, proj, selected, invert, theme);
+        draw_shape(pixmap, font_atlas, shape, proj, selected, ink_mode, theme);
     }
 }
 
@@ -5478,6 +6026,26 @@ fn build_dark_gray_lut(dark_bg: [u8; 4], dark_fg: [u8; 4]) -> [[u8; 3]; 256] {
     lut
 }
 
+#[inline(always)]
+fn bilerp_rgba_u32(p00: u32, p10: u32, p01: u32, p11: u32, wx: u32, wy: u32) -> u32 {
+    let ix = 256 - wx;
+    let iy = 256 - wy;
+    let w00 = (ix * iy) >> 8;
+    let w10 = (wx * iy) >> 8;
+    let w01 = (ix * wy) >> 8;
+    let w11 = 256u32.saturating_sub(w00 + w10 + w01);
+
+    let rb = (p00 & 0x00FF_00FF) * w00
+        + (p10 & 0x00FF_00FF) * w10
+        + (p01 & 0x00FF_00FF) * w01
+        + (p11 & 0x00FF_00FF) * w11;
+    let ga = ((p00 >> 8) & 0x00FF_00FF) * w00
+        + ((p10 >> 8) & 0x00FF_00FF) * w10
+        + ((p01 >> 8) & 0x00FF_00FF) * w01
+        + ((p11 >> 8) & 0x00FF_00FF) * w11;
+    (((rb + 0x0080_0080) >> 8) & 0x00FF_00FF) | ((ga + 0x0080_0080) & 0xFF00_FF00)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blit_pdf_tile_clipped_scaled(
     dst: &mut Pixmap,
@@ -5509,40 +6077,45 @@ fn blit_pdf_tile_clipped_scaled(
     let cw = dx1 - dx0;
 
     if rot == 0 && !invert_paper {
-        let step_x = ((src_w as f64) * 65536.0 / (pdf_screen.w as f64).max(1.0)) as u64;
-        let step_y = ((src_h as f64) * 65536.0 / (pdf_screen.h as f64).max(1.0)) as u64;
-        let start_fx = (((dx0 as f64 + 0.5 - pdf_screen.x as f64).max(0.0)) * (src_w as f64)
-            / (pdf_screen.w as f64).max(1.0)
-            * 65536.0) as u64;
-        let start_fy = (((dy0 as f64 + 0.5 - pdf_screen.y as f64).max(0.0)) * (src_h as f64)
-            / (pdf_screen.h as f64).max(1.0)
-            * 65536.0) as u64;
+        // High-precision pixel-center-aligned 2x2 SWAR bilinear sampler (eliminates nearest-neighbor
+        // shimmer & 1px stem shaking when zoomed in 2x–5x!).
+        let scale_x = (src_w as f64) / (pdf_screen.w as f64).max(1.0);
+        let scale_y = (src_h as f64) / (pdf_screen.h as f64).max(1.0);
+        let max_fx_f = max_sx as f64;
+        let max_fy_f = max_sy as f64;
         let (dp, dst_u32, ds) = unsafe { dst_data.align_to_mut::<u32>() };
         let (sp, src_u32, ss) = unsafe { src_rgba.align_to::<u32>() };
         if dp.is_empty() && ds.is_empty() && sp.is_empty() && ss.is_empty() {
             let d_w = dst_w as usize;
             let s_w = src_w as usize;
-            let mut fy = start_fy;
-            let mut prev_sy = usize::MAX;
-            let mut prev_d_start = 0usize;
+            let mut x_coords: Vec<(usize, usize, u32)> = Vec::with_capacity(cw);
+            for dx in dx0..dx1 {
+                let u = ((dx as f64 + 0.5 - pdf_screen.x as f64) * scale_x - 0.5)
+                    .clamp(0.0, max_fx_f);
+                let fx = (u * 256.0 + 0.5) as usize;
+                let sx0 = (fx >> 8).min(max_sx);
+                let sx1 = (sx0 + 1).min(max_sx);
+                let wx = (fx & 0xFF) as u32;
+                x_coords.push((sx0, sx1, wx));
+            }
             for dy in dy0..dy1 {
-                let sy = ((fy >> 16) as usize).min(max_sy);
-                fy += step_y;
-                let d_start = dy * d_w + dx0;
-                if sy == prev_sy {
-                    let (before, after) = dst_u32.split_at_mut(d_start);
-                    after[..cw].copy_from_slice(&before[prev_d_start..prev_d_start + cw]);
-                } else {
-                    let s_row = &src_u32[sy * s_w..(sy + 1) * s_w];
-                    let d_row = &mut dst_u32[d_start..d_start + cw];
-                    let mut fx = start_fx;
-                    for px in d_row.iter_mut() {
-                        let sx = ((fx >> 16) as usize).min(max_sx);
-                        *px = unsafe { *s_row.get_unchecked(sx) };
-                        fx += step_x;
+                let v = ((dy as f64 + 0.5 - pdf_screen.y as f64) * scale_y - 0.5)
+                    .clamp(0.0, max_fy_f);
+                let fy = (v * 256.0 + 0.5) as usize;
+                let sy0 = (fy >> 8).min(max_sy);
+                let sy1 = (sy0 + 1).min(max_sy);
+                let wy = (fy & 0xFF) as u32;
+                let s_row0 = &src_u32[sy0 * s_w..(sy0 + 1) * s_w];
+                let s_row1 = &src_u32[sy1 * s_w..(sy1 + 1) * s_w];
+                let d_row = &mut dst_u32[dy * d_w + dx0..dy * d_w + dx1];
+                for (px, &(sx0, sx1, wx)) in d_row.iter_mut().zip(x_coords.iter()) {
+                    unsafe {
+                        let p00 = *s_row0.get_unchecked(sx0);
+                        let p10 = *s_row0.get_unchecked(sx1);
+                        let p01 = *s_row1.get_unchecked(sx0);
+                        let p11 = *s_row1.get_unchecked(sx1);
+                        *px = bilerp_rgba_u32(p00, p10, p01, p11, wx, wy);
                     }
-                    prev_sy = sy;
-                    prev_d_start = d_start;
                 }
             }
             return;
@@ -5588,40 +6161,53 @@ fn blit_pdf_tile_clipped_scaled(
         }
     }
 
-    // Fast fixed-point path for unrotated Invert-Paper zoomed tiles (with row duplication!)
+    // Smooth 2x2 bilinear + LUT dark inversion for unrotated zoomed tiles
     if rot == 0 && invert_paper {
-        let step_x = ((src_w as f64) * 65536.0 / (pdf_screen.w as f64).max(1.0)) as u64;
-        let step_y = ((src_h as f64) * 65536.0 / (pdf_screen.h as f64).max(1.0)) as u64;
-        let start_fx = (((dx0 as f64 + 0.5 - pdf_screen.x as f64).max(0.0)) * (src_w as f64)
-            / (pdf_screen.w as f64).max(1.0)
-            * 65536.0) as u64;
-        let start_fy = (((dy0 as f64 + 0.5 - pdf_screen.y as f64).max(0.0)) * (src_h as f64)
-            / (pdf_screen.h as f64).max(1.0)
-            * 65536.0) as u64;
-        let mut fy = start_fy;
-        let mut prev_sy = usize::MAX;
-        let mut prev_d_off = 0usize;
-        let row_bytes = cw * 4;
-        for dy in dy0..dy1 {
-            let sy = ((fy >> 16) as usize).min(max_sy);
-            fy += step_y;
-            let d_off = dy * d_stride + dx0 * 4;
-            if sy == prev_sy {
-                let (before, after) = dst_data.split_at_mut(d_off);
-                after[..row_bytes].copy_from_slice(&before[prev_d_off..prev_d_off + row_bytes]);
-            } else {
-                let s_row = &src_rgba[sy * s_stride..(sy + 1) * s_stride];
-                let d_row = &mut dst_data[d_off..d_off + row_bytes];
-                let mut fx = start_fx;
-                for dpx in d_row.chunks_exact_mut(4) {
-                    let sx = ((fx >> 16) as usize).min(max_sx) * 4;
-                    fx += step_x;
-                    let a = s_row[sx + 3];
-                    if a > 0 {
+        let scale_x = (src_w as f64) / (pdf_screen.w as f64).max(1.0);
+        let scale_y = (src_h as f64) / (pdf_screen.h as f64).max(1.0);
+        let max_fx_f = max_sx as f64;
+        let max_fy_f = max_sy as f64;
+        let (sp, src_u32, ss) = unsafe { src_rgba.align_to::<u32>() };
+        if sp.is_empty() && ss.is_empty() {
+            let s_w = src_w as usize;
+            let mut x_coords: Vec<(usize, usize, u32)> = Vec::with_capacity(cw);
+            for dx in dx0..dx1 {
+                let u = ((dx as f64 + 0.5 - pdf_screen.x as f64) * scale_x - 0.5)
+                    .clamp(0.0, max_fx_f);
+                let fx = (u * 256.0 + 0.5) as usize;
+                let sx0 = (fx >> 8).min(max_sx);
+                let sx1 = (sx0 + 1).min(max_sx);
+                let wx = (fx & 0xFF) as u32;
+                x_coords.push((sx0, sx1, wx));
+            }
+            for dy in dy0..dy1 {
+                let v = ((dy as f64 + 0.5 - pdf_screen.y as f64) * scale_y - 0.5)
+                    .clamp(0.0, max_fy_f);
+                let fy = (v * 256.0 + 0.5) as usize;
+                let sy0 = (fy >> 8).min(max_sy);
+                let sy1 = (sy0 + 1).min(max_sy);
+                let wy = (fy & 0xFF) as u32;
+                let s_row0 = &src_u32[sy0 * s_w..(sy0 + 1) * s_w];
+                let s_row1 = &src_u32[sy1 * s_w..(sy1 + 1) * s_w];
+                let d_off = dy * d_stride + dx0 * 4;
+                let d_row = &mut dst_data[d_off..d_off + cw * 4];
+                for (dpx, &(sx0, sx1, wx)) in d_row.chunks_exact_mut(4).zip(x_coords.iter()) {
+                    let bilerped = unsafe {
+                        bilerp_rgba_u32(
+                            *s_row0.get_unchecked(sx0),
+                            *s_row0.get_unchecked(sx1),
+                            *s_row1.get_unchecked(sx0),
+                            *s_row1.get_unchecked(sx1),
+                            wx,
+                            wy,
+                        )
+                    };
+                    let rgba = bilerped.to_ne_bytes();
+                    if rgba[3] > 0 {
                         let (nr, ng, nb) = invert_rgb_fast(
-                            s_row[sx],
-                            s_row[sx + 1],
-                            s_row[sx + 2],
+                            rgba[0],
+                            rgba[1],
+                            rgba[2],
                             &gray_lut,
                             bg_floor_r,
                             bg_floor_g,
@@ -5630,16 +6216,14 @@ fn blit_pdf_tile_clipped_scaled(
                         dpx[0] = nr;
                         dpx[1] = ng;
                         dpx[2] = nb;
-                        dpx[3] = a;
+                        dpx[3] = rgba[3];
                     } else {
-                        dpx.copy_from_slice(&s_row[sx..sx + 4]);
+                        dpx.copy_from_slice(&rgba);
                     }
                 }
-                prev_sy = sy;
-                prev_d_off = d_off;
             }
+            return;
         }
-        return;
     }
 
     // General rotated (90/180/270) path using fixed-point stepping + LUT inversion
@@ -5780,6 +6364,7 @@ fn decode_png_to_pixmap(bytes: &[u8]) -> Option<Pixmap> {
 #[allow(clippy::too_many_arguments)]
 fn draw_dynamic_overlays(
     pixmap: &mut Pixmap,
+    base_pixmap: &Pixmap,
     font_atlas: &FontAtlas,
     vp: ViewportTransform,
     phys_w: u32,
@@ -5801,6 +6386,16 @@ fn draw_dynamic_overlays(
     });
 
     let modals_open = state.settings_open || state.help_open;
+    let any_popup_open = modals_open
+        || state.extras.pages_open
+        || state.extras.stamps_open
+        || state.extras.stamp_editor_open
+        || state.extras.toc_open
+        || state.extras.close_confirm_open
+        || state.extras.bookmark_editor_open
+        || state.extras.font_dropdown_open
+        || state.color_picker_open
+        || state.copen_open;
 
     // Legacy floating Pen toolbar / HSV picker hit rects ONLY when `!use_docked_chrome`!
     let (palette_buttons, palette_panel, picker_panel) =
@@ -5889,6 +6484,8 @@ fn draw_dynamic_overlays(
                 state.hover_page_index
             };
             if pidx < state.doc.pages.len() {
+                let is_dyn = state.doc.pages[pidx].is_dynamic_note;
+                let ink_mode = InkColorMode::for_page(is_dyn, state.extras.invert_paper, theme);
                 let proj = PageProjector::for_page(vp, state.doc, pidx, sf);
                 match active.tool {
                     StrokeTool::Highlighter => {
@@ -5897,7 +6494,7 @@ fn draw_dynamic_overlays(
                             active,
                             proj,
                             false,
-                            state.extras.invert_paper,
+                            state.extras.invert_paper && !is_dyn,
                             theme,
                         );
                     }
@@ -5908,7 +6505,7 @@ fn draw_dynamic_overlays(
                             proj,
                             state.pressure_gamma,
                             false,
-                            state.extras.invert_paper,
+                            ink_mode,
                             theme,
                         );
                     }
@@ -5931,6 +6528,8 @@ fn draw_dynamic_overlays(
                 state.hover_page_index
             };
             if pidx < state.doc.pages.len() {
+                let is_dyn = state.doc.pages[pidx].is_dynamic_note;
+                let ink_mode = InkColorMode::for_page(is_dyn, state.extras.invert_paper, theme);
                 let proj = PageProjector::for_page(vp, state.doc, pidx, sf);
                 draw_shape(
                     pixmap,
@@ -5938,7 +6537,7 @@ fn draw_dynamic_overlays(
                     draft,
                     proj,
                     false,
-                    state.extras.invert_paper,
+                    ink_mode,
                     theme,
                 );
                 dmg = dmg.union(compute_shape_damage(draft, proj, sf, phys_w, phys_h));
@@ -5956,7 +6555,7 @@ fn draw_dynamic_overlays(
             }
         }
 
-        // c2. Live Add Text Field draft rect preview
+        // c2. Live Add Text Field draft rect preview (drag OR ghost text box at cursor ready to place!)
         if let Some(df_rect) = state.extras.draft_field_rect {
             if state.page_index < state.doc.pages.len() {
                 let proj = PageProjector::for_page(vp, state.doc, state.page_index, sf);
@@ -5970,6 +6569,88 @@ fn draw_dynamic_overlays(
                     StrokeDash::new(vec![4.0 * sf, 3.0 * sf], 0.0),
                 );
                 dmg = dmg.union(rect_to_damage(sr, 4.0 * sf, phys_w, phys_h));
+            }
+        } else if state.pen_tool == PenToolKind::TextField
+            && !state.extras.stamp_editor_open
+            && !state.extras.close_confirm_open
+            && !state.extras.bookmark_editor_open
+            && !state.extras.pages_open
+            && !state.extras.stamps_open
+            && !state.color_picker_open
+            && !state.extras.font_dropdown_open
+        {
+            if let (Some(hpos), Some(cp)) = (state.hover_pos, cursor_screen_pos) {
+                let over_bar = cp.y >= (logical_h - STATUSLINE_HEIGHT).max(0.0)
+                    || (state.extras.use_docked_chrome
+                        && state.extras.show_left_rail
+                        && {
+                            let (lp, lt) = left_rail_panel_and_tab_rects(
+                                logical_w,
+                                logical_h,
+                                state.toolbar_folded,
+                            );
+                            lp.contains_point(cp) || lt.contains_point(cp)
+                        })
+                    || (state.extras.use_docked_chrome
+                        && state.extras.show_right_bar
+                        && {
+                            let (rp, rt) = right_inspector_panel_and_tab_rects(
+                                logical_w,
+                                logical_h,
+                                state.extras.right_panel_folded,
+                                state.extras.right_panel_width,
+                                state.extras.right_panel_popped_out,
+                                state.extras.right_panel_float_size,
+                            );
+                            rp.contains_point(cp) || rt.contains_point(cp)
+                        });
+                if !over_bar && state.hover_page_index < state.doc.pages.len() {
+                    let proj = PageProjector::for_page(vp, state.doc, state.hover_page_index, sf);
+                    let ghost_rect = Rect::new(hpos.x, (hpos.y - 11.0).max(0.0), 180.0, 22.0);
+                    let sr = proj.rect(ghost_rect);
+                    fill_rect(pixmap, sr, with_alpha(theme.accent, 28));
+                    stroke_rect(
+                        pixmap,
+                        sr,
+                        theme.accent,
+                        1.3 * sf,
+                        StrokeDash::new(vec![4.0 * sf, 3.0 * sf], 0.0),
+                    );
+                    // Crisp I-beam caret & subtle placeholder cue inside the ghost text box
+                    let cx = sr.x + 6.0 * sf;
+                    draw_line(
+                        pixmap,
+                        Point::new(cx, sr.y + 4.0 * sf),
+                        Point::new(cx, sr.bottom() - 4.0 * sf),
+                        theme.accent,
+                        1.4 * sf,
+                        None,
+                    );
+                    let lbl_px = (10.5 * sf).min((sr.h * 0.62).max(7.0 * sf));
+                    let (asc, _, _) = font_atlas.line_metrics(FontFamilyHint::Sans, lbl_px);
+                    let avail = (sr.w - 14.0 * sf).max(0.0);
+                    if avail >= 28.0 * sf {
+                        let txt = truncate_text_to_width(
+                            font_atlas,
+                            FontFamilyHint::Sans,
+                            "Click to place text box",
+                            lbl_px,
+                            avail,
+                        );
+                        let mut pm = pixmap.as_mut();
+                        draw_text_rgba(
+                            &mut pm,
+                            font_atlas,
+                            FontFamilyHint::Sans,
+                            txt,
+                            cx + 4.0 * sf,
+                            sr.y + (sr.h + asc) * 0.5 - sf,
+                            lbl_px,
+                            with_alpha(theme.accent, 210),
+                        );
+                    }
+                    dmg = dmg.union(rect_to_damage(sr, 4.0 * sf, phys_w, phys_h));
+                }
             }
         }
 
@@ -6017,6 +6698,52 @@ fn draw_dynamic_overlays(
             }
         }
 
+        // Mask any live canvas overlay (active_stroke / draft_shape / selection_rect / draft_field / snip)
+        // so it NEVER punches through or draws on top of the docked Left Rail, Right Inspector, or Statusline!
+        if !dmg.is_empty() {
+            let usable_h_px = ((logical_h - STATUSLINE_HEIGHT).max(0.0) * sf)
+                .ceil()
+                .clamp(0.0, phys_h as f32) as u32;
+            let status_px = DamageRect::new(
+                0,
+                usable_h_px as i32,
+                phys_w as i32,
+                (phys_h.saturating_sub(usable_h_px)) as i32,
+            );
+            let st_ov = intersect_damage(dmg, status_px);
+            if !st_ov.is_empty() {
+                restore_damage_region(pixmap, base_pixmap, st_ov);
+            }
+            if state.extras.use_docked_chrome {
+                if state.extras.show_left_rail {
+                    let (lr_panel, lr_tab) =
+                        left_rail_panel_and_tab_rects(logical_w, logical_h, state.toolbar_folded);
+                    for r in [lr_panel, lr_tab] {
+                        let ov = intersect_damage(dmg, rect_to_clip_damage(r, sf, phys_w, usable_h_px));
+                        if !ov.is_empty() {
+                            restore_damage_region(pixmap, base_pixmap, ov);
+                        }
+                    }
+                }
+                if state.extras.show_right_bar {
+                    let (rp_panel, rp_tab) = right_inspector_panel_and_tab_rects(
+                        logical_w,
+                        logical_h,
+                        state.extras.right_panel_folded,
+                        state.extras.right_panel_width,
+                        state.extras.right_panel_popped_out,
+                        state.extras.right_panel_float_size,
+                    );
+                    for r in [rp_panel, rp_tab] {
+                        let ov = intersect_damage(dmg, rect_to_clip_damage(r, sf, phys_w, usable_h_px));
+                        if !ov.is_empty() {
+                            restore_damage_region(pixmap, base_pixmap, ov);
+                        }
+                    }
+                }
+            }
+        }
+
         // Hover/active highlight on always-visible page margin handles + inline guide strip while dragging
         if let Some((drag_page, edge_code)) = state.active_margin_drag {
             if let Some(page) = state.doc.pages.get(drag_page) {
@@ -6030,46 +6757,156 @@ fn draw_dynamic_overlays(
                     dmg = dmg.union(strip_dmg);
                 }
             }
-        } else if !hovering_palette {
-            if let (Some(page), Some(hpos)) = (
-                state.doc.pages.get(state.hover_page_index),
-                state.hover_pos,
-            ) {
-                let proj = PageProjector::for_page(vp, state.doc, state.hover_page_index, sf);
-                let total_screen = proj.rect(page.total_rect());
-                let sp = proj.pt(hpos);
-                let thresh = 28.0 * sf;
-                let hovered_edge = if (sp.y - total_screen.y).abs() < thresh
-                    && sp.x >= total_screen.x - thresh
-                    && sp.x <= total_screen.right() + thresh
-                {
-                    Some(0u8)
-                } else if (sp.x - total_screen.right()).abs() < thresh
-                    && sp.y >= total_screen.y - thresh
-                    && sp.y <= total_screen.bottom() + thresh
-                {
-                    Some(1u8)
-                } else if (sp.y - total_screen.bottom()).abs() < thresh
-                    && sp.x >= total_screen.x - thresh
-                    && sp.x <= total_screen.right() + thresh
-                {
-                    Some(2u8)
-                } else if (sp.x - total_screen.x).abs() < thresh
-                    && sp.y >= total_screen.y - thresh
-                    && sp.y <= total_screen.bottom() + thresh
-                {
-                    Some(3u8)
-                } else {
-                    None
-                };
-                if let Some(edge_code) = hovered_edge {
-                    draw_margin_handle_tabs(pixmap, total_screen, theme, sf, Some(edge_code));
-                    dmg = dmg.union(rect_to_damage(total_screen, 18.0 * sf, phys_w, phys_h));
+        } else if !hovering_palette && !any_popup_open {
+            if let Some(cp) = cursor_screen_pos {
+                if let Some((hit_page, hit_edge)) = vp.hit_test_margin_edge_screen(state.doc, cp, 24.0) {
+                    if let Some(page) = state.doc.pages.get(hit_page) {
+                        let proj = PageProjector::for_page(vp, state.doc, hit_page, sf);
+                        let total_screen = proj.rect(page.total_rect());
+                        let edge_code = match hit_edge {
+                            crate::app::MarginEdge::Top => 0u8,
+                            crate::app::MarginEdge::Right => 1u8,
+                            crate::app::MarginEdge::Bottom => 2u8,
+                            crate::app::MarginEdge::Left => 3u8,
+                        };
+                        draw_margin_handle_tabs(pixmap, total_screen, theme, sf, Some(edge_code));
+                        dmg = dmg.union(rect_to_damage(total_screen, 18.0 * sf, phys_w, phys_h));
+                    }
+                }
+            }
+        }
+
+        // Interactive PDF hyperlink hover underline + sharp 0px destination tooltip
+        if !any_popup_open {
+            if let Some((lpidx, lidx)) = state.extras.hovered_link {
+                if let Some(link) = state.doc.pages.get(lpidx).and_then(|p| p.links.get(lidx)) {
+                    let proj = PageProjector::for_page(vp, state.doc, lpidx, sf);
+                    let lr = proj.rect(link.rect);
+                    fill_rect(pixmap, lr, with_alpha(theme.accent, 34));
+                    draw_line(
+                        pixmap,
+                        Point::new(lr.x, lr.bottom()),
+                        Point::new(lr.right(), lr.bottom()),
+                        theme.accent,
+                        1.4 * sf,
+                        None,
+                    );
+                    dmg = dmg.union(rect_to_damage(lr, 4.0 * sf, phys_w, phys_h));
+                    let tip = match &link.target {
+                        crate::model::PdfLinkTarget::InternalPage { page_index, .. } => {
+                            format!("-> Page {}", page_index + 1)
+                        }
+                        crate::model::PdfLinkTarget::ExternalUri(uri) => {
+                            if uri.chars().count() > 48 {
+                                let short: String = uri.chars().take(46).collect();
+                                format!("↗ {short}..")
+                            } else {
+                                format!("↗ {uri}")
+                            }
+                        }
+                    };
+                    let tpx = 9.0 * sf;
+                    let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &tip, tpx);
+                    let (asc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, tpx);
+                    let bw = tw + 12.0 * sf;
+                    let bh = 18.0 * sf;
+                    let bx = lr.x.clamp(6.0 * sf, (phys_w as f32 - bw - 6.0 * sf).max(6.0 * sf));
+                    let mut by = lr.y - bh - 4.0 * sf;
+                    if by < 4.0 * sf {
+                        by = lr.bottom() + 4.0 * sf;
+                    }
+                    let pill = Rect::new(bx, by, bw, bh);
+                    fill_rect(pixmap, pill, with_alpha(theme.window_bg, 248));
+                    stroke_rect(pixmap, pill, theme.accent, 1.1 * sf, None);
+                    {
+                        let mut pm = pixmap.as_mut();
+                        draw_text_rgba(
+                            &mut pm,
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            &tip,
+                            pill.x + 6.0 * sf,
+                            pill.y + (pill.h + asc) * 0.5 - sf,
+                            tpx,
+                            theme.accent,
+                        );
+                    }
+                    dmg = dmg.union(rect_to_damage(pill, 4.0 * sf, phys_w, phys_h));
+                }
+            }
+        }
+
+        // Inter-page gap click-to-insert note page pill (masked whenever any modal/popup is open)
+        if !any_popup_open && state.active_margin_drag.is_none() {
+            let active_gap = state.extras.pending_gap_insert_after;
+            let show_gap = active_gap.or(state.extras.hovered_gap_after);
+            if let Some(after_idx) = show_gap {
+                if let Some(gap_l) = vp.page_gap_screen_rect(state.doc, after_idx) {
+                    let is_armed = active_gap == Some(after_idx);
+                    let is_last_gap = after_idx + 1 >= state.doc.pages.len();
+                    let gap_px = scale_rect(gap_l, sf);
+                    let mid_y = gap_px.y + gap_px.h * 0.5 + if is_last_gap { 5.0 * sf } else { 0.0 };
+                    let line_col = if is_armed {
+                        theme.accent
+                    } else {
+                        with_alpha(theme.accent, 145)
+                    };
+                    draw_line(
+                        pixmap,
+                        Point::new(gap_px.x + 12.0 * sf, mid_y),
+                        Point::new(gap_px.right() - 12.0 * sf, mid_y),
+                        line_col,
+                        if is_armed { 1.6 * sf } else { 1.0 * sf },
+                        None,
+                    );
+                    let label = if is_armed {
+                        "INSERT NOTE PAGE — start typing (Esc cancel)"
+                    } else {
+                        "+ Click to type note page"
+                    };
+                    let lpx = 9.5 * sf;
+                    let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, label, lpx);
+                    let (asc, _d, _lh) = font_atlas.line_metrics(FontFamilyHint::Monospace, lpx);
+                    let pill_w = tw + 16.0 * sf;
+                    let pill_h = 18.0 * sf;
+                    let pill = Rect::new(
+                        gap_px.x + (gap_px.w - pill_w) * 0.5,
+                        mid_y - pill_h * 0.5,
+                        pill_w,
+                        pill_h,
+                    );
+                    let pill_bg = if is_armed {
+                        theme.accent
+                    } else {
+                        with_alpha(theme.window_bg, 242)
+                    };
+                    let pill_fg = if is_armed {
+                        contrast_text(theme.accent)
+                    } else {
+                        theme.accent
+                    };
+                    fill_rect(pixmap, pill, pill_bg);
+                    stroke_rect(pixmap, pill, theme.accent, 1.2 * sf, None);
+                    {
+                        let mut pm = pixmap.as_mut();
+                        draw_text_rgba(
+                            &mut pm,
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            label,
+                            pill.x + 8.0 * sf,
+                            pill.y + (pill.h + asc) * 0.5 - sf,
+                            lpx,
+                            pill_fg,
+                        );
+                    }
+                    dmg = dmg.union(rect_to_damage(gap_px, 12.0 * sf, phys_w, phys_h));
                 }
             }
         }
 
         // d. Expanded Text Field Popover (above page overlays, below cursor!)
+        if !any_popup_open {
         if let Some((pidx, fid)) =
             find_active_overflow_popover(overflowed_fields, state, hovering_palette)
         {
@@ -6090,7 +6927,41 @@ fn draw_dynamic_overlays(
                 dmg = dmg.union(pop_dmg);
             }
         }
-        // d2. Floating Quick Action Bar (`Copy`, `Cut`, `Paste`, `Highlight`, `To Text`, `To Math`, `Ask AI`, inline font controls)
+        }
+        let active_qa_panel = if !any_popup_open
+            && !state.quick_actions.is_empty()
+            && !state.color_picker_open
+        {
+            state.quick_actions_anchor.and_then(|anchor| {
+                quick_action_bar_hit_rects(logical_w, logical_h, anchor, state.quick_actions)
+                    .map(|(panel, _)| panel)
+            })
+        } else {
+            None
+        };
+
+        // d1.5. Original Handwriting / Detected Math Preview Card (drawn BEFORE Quick Action Bar
+        // and positioned via collision-free geometry so it NEVER covers `[= Calculate]` or handles!)
+        if !any_popup_open && !state.extras.pages_open && !state.extras.stamps_open {
+            if let Some(hw_dmg) = draw_handwritten_source_preview(
+                pixmap,
+                font_atlas,
+                vp,
+                logical_w,
+                logical_h,
+                sf,
+                state,
+                hovering_palette,
+                active_qa_panel,
+                phys_w,
+                phys_h,
+            ) {
+                dmg = dmg.union(hw_dmg);
+            }
+        }
+
+        // d2. Floating Quick Action Bar (`Copy`, `Cut`, `Paste`, `Highlight`, `To Text`, `To Math`, `= Calculate`, `Revert Ink`, inline font controls)
+        if !any_popup_open {
         if let Some(anchor) = state.quick_actions_anchor {
             if !state.quick_actions.is_empty() && !state.color_picker_open {
                 if let Some(qa_dmg) = draw_quick_action_bar(
@@ -6111,6 +6982,7 @@ fn draw_dynamic_overlays(
                     dmg = dmg.union(qa_dmg);
                 }
             }
+        }
         }
 
         // d2b. Native Installed Font Family Popdown Menu (from Right Inspector `TEXT` or Selection Popup)
@@ -6133,24 +7005,6 @@ fn draw_dynamic_overlays(
                 ) {
                     dmg = dmg.union(fd_dmg);
                 }
-            }
-        }
-
-        // d3. Original Handwriting Preview Card when hovering/selecting a converted Ink-to-Text/Math field
-        if !state.extras.pages_open && !state.extras.stamps_open {
-            if let Some(hw_dmg) = draw_handwritten_source_preview(
-                pixmap,
-                font_atlas,
-                vp,
-                logical_w,
-                logical_h,
-                sf,
-                state,
-                hovering_palette,
-                phys_w,
-                phys_h,
-            ) {
-                dmg = dmg.union(hw_dmg);
             }
         }
     }
@@ -6376,13 +7230,18 @@ fn draw_dynamic_overlays(
             || (!state.extras.use_docked_chrome && hovering_toc)
             || hovering_pages_or_stamps
             || state.extras.stamp_editor_open
+            || state.extras.font_dropdown_open
+            || state.color_picker_open
+            || state.extras.close_confirm_open
+            || state.extras.bookmark_editor_open
+            || (state.extras.search_bar_open && cp.y <= 56.0)
             || hovering_snip_menu
             || hovering_settings
             || hovering_help
             || hovering_cmd_suggest
             || hovering_statusline;
 
-        if state.pan_grab_active {
+        if state.pan_grab_active && (!over_any_ui || state.extras.using_stylus) {
             dmg = dmg.union(draw_pan_grab_cursor(pixmap, sp, sf, theme, phys_w, phys_h));
         } else if over_any_ui {
             if state.extras.using_stylus || !state.extras.use_docked_chrome {
@@ -6736,6 +7595,470 @@ fn draw_page_guides(
     }
 }
 
+#[inline]
+#[allow(dead_code)]
+fn obsidian_note_bg(theme: &Theme, _invert_paper: bool) -> [u8; 4] {
+    theme.canvas_bg
+}
+
+/// Renders sharp 0px seamless GTK-themed note chrome (3px left accent stripe + subtle border + `MD` tag).
+fn draw_obsidian_note_page_chrome(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    total_screen: Rect,
+    theme: &Theme,
+    sf: f32,
+) {
+    // 3px sharp left accent bar (Obsidian callout / note marker)
+    fill_rect(
+        pixmap,
+        Rect::new(total_screen.x, total_screen.y, 3.0 * sf, total_screen.h),
+        theme.accent,
+    );
+    stroke_rect(
+        pixmap,
+        total_screen,
+        with_alpha(theme.border, 130),
+        1.0 * sf,
+        None,
+    );
+    let tag = "MD";
+    let tpx = 8.0 * sf;
+    let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, tag, tpx);
+    let (asc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, tpx);
+    if total_screen.w > tw + 20.0 * sf && total_screen.h > asc + 8.0 * sf {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            tag,
+            total_screen.right() - tw - 8.0 * sf,
+            total_screen.y + 4.0 * sf + asc,
+            tpx,
+            with_alpha(theme.fg_muted, 175),
+        );
+    }
+}
+
+/// Renders an Obsidian Live-Preview Markdown note field cleanly inside a dynamic note page:
+/// - Unfocused / non-active lines render `#`/`##`/`###` headings, `> ` quotes, `- `/`•` lists,
+///   `- [ ]`/`- [x]` tasks, `---` dividers, and inline `**bold**` / `*italic*` / `` `code` ``.
+/// - The actively edited line displays exact raw Markdown characters with syntax tinting,
+///   selection highlights, and Insert line caret or Text-Box Normal block caret.
+/// - Uses the user's GTK theme colors (`theme.fg`, `theme.fg_muted`, `theme.accent`, `theme.surface`)
+///   seamlessly on screen, while PDF export defaults to crisp black text on white paper!
+#[allow(clippy::too_many_arguments)]
+pub fn draw_obsidian_markdown_note(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    field: &FillableField,
+    rect: Rect,
+    s: f32,
+    sf: f32,
+    theme: &Theme,
+    _invert_paper: bool,
+    is_live: bool,
+    is_tb_norm: bool,
+    cursor_char: usize,
+    sel_range: Option<(usize, usize)>,
+    ime_preedit: Option<&str>,
+) {
+    let body_pt = field
+        .font_hint
+        .as_ref()
+        .map(|h| h.size_pt)
+        .unwrap_or(12.5)
+        .clamp(10.0, 28.0);
+    let body_px = (body_pt * s).max(7.0 * sf);
+    let base_family = field
+        .font_hint
+        .as_ref()
+        .map(|h| h.family)
+        .unwrap_or(FontFamilyHint::Sans);
+    let custom_fam = field
+        .font_hint
+        .as_ref()
+        .and_then(|h| h.custom_family.as_deref());
+    let fg = theme.fg;
+    let muted_fg = theme.fg_muted;
+    let accent_fg = theme.accent;
+    let code_bg = with_alpha(theme.surface, 200);
+
+    let composed: String;
+    let (text, eff_cursor) = if let Some(pre) = ime_preedit.filter(|p| !p.is_empty()) {
+        let (c, _ps, pe) = compose_with_preedit(&field.value, cursor_char, Some(pre));
+        composed = c;
+        (composed.as_str(), pe)
+    } else {
+        (field.value.as_str(), cursor_char.min(field.value.chars().count()))
+    };
+
+    // Subtle placeholder when empty
+    if text.is_empty() && !is_live {
+        let (asc, _, _) = font_atlas.line_metrics(base_family, body_px);
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            base_family,
+            "# Markdown note...",
+            rect.x,
+            rect.y + asc,
+            body_px,
+            muted_fg,
+        );
+        return;
+    }
+
+    let max_w = rect.w.max(20.0 * sf);
+    let mut y = rect.y;
+    let mut global_char = 0usize;
+
+    for raw_line in text.split('\n') {
+        let line_chars: Vec<char> = raw_line.chars().collect();
+        let line_start = global_char;
+        let line_end = global_char + line_chars.len();
+        let is_active_line = is_live && eff_cursor >= line_start && eff_cursor <= line_end;
+
+        // Detect Markdown block prefix
+        let (heading_level, is_quote, is_hr, task_state, is_bullet, prefix_chars) =
+            if raw_line.starts_with("### ") {
+                (3u8, false, false, None, false, 4usize)
+            } else if raw_line.starts_with("## ") {
+                (2u8, false, false, None, false, 3usize)
+            } else if raw_line.starts_with("# ") {
+                (1u8, false, false, None, false, 2usize)
+            } else if raw_line.starts_with("> ") {
+                (0u8, true, false, None, false, 2usize)
+            } else if raw_line.starts_with("- [ ] ") || raw_line.starts_with("* [ ] ") {
+                (0u8, false, false, Some(false), false, 6usize)
+            } else if raw_line.starts_with("- [x] ")
+                || raw_line.starts_with("- [X] ")
+                || raw_line.starts_with("* [x] ")
+                || raw_line.starts_with("* [X] ")
+            {
+                (0u8, false, false, Some(true), false, 6usize)
+            } else if raw_line.starts_with("- ") || raw_line.starts_with("* ") {
+                (0u8, false, false, None, true, 2usize)
+            } else if !is_active_line
+                && (raw_line.trim() == "---" || raw_line.trim() == "***")
+            {
+                (0u8, false, true, None, false, 0usize)
+            } else {
+                (0u8, false, false, None, false, 0usize)
+            };
+
+        let scale = match heading_level {
+            1 => 1.45_f32,
+            2 => 1.28_f32,
+            3 => 1.15_f32,
+            _ => 1.0_f32,
+        };
+        let line_px = body_px * scale;
+        let (ascent, _desc, base_lh) = font_atlas.line_metrics(base_family, line_px);
+        let line_h = (line_px * 1.48).max(base_lh);
+
+        if is_hr {
+            let hr_y = y + line_h * 0.5;
+            draw_line(
+                pixmap,
+                Point::new(rect.x, hr_y),
+                Point::new(rect.right(), hr_y),
+                with_alpha(theme.border, 220),
+                1.2 * sf,
+                None,
+            );
+            y += line_h;
+            global_char = line_end + 1;
+            continue;
+        }
+
+        if is_active_line {
+            // Obsidian Live Preview on active line: render exact editable characters with wrapped rows
+            // so caret & selection positions are 100% exact!
+            let mut x = rect.x;
+            let mut row_y = y;
+            let bold_line = heading_level > 0;
+            let mut caret_pos: Option<(f32, f32)> = None;
+            let local_cursor = eff_cursor.saturating_sub(line_start);
+
+            for (ci, &ch) in line_chars.iter().enumerate() {
+                let cw = measure_styled_char_width(
+                    font_atlas,
+                    base_family,
+                    custom_fam,
+                    bold_line,
+                    is_quote,
+                    ch,
+                    line_px,
+                );
+                if x > rect.x && x + cw > rect.x + max_w {
+                    x = rect.x;
+                    row_y += line_h;
+                }
+                if ci == local_cursor {
+                    caret_pos = Some((x, row_y));
+                }
+                let gidx = line_start + ci;
+                if let Some((slo, shi)) = sel_range {
+                    if gidx >= slo && gidx < shi {
+                        fill_rect(
+                            pixmap,
+                            Rect::new(x, row_y, cw.max(3.0 * sf), line_h),
+                            with_alpha(theme.accent, 130),
+                        );
+                    }
+                }
+                let is_md_syntax = (ci < prefix_chars && prefix_chars > 0)
+                    || matches!(ch, '*' | '`' | '~');
+                let col = if is_md_syntax {
+                    accent_fg
+                } else if is_quote {
+                    muted_fg
+                } else {
+                    fg
+                };
+                {
+                    let mut pm = pixmap.as_mut();
+                    draw_styled_char_rgba(
+                        &mut pm,
+                        font_atlas,
+                        base_family,
+                        custom_fam,
+                        bold_line,
+                        is_quote,
+                        ch,
+                        x,
+                        row_y + ascent,
+                        line_px,
+                        col,
+                    );
+                }
+                x += cw;
+            }
+            if local_cursor >= line_chars.len() {
+                caret_pos = Some((x, row_y));
+            }
+            if let Some((cx, cy)) = caret_pos {
+                let cy0 = cy.max(rect.y);
+                let cy1 = (cy + ascent + 3.0 * sf).min(rect.bottom() + 4.0 * sf);
+                if is_tb_norm {
+                    let bw = (ascent * 0.58).clamp(5.0 * sf, 10.0 * sf);
+                    fill_rect(
+                        pixmap,
+                        Rect::new(cx, cy0, bw, (cy1 - cy0).max(2.0 * sf)),
+                        with_alpha(theme.accent, 160),
+                    );
+                    stroke_rect(
+                        pixmap,
+                        Rect::new(cx, cy0, bw, (cy1 - cy0).max(2.0 * sf)),
+                        theme.accent,
+                        1.0 * sf,
+                        None,
+                    );
+                } else {
+                    draw_line(
+                        pixmap,
+                        Point::new(cx, cy0),
+                        Point::new(cx, cy1),
+                        theme.accent,
+                        1.6 * sf,
+                        None,
+                    );
+                }
+            }
+            if heading_level == 1 {
+                let rule_y = row_y + line_h + 1.0 * sf;
+                draw_line(
+                    pixmap,
+                    Point::new(rect.x, rule_y),
+                    Point::new(rect.right(), rule_y),
+                    with_alpha(theme.border, 175),
+                    1.0 * sf,
+                    None,
+                );
+                row_y += 6.0 * s;
+            }
+            y = row_y + line_h;
+        } else {
+            // Obsidian rendered view for unfocused / non-active Markdown lines!
+            let mut indent_x = 0.0_f32;
+            let content_slice: &[char] = if prefix_chars > 0 && prefix_chars <= line_chars.len() {
+                &line_chars[prefix_chars..]
+            } else {
+                &line_chars[..]
+            };
+
+            if is_quote {
+                indent_x = 14.0 * s;
+                fill_rect(
+                    pixmap,
+                    Rect::new(rect.x + 2.0 * s, y + 2.0 * sf, 2.5 * sf, line_h - 4.0 * sf),
+                    theme.accent,
+                );
+            } else if let Some(checked) = task_state {
+                indent_x = 18.0 * s;
+                let cb_sz = (line_px * 0.82).clamp(8.0 * sf, 16.0 * sf);
+                let cb_r = Rect::new(
+                    rect.x + 2.0 * s,
+                    y + (line_h - cb_sz) * 0.5,
+                    cb_sz,
+                    cb_sz,
+                );
+                stroke_rect(pixmap, cb_r, accent_fg, 1.1 * sf, None);
+                if checked {
+                    fill_rect(pixmap, cb_r, with_alpha(theme.accent, 65));
+                    draw_line(
+                        pixmap,
+                        Point::new(cb_r.x + cb_r.w * 0.2, cb_r.y + cb_r.h * 0.55),
+                        Point::new(cb_r.x + cb_r.w * 0.45, cb_r.y + cb_r.h * 0.8),
+                        accent_fg,
+                        1.4 * sf,
+                        None,
+                    );
+                    draw_line(
+                        pixmap,
+                        Point::new(cb_r.x + cb_r.w * 0.45, cb_r.y + cb_r.h * 0.8),
+                        Point::new(cb_r.x + cb_r.w * 0.82, cb_r.y + cb_r.h * 0.22),
+                        accent_fg,
+                        1.4 * sf,
+                        None,
+                    );
+                }
+            } else if is_bullet {
+                indent_x = 15.0 * s;
+                let dot = (3.4 * s).clamp(2.5 * sf, 6.0 * sf);
+                fill_rect(
+                    pixmap,
+                    Rect::new(
+                        rect.x + 4.0 * s,
+                        y + ascent * 0.62,
+                        dot,
+                        dot,
+                    ),
+                    accent_fg,
+                );
+            }
+
+            let mut x = rect.x + indent_x;
+            let mut row_y = y;
+            let mut bold = heading_level > 0;
+            let mut italic = is_quote;
+            let mut in_code = false;
+            let strike_line = task_state == Some(true);
+            let mut i = 0usize;
+            while i < content_slice.len() {
+                if !in_code
+                    && i + 1 < content_slice.len()
+                    && content_slice[i] == '*'
+                    && content_slice[i + 1] == '*'
+                {
+                    bold = !bold;
+                    i += 2;
+                    continue;
+                }
+                if !in_code && content_slice[i] == '*' {
+                    italic = !italic;
+                    i += 1;
+                    continue;
+                }
+                if content_slice[i] == '`' {
+                    in_code = !in_code;
+                    i += 1;
+                    continue;
+                }
+                let ch = content_slice[i];
+                let fam = if in_code {
+                    FontFamilyHint::Monospace
+                } else {
+                    base_family
+                };
+                let draw_px = if in_code { line_px * 0.92 } else { line_px };
+                let cw = measure_styled_char_width(
+                    font_atlas,
+                    fam,
+                    if in_code { None } else { custom_fam },
+                    bold,
+                    italic,
+                    ch,
+                    draw_px,
+                );
+                if x > rect.x + indent_x && x + cw > rect.x + max_w {
+                    x = rect.x + indent_x;
+                    row_y += line_h;
+                    if is_quote {
+                        fill_rect(
+                            pixmap,
+                            Rect::new(rect.x + 2.0 * s, row_y, 2.5 * sf, line_h - 2.0 * sf),
+                            theme.accent,
+                        );
+                    }
+                }
+                if in_code {
+                    fill_rect(
+                        pixmap,
+                        Rect::new(x - 1.0 * sf, row_y + 1.0 * sf, cw + 2.0 * sf, line_h - 3.0 * sf),
+                        code_bg,
+                    );
+                }
+                let col = if in_code {
+                    accent_fg
+                } else if strike_line || is_quote {
+                    muted_fg
+                } else if heading_level == 1 {
+                    accent_fg
+                } else {
+                    fg
+                };
+                {
+                    let mut pm = pixmap.as_mut();
+                    draw_styled_char_rgba(
+                        &mut pm,
+                        font_atlas,
+                        fam,
+                        if in_code { None } else { custom_fam },
+                        bold,
+                        italic,
+                        ch,
+                        x,
+                        row_y + ascent,
+                        draw_px,
+                        col,
+                    );
+                }
+                if strike_line {
+                    let sy = row_y + ascent * 0.65;
+                    draw_line(
+                        pixmap,
+                        Point::new(x, sy),
+                        Point::new(x + cw, sy),
+                        muted_fg,
+                        1.0 * sf,
+                        None,
+                    );
+                }
+                x += cw;
+                i += 1;
+            }
+            if heading_level == 1 {
+                let rule_y = row_y + line_h + 1.0 * sf;
+                draw_line(
+                    pixmap,
+                    Point::new(rect.x, rule_y),
+                    Point::new(rect.right(), rule_y),
+                    with_alpha(theme.border, 175),
+                    1.0 * sf,
+                    None,
+                );
+                row_y += 6.0 * s;
+            }
+            y = row_y + line_h;
+        }
+        global_char = line_end + 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_fields(
     pixmap: &mut Pixmap,
@@ -6765,6 +8088,12 @@ fn draw_fields(
         pixmap.height() as f32 + 32.0 * sf,
     );
 
+    let primary_note_id = if page.is_dynamic_note {
+        page.fields.iter().find(|f| !f.deleted).map(|f| &f.id)
+    } else {
+        None
+    };
+
     for field in &page.fields {
         if field.deleted {
             continue;
@@ -6784,6 +8113,31 @@ fn draw_fields(
         let is_focused = state.focused_field == Some(&field.id);
         let proposal = state.doc.proposal_for_field(&field.id);
 
+        // Obsidian-style Live-Preview Markdown rendering for dynamic inter-page note pages!
+        if primary_note_id == Some(&field.id) && proposal.is_none() {
+            let is_tb_norm = is_focused
+                && state.mode == RenderMode::Normal
+                && state.extras.text_box_normal;
+            let is_live = is_focused
+                && (matches!(state.mode, RenderMode::Insert | RenderMode::Visual) || is_tb_norm);
+            draw_obsidian_markdown_note(
+                pixmap,
+                font_atlas,
+                field,
+                rect,
+                s,
+                sf,
+                theme,
+                state.extras.invert_paper,
+                is_live,
+                is_tb_norm,
+                state.insert_cursor_char,
+                if is_live { state.insert_selection } else { None },
+                if is_live { state.ime_preedit } else { None },
+            );
+            continue;
+        }
+
         if proposal.is_some() {
             fill_rect(pixmap, rect, theme.proposal_tint);
             let dash = StrokeDash::new(vec![5.0 * sf, 3.0 * sf], 0.0);
@@ -6802,7 +8156,12 @@ fn draw_fields(
         } else if is_focused {
             fill_rect(pixmap, rect, theme.field_focus_bg);
             stroke_rect(pixmap, rect, theme.field_focus_border, 2.0 * sf, None);
-        } else {
+        } else if !(field.is_handwritten_math_style()
+            && field
+                .prompt
+                .as_deref()
+                .is_some_and(|p| p.starts_with("detected_math:")))
+        {
             let tint_alpha = if field.field_type == FieldType::DrawingMathBox {
                 16
             } else {
@@ -6826,8 +8185,12 @@ fn draw_fields(
             .as_ref()
             .map(|h| h.size_pt)
             .unwrap_or_else(|| (field.rect.h * 0.65).clamp(8.0, 14.0));
+        let is_text_box_normal = is_focused
+            && state.mode == RenderMode::Normal
+            && state.extras.text_box_normal
+            && proposal.is_none();
         let is_focused_edit = is_focused
-            && matches!(state.mode, RenderMode::Insert | RenderMode::Visual)
+            && (matches!(state.mode, RenderMode::Insert | RenderMode::Visual) || is_text_box_normal)
             && proposal.is_none();
         // When typing raw LaTeX in a large math box, keep editing text compact & small;
         // when unfocused, `draw_latex_field_rendered` renders the math expression at a larger, readable scale!
@@ -6847,7 +8210,9 @@ fn draw_fields(
         } else {
             None
         };
-        let default_ink = if state.extras.invert_paper {
+        let default_ink = if page.is_dynamic_note {
+            theme.fg
+        } else if state.extras.invert_paper {
             theme.paper_dark_fg()
         } else {
             [20, 24, 32, 255]
@@ -6882,7 +8247,13 @@ fn draw_fields(
             && !display_value.is_empty()
             && field.has_math_content()
         {
-            draw_latex_field_rendered(
+            let math_col = if let Some(custom_c) = field.font_hint.as_ref().and_then(|h| h.color) {
+                InkColorMode::for_page(page.is_dynamic_note, state.extras.invert_paper, theme)
+                    .map_color(custom_c, theme)
+            } else {
+                text_color
+            };
+            draw_latex_field_rendered_styled(
                 pixmap,
                 font_atlas,
                 display_value,
@@ -6890,14 +8261,10 @@ fn draw_fields(
                 pad_x,
                 initial_px,
                 min_px,
-                text_color,
+                math_col,
+                field.is_handwritten_math_style(),
             );
-            continue;
-        }
-
-        // Rich-formatted text field (custom native installed font, bold/italic/underline/strikethrough,
-        // or per-selection style spans): rendered with exact styled layout + live selection highlight!
-        if field.field_type != FieldType::Checkbox
+        } else if field.field_type != FieldType::Checkbox
             && field.has_rich_formatting()
             && proposal.is_none()
             && pre_range.is_none()
@@ -6932,14 +8299,32 @@ fn draw_fields(
             );
             overflowed = did_overflow;
             if let Some((caret_x, baseline_y, ascent)) = caret_geom {
-                draw_line(
-                    pixmap,
-                    Point::new(caret_x, (baseline_y - ascent).max(rect.y)),
-                    Point::new(caret_x, (baseline_y + 2.0 * sf).min(rect.bottom())),
-                    theme.field_focus_border,
-                    1.5 * sf,
-                    None,
-                );
+                let y0 = (baseline_y - ascent).max(rect.y);
+                let y1 = (baseline_y + 2.0 * sf).min(rect.bottom());
+                if is_text_box_normal {
+                    let bw = (ascent * 0.58).clamp(5.0 * sf, 10.0 * sf);
+                    fill_rect(
+                        pixmap,
+                        Rect::new(caret_x, y0, bw, (y1 - y0).max(2.0 * sf)),
+                        with_alpha(theme.field_focus_border, 150),
+                    );
+                    stroke_rect(
+                        pixmap,
+                        Rect::new(caret_x, y0, bw, (y1 - y0).max(2.0 * sf)),
+                        theme.field_focus_border,
+                        1.0 * sf,
+                        None,
+                    );
+                } else {
+                    draw_line(
+                        pixmap,
+                        Point::new(caret_x, y0),
+                        Point::new(caret_x, y1),
+                        theme.field_focus_border,
+                        1.5 * sf,
+                        None,
+                    );
+                }
             }
         } else {
         match field.field_type {
@@ -7037,14 +8422,25 @@ fn draw_fields(
                         .min((rect.right() - pad_x).max(rect.x + pad_x));
                         let baseline_y =
                             (top_y + ascent + row as f32 * line_h).min(rect.bottom() - sf);
-                        draw_line(
-                            pixmap,
-                            Point::new(caret_x, (baseline_y - ascent).max(rect.y)),
-                            Point::new(caret_x, (baseline_y + 2.0 * sf).min(rect.bottom())),
-                            theme.field_focus_border,
-                            1.5 * sf,
-                            None,
-                        );
+                        let cy0 = (baseline_y - ascent).max(rect.y);
+                        let cy1 = (baseline_y + 2.0 * sf).min(rect.bottom());
+                        if is_text_box_normal {
+                            let bw = (ascent * 0.58).clamp(5.0 * sf, 10.0 * sf);
+                            fill_rect(
+                                pixmap,
+                                Rect::new(caret_x, cy0, bw, (cy1 - cy0).max(2.0 * sf)),
+                                with_alpha(theme.field_focus_border, 150),
+                            );
+                        } else {
+                            draw_line(
+                                pixmap,
+                                Point::new(caret_x, cy0),
+                                Point::new(caret_x, cy1),
+                                theme.field_focus_border,
+                                1.5 * sf,
+                                None,
+                            );
+                        }
                     }
                 } else {
                     let fitted = fit_font_size(
@@ -7139,14 +8535,25 @@ fn draw_fields(
                                 + pad_x
                                 + measure_text_width(font_atlas, family, &prefix, fitted))
                             .min(max_caret_x);
-                            draw_line(
-                                pixmap,
-                                Point::new(caret_x, (baseline_y - ascent).max(rect.y)),
-                                Point::new(caret_x, (baseline_y + 2.0 * sf).min(rect.bottom())),
-                                theme.field_focus_border,
-                                1.5 * sf,
-                                None,
-                            );
+                            let cy0 = (baseline_y - ascent).max(rect.y);
+                            let cy1 = (baseline_y + 2.0 * sf).min(rect.bottom());
+                            if is_text_box_normal {
+                                let bw = (ascent * 0.58).clamp(5.0 * sf, 10.0 * sf);
+                                fill_rect(
+                                    pixmap,
+                                    Rect::new(caret_x, cy0, bw, (cy1 - cy0).max(2.0 * sf)),
+                                    with_alpha(theme.field_focus_border, 150),
+                                );
+                            } else {
+                                draw_line(
+                                    pixmap,
+                                    Point::new(caret_x, cy0),
+                                    Point::new(caret_x, cy1),
+                                    theme.field_focus_border,
+                                    1.5 * sf,
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
@@ -7229,14 +8636,25 @@ fn draw_fields(
                     .min((rect.right() - pad_x).max(rect.x + pad_x));
                     let baseline_y =
                         (rect.y + 2.5 * sf + ascent + row as f32 * line_h).min(rect.bottom() - sf);
-                    draw_line(
-                        pixmap,
-                        Point::new(caret_x, (baseline_y - ascent).max(rect.y)),
-                        Point::new(caret_x, (baseline_y + 2.0 * sf).min(rect.bottom())),
-                        theme.field_focus_border,
-                        1.5 * sf,
-                        None,
-                    );
+                    let cy0 = (baseline_y - ascent).max(rect.y);
+                    let cy1 = (baseline_y + 2.0 * sf).min(rect.bottom());
+                    if is_text_box_normal {
+                        let bw = (ascent * 0.58).clamp(5.0 * sf, 10.0 * sf);
+                        fill_rect(
+                            pixmap,
+                            Rect::new(caret_x, cy0, bw, (cy1 - cy0).max(2.0 * sf)),
+                            with_alpha(theme.field_focus_border, 150),
+                        );
+                    } else {
+                        draw_line(
+                            pixmap,
+                            Point::new(caret_x, cy0),
+                            Point::new(caret_x, cy1),
+                            theme.field_focus_border,
+                            1.5 * sf,
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -7266,15 +8684,16 @@ fn draw_fields(
         }
 
         // Crisp 0px Mango-rice interactive handles on the focused non-Checkbox text field:
-        // top-left move grip tab, top-right delete (`x`) button, and bottom-right corner resize box!
+        // top-middle move grip tab, top-right delete (`x`) button, and top-left + bottom-right corner resize boxes!
         if is_focused && field.field_type != FieldType::Checkbox {
-            let (move_tab_p, del_btn_p, rsz_corner_p) =
-                crate::model::field_control_rects(field.rect, state.zoom);
+            let (move_tab_p, del_btn_p, rsz_tl_p, rsz_br_p) =
+                crate::model::field_control_rects_full(field.rect, state.zoom);
             let move_r = proj.rect(move_tab_p);
             let del_r = proj.rect(del_btn_p);
-            let rsz_r = proj.rect(rsz_corner_p);
+            let rsz_tl_r = proj.rect(rsz_tl_p);
+            let rsz_br_r = proj.rect(rsz_br_p);
 
-            // Top-left move grip tab (6 subtle crisp pixel-aligned grip dots)
+            // Top-middle move grip tab (6 subtle crisp pixel-aligned grip dots)
             fill_rect(pixmap, move_r, theme.window_bg);
             stroke_rect(pixmap, move_r, theme.field_focus_border, 1.0 * sf, None);
             let dot_s = (2.0 * sf).round().max(2.0);
@@ -7307,9 +8726,13 @@ fn draw_fields(
                 1.25 * sf,
             );
 
+            // Top-left corner resize handle
+            fill_rect(pixmap, rsz_tl_r, theme.field_focus_border);
+            stroke_rect(pixmap, rsz_tl_r, theme.window_bg, 0.9 * sf, None);
+
             // Bottom-right corner resize handle
-            fill_rect(pixmap, rsz_r, theme.field_focus_border);
-            stroke_rect(pixmap, rsz_r, theme.window_bg, 0.9 * sf, None);
+            fill_rect(pixmap, rsz_br_r, theme.field_focus_border);
+            stroke_rect(pixmap, rsz_br_r, theme.window_bg, 0.9 * sf, None);
         }
     }
 }
@@ -7439,7 +8862,31 @@ fn draw_quick_action_bar(
     for hit in &hits {
         let br = scale_rect(hit.rect, sf);
         let hovered = cursor_screen_pos.is_some_and(|cp| hit.rect.contains_point(cp));
-        let is_ai = hit.action == QuickActionKind::AskAi;
+        if let QuickActionKind::TextColor(idx) = hit.action {
+            let raw_col = state
+                .palette_colors
+                .get(idx)
+                .copied()
+                .unwrap_or([255, 255, 255, 255]);
+            let disp_col = if state.extras.invert_paper {
+                invert_ink_color_for_dark_theme(raw_col, theme)
+            } else {
+                raw_col
+            };
+            let active = idx == state.active_color_idx;
+            fill_rect(
+                pixmap,
+                br,
+                [disp_col[0], disp_col[1], disp_col[2], 255],
+            );
+            if hovered || active {
+                stroke_rect(pixmap, br, theme.accent, 1.5 * sf, None);
+            } else {
+                stroke_rect(pixmap, br, with_alpha(theme.border, 200), 0.8 * sf, None);
+            }
+            continue;
+        }
+        let is_ai = matches!(hit.action, QuickActionKind::AskAi | QuickActionKind::Calculate);
         let is_active_fmt = match hit.action {
             QuickActionKind::FormatBold => state.extras.active_text_bold,
             QuickActionKind::FormatItalic => state.extras.active_text_italic,
@@ -8507,7 +9954,7 @@ fn draw_pen_stroke(
     proj: PageProjector,
     pressure_gamma: f32,
     selected: bool,
-    invert_paper: bool,
+    ink_mode: InkColorMode,
     theme: &Theme,
 ) {
     if stroke.points.is_empty() {
@@ -8527,11 +9974,7 @@ fn draw_pen_stroke(
             theme.selection_border,
         );
     }
-    let col = if invert_paper {
-        invert_ink_color_for_dark_theme(stroke.color, theme)
-    } else {
-        stroke.color
-    };
+    let col = ink_mode.map_color(stroke.color, theme);
     draw_pen_ribbon(pixmap, stroke, proj, pressure_gamma, s, 0.0, col);
 }
 
@@ -8788,25 +10231,17 @@ fn draw_shape(
     shape: &Shape,
     proj: PageProjector,
     selected: bool,
-    invert_paper: bool,
+    ink_mode: InkColorMode,
     theme: &Theme,
 ) {
     let s = proj.scale();
     let sf = proj.sf;
     let color = if shape.proposed {
         theme.proposal_underline
-    } else if invert_paper {
-        invert_ink_color_for_dark_theme(shape.stroke_color, theme)
     } else {
-        shape.stroke_color
+        ink_mode.map_color(shape.stroke_color, theme)
     };
-    let map_fill = |fc: [u8; 4]| -> [u8; 4] {
-        if invert_paper {
-            invert_ink_color_for_dark_theme(fc, theme)
-        } else {
-            fc
-        }
-    };
+    let map_fill = |fc: [u8; 4]| -> [u8; 4] { ink_mode.map_color(fc, theme) };
     let width = (shape.stroke_width * s).max(1.0 * sf);
     let dash = if shape.proposed {
         StrokeDash::new(vec![6.0 * sf, 4.0 * sf], 0.0)
@@ -10985,6 +12420,76 @@ fn draw_statusline(
     draw_statusline_at(pixmap, font_atlas, logical_w, logical_h, sf, state, 0.0);
 }
 
+fn format_doc_tab_label(tab: &DocTabDisplay) -> String {
+    let mut name = tab.title.clone();
+    if name.chars().count() > 18 {
+        let trunc: String = name.chars().take(16).collect();
+        name = format!("{trunc}..");
+    }
+    let dirty_mark = if tab.dirty { "*" } else { "" };
+    format!("{}: {name}{dirty_mark}", tab.index + 1)
+}
+
+fn statusline_tab_hit_rects_inner(
+    font_atlas: &FontAtlas,
+    _logical_w: f32,
+    logical_h: f32,
+    start_x: f32,
+    max_x: f32,
+    tabs: &[DocTabDisplay],
+) -> Vec<StatusTabHitRect> {
+    let y = (logical_h - STATUSLINE_HEIGHT).max(0.0);
+    let size_px = 11.5;
+    let mut out = Vec::with_capacity(tabs.len());
+    let mut x = start_x;
+    for tab in tabs {
+        let lbl = format_doc_tab_label(tab);
+        let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &lbl, size_px);
+        let w = tw + 16.0;
+        if x + w > max_x && !out.is_empty() {
+            break;
+        }
+        out.push(StatusTabHitRect {
+            rect: Rect::new(x, y, w, STATUSLINE_HEIGHT),
+            tab_index: tab.index,
+        });
+        x += w + 2.0;
+    }
+    out
+}
+
+/// Computes clickable logical screen-space hit rects for the Waybar-style open document tabs
+/// in the bottom statusline.
+pub fn statusline_tab_hit_rects(
+    font_atlas: &FontAtlas,
+    logical_w: f32,
+    logical_h: f32,
+    mode: RenderMode,
+    text_box_normal: bool,
+    save_status: &str,
+    tabs: &[DocTabDisplay],
+) -> Vec<StatusTabHitRect> {
+    if mode == RenderMode::Command || tabs.is_empty() {
+        return Vec::new();
+    }
+    let size_px = 11.5;
+    let mode_label = if mode == RenderMode::Normal && text_box_normal {
+        "TEXT NORMAL"
+    } else {
+        mode.label()
+    };
+    let mut cur_x =
+        measure_text_width(font_atlas, FontFamilyHint::Monospace, mode_label, size_px) + 14.0;
+    if !save_status.is_empty() {
+        let save_txt = format!(" {save_status}");
+        let sw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &save_txt, size_px);
+        cur_x += sw + 10.0;
+    }
+    cur_x += 4.0;
+    let max_tabs_x = (logical_w * 0.62).max(cur_x + 120.0);
+    statusline_tab_hit_rects_inner(font_atlas, logical_w, logical_h, cur_x, max_tabs_x, tabs)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_statusline_at(
     pixmap: &mut Pixmap,
@@ -11000,7 +12505,7 @@ fn draw_statusline_at(
     let bar_h = STATUSLINE_HEIGHT * sf;
     let width_px = logical_w * sf;
     let bar = Rect::new(0.0, y, width_px, bar_h);
-    fill_rect(pixmap, bar, theme.statusline_bg);
+    fill_rect_replace(pixmap, bar, chrome_bar_bg(theme));
     draw_line(
         pixmap,
         Point::new(0.0, y),
@@ -11034,7 +12539,7 @@ fn draw_statusline_at(
                 cmd_x,
                 baseline_y,
                 size_px,
-                theme.statusline_fg,
+                theme.fg,
             );
             if let Some(ghost) = state.command_autofill.filter(|g| !g.is_empty()) {
                 draw_text_rgba(
@@ -11061,7 +12566,9 @@ fn draw_statusline_at(
     }
 
     // Mode badge
+    let is_tb_norm = state.mode == RenderMode::Normal && state.extras.text_box_normal;
     let mode_bg = match state.mode {
+        RenderMode::Normal if is_tb_norm => theme.accent,
         RenderMode::Normal => theme.surface,
         RenderMode::Navigate => theme.accent,
         RenderMode::Insert => theme.accent,
@@ -11070,7 +12577,11 @@ fn draw_statusline_at(
         RenderMode::Command => theme.surface,
     };
     let mode_fg = contrast_text(mode_bg);
-    let mode_label = state.mode.label();
+    let mode_label = if is_tb_norm {
+        "TEXT NORMAL"
+    } else {
+        state.mode.label()
+    };
     let badge_w =
         measure_text_width(font_atlas, FontFamilyHint::Monospace, mode_label, size_px) + 14.0 * sf;
     let badge_rect = Rect::new(0.0, y, badge_w, bar_h);
@@ -11089,34 +12600,164 @@ fn draw_statusline_at(
         );
     }
 
-    // Left status info: file name, page X/Y, zoom %, dirty indicator
-    let fname = state
-        .doc
-        .pdf_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("untitled.pdf");
-    let total_pages = state.doc.page_count().max(1);
-    let cur_page = (state.page_index + 1).min(total_pages);
-    let zoom_pct = (state.zoom * 100.0).round() as i32;
-    let dirty_tag = if state.doc.dirty { " [+]" } else { "" };
-    let left_info = format!("  {fname}{dirty_tag}  {cur_page}/{total_pages}  {zoom_pct}%");
-    {
+    let mut cur_x = badge_w;
+
+    // Persistent background save status (`Saving...` / `Saved`) right next to the mode badge (bottom-left)
+    if !state.extras.save_status.is_empty() {
+        let save_txt = format!(" {}", state.extras.save_status);
+        let save_col = if state.extras.save_status.starts_with("Saving") {
+            theme.warning
+        } else {
+            theme.accent
+        };
+        let sw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &save_txt, size_px);
+        {
+            let mut pm = pixmap.as_mut();
+            draw_text_rgba(
+                &mut pm,
+                font_atlas,
+                FontFamilyHint::Monospace,
+                &save_txt,
+                cur_x + 4.0 * sf,
+                baseline_y,
+                size_px,
+                save_col,
+            );
+        }
+        cur_x += sw + 10.0 * sf;
+    }
+
+    // Waybar-inspired sharp 0px clickable document tabs / buffers strip
+    if !state.extras.doc_tabs.is_empty() {
+        cur_x += 4.0 * sf;
+        let max_tabs_x = (width_px * 0.62).max(cur_x + 120.0 * sf);
+        let tab_hits = statusline_tab_hit_rects_inner(
+            font_atlas,
+            logical_w,
+            logical_h,
+            cur_x / sf,
+            max_tabs_x / sf,
+            state.extras.doc_tabs,
+        );
+        for (hit, tab) in tab_hits.iter().zip(state.extras.doc_tabs.iter()) {
+            let tr = Rect::new(
+                hit.rect.x * sf,
+                y,
+                hit.rect.w * sf,
+                bar_h,
+            );
+            if tab.active {
+                fill_rect(pixmap, tr, with_alpha(theme.surface, 225));
+                // Waybar signature: sharp 2px bottom accent bar on active tab
+                fill_rect(
+                    pixmap,
+                    Rect::new(tr.x, tr.bottom() - 2.0 * sf, tr.w, 2.0 * sf),
+                    theme.accent,
+                );
+            }
+            let lbl = format_doc_tab_label(tab);
+            let fg = if tab.active {
+                theme.accent
+            } else if tab.dirty {
+                theme.warning
+            } else {
+                theme.fg_muted
+            };
+            let mut pm = pixmap.as_mut();
+            draw_text_rgba(
+                &mut pm,
+                font_atlas,
+                FontFamilyHint::Monospace,
+                &lbl,
+                tr.x + 8.0 * sf,
+                baseline_y,
+                size_px,
+                fg,
+            );
+            cur_x = tr.right() + 2.0 * sf;
+        }
+        let total_pages = state.doc.page_count().max(1);
+        let cur_page = (state.page_index + 1).min(total_pages);
+        let zoom_pct = (state.zoom * 100.0).round() as i32;
+        let meta = format!("  {cur_page}/{total_pages}  {zoom_pct}%");
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            &meta,
+            cur_x,
+            baseline_y,
+            size_px,
+            theme.fg_muted,
+        );
+    } else {
+        // Fallback single-doc left status info: file name, page X/Y, zoom %, dirty indicator
+        let fname = state
+            .doc
+            .pdf_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("untitled.pdf");
+        let total_pages = state.doc.page_count().max(1);
+        let cur_page = (state.page_index + 1).min(total_pages);
+        let zoom_pct = (state.zoom * 100.0).round() as i32;
+        let dirty_tag = if state.doc.dirty { " [+]" } else { "" };
+        let left_info = format!("  {fname}{dirty_tag}  {cur_page}/{total_pages}  {zoom_pct}%");
         let mut pm = pixmap.as_mut();
         draw_text_rgba(
             &mut pm,
             font_atlas,
             FontFamilyHint::Monospace,
             &left_info,
-            badge_w,
+            cur_x,
             baseline_y,
             size_px,
-            theme.statusline_fg,
+            theme.fg,
         );
     }
 
-    // Right status info: toast/warning, pending proposal count, scan status
+    // Right status info: pending Vim cmd, toast/warning, pending proposal count, scan status
     let mut right_x = width_px - 10.0 * sf;
+    if !state.extras.pending_vim_cmd.is_empty() {
+        let tw = measure_text_width(
+            font_atlas,
+            FontFamilyHint::Monospace,
+            state.extras.pending_vim_cmd,
+            size_px,
+        );
+        right_x -= tw;
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            state.extras.pending_vim_cmd,
+            right_x,
+            baseline_y,
+            size_px,
+            theme.accent,
+        );
+        right_x -= 12.0 * sf;
+    }
+    if state.extras.split_active {
+        let txt = "[SPLIT]";
+        let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, txt, size_px);
+        right_x -= tw;
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            txt,
+            right_x,
+            baseline_y,
+            size_px,
+            theme.fg_muted,
+        );
+        right_x -= 12.0 * sf;
+    }
+
     let pending = state.doc.pending_proposal_count();
     if pending > 0 {
         let txt = format!("[{pending} prop]");
@@ -11171,6 +12812,46 @@ fn draw_statusline_at(
             );
         }
     }
+}
+
+/// Renders ONE unified full-width bottom statusline spanning `0..phys_w` directly into a BGRA
+/// framebuffer (used in split-screen mode so the bottom bar runs seamlessly from left to right
+/// with no seam at the split divider).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_statusline_full_width_bgra(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    logical_w: f32,
+    logical_h: f32,
+    sf: f32,
+    font_atlas: &FontAtlas,
+    state: &RenderState<'_>,
+) {
+    let sb_y = ((logical_h - STATUSLINE_HEIGHT).max(0.0) * sf)
+        .floor()
+        .clamp(0.0, phys_h.saturating_sub(1) as f32) as i32;
+    let sb_h = (phys_h as i32 - sb_y).max(1) as u32;
+    let Some(mut pm) = Pixmap::new(phys_w.max(1), sb_h) else {
+        return;
+    };
+    draw_statusline_at(
+        &mut pm,
+        font_atlas,
+        logical_w,
+        logical_h,
+        sf,
+        state,
+        -(sb_y as f32),
+    );
+    let mut bgra = vec![0u8; (phys_w as usize) * (sb_h as usize) * 4];
+    rgba_to_bgra_slice(&mut bgra, pm.data());
+    let target = clamp_damage(
+        DamageRect::new(0, sb_y, phys_w as i32, sb_h as i32),
+        phys_w,
+        phys_h,
+    );
+    blit_bgra_buf_replace_rect(buf, phys_w, phys_h, &bgra, phys_w, sb_h, 0, sb_y, target);
 }
 
 fn draw_settings_modal(
@@ -11708,12 +13389,30 @@ fn solid_paint(c: [u8; 4]) -> Paint<'static> {
     }
 }
 
+#[inline]
+fn chrome_bar_bg(theme: &Theme) -> [u8; 4] {
+    theme.canvas_bg
+}
+
 fn fill_rect(pixmap: &mut Pixmap, rect: Rect, color: [u8; 4]) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
     }
     if let Some(sr) = SkiaRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
         let paint = solid_paint(color);
+        pixmap.fill_rect(sr, &paint, Transform::identity(), None);
+    }
+}
+
+/// Fills a rectangle using `BlendMode::Source` (direct replacement) so system-wide Wayland alpha
+/// is preserved verbatim instead of blending over opaque PDF content underneath.
+fn fill_rect_replace(pixmap: &mut Pixmap, rect: Rect, color: [u8; 4]) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    if let Some(sr) = SkiaRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
+        let mut paint = solid_paint(color);
+        paint.blend_mode = BlendMode::Source;
         pixmap.fill_rect(sr, &paint, Transform::identity(), None);
     }
 }
@@ -12120,6 +13819,104 @@ fn draw_font_dropdown(
     Some(rect_to_damage(panel, 4.0 * sf, phys_w, phys_h))
 }
 
+/// Computes a collision-free logical screen rectangle for a floating preview card
+/// (such as "Original Handwriting" or "Detected Equation") anchored to `field_logical`,
+/// avoiding `field_logical` (including its top move/delete handles), any active Quick Action Bar
+/// (`avoid_rects`), and docked UI chrome `[left_bound, right_bound]`.
+pub fn handwritten_source_preview_rect(
+    logical_w: f32,
+    logical_h: f32,
+    field_logical: Rect,
+    card_w: f32,
+    card_h: f32,
+    avoid_rects: &[Rect],
+    left_bound: f32,
+    right_bound: f32,
+) -> Rect {
+    let min_x = left_bound.max(8.0);
+    let max_x = (right_bound.min(logical_w - 8.0) - card_w).max(min_x);
+    let min_y = 8.0_f32;
+    let usable_h = (logical_h - STATUSLINE_HEIGHT - 8.0).max(min_y + card_h);
+    let max_y = (usable_h - card_h).max(min_y);
+
+    // Reserve space for the field itself + its 14px top handles (move grip + delete `x`) + 6px bottom resize
+    let field_guard = Rect::from_ltrb(
+        field_logical.x - 4.0,
+        field_logical.y - 16.0,
+        field_logical.right() + 4.0,
+        field_logical.bottom() + 6.0,
+    );
+
+    let overlap_area = |a: Rect, b: Rect| -> f32 {
+        let ox = (a.right().min(b.right()) - a.x.max(b.x)).max(0.0);
+        let oy = (a.bottom().min(b.bottom()) - a.y.max(b.y)).max(0.0);
+        ox * oy
+    };
+    let total_penalty = |cand: Rect| -> f32 {
+        let mut pen = overlap_area(cand, field_guard) * 4.0;
+        for &ar in avoid_rects {
+            // Heavy penalty for overlapping interactive Quick Action buttons!
+            pen += overlap_area(cand, ar.inflate(3.0)) * 20.0;
+        }
+        pen
+    };
+
+    let base_x = field_logical.x.clamp(min_x, max_x);
+    let highest_top = avoid_rects
+        .iter()
+        .fold(field_guard.y, |acc, r| acc.min(r.y));
+    let lowest_bot = avoid_rects
+        .iter()
+        .fold(field_guard.bottom(), |acc, r| acc.max(r.bottom()));
+
+    // Candidate order:
+    // 1. If there is an avoid rect (e.g., Quick Action Bar) above the field, try BELOW first!
+    // 2. Otherwise try ABOVE first, then BELOW.
+    // 3. Also consider ABOVE the avoid rect, RIGHT of the field, and LEFT of the field.
+    let qa_above = avoid_rects
+        .iter()
+        .any(|r| r.bottom() <= field_logical.y + 4.0);
+    let cand_below = Rect::new(base_x, (field_logical.bottom() + 10.0).clamp(min_y, max_y), card_w, card_h);
+    let cand_below_all = Rect::new(base_x, (lowest_bot + 8.0).clamp(min_y, max_y), card_w, card_h);
+    let cand_above = Rect::new(base_x, (highest_top - card_h - 8.0).clamp(min_y, max_y), card_w, card_h);
+    let cand_right = Rect::new(
+        (field_logical.right() + 12.0).clamp(min_x, max_x),
+        field_logical.y.clamp(min_y, max_y),
+        card_w,
+        card_h,
+    );
+    let cand_left = Rect::new(
+        (field_logical.x - card_w - 12.0).clamp(min_x, max_x),
+        field_logical.y.clamp(min_y, max_y),
+        card_w,
+        card_h,
+    );
+
+    let candidates = if qa_above {
+        [cand_below, cand_below_all, cand_above, cand_right, cand_left]
+    } else {
+        [cand_above, cand_below, cand_below_all, cand_right, cand_left]
+    };
+
+    let mut best = candidates[0];
+    let mut best_pen = total_penalty(best);
+    if best_pen == 0.0 {
+        return best;
+    }
+    for &c in &candidates[1..] {
+        let p = total_penalty(c);
+        if p == 0.0 {
+            return c;
+        }
+        if p < best_pen {
+            best = c;
+            best_pen = p;
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_handwritten_source_preview(
     pixmap: &mut Pixmap,
     font_atlas: &FontAtlas,
@@ -12129,10 +13926,17 @@ fn draw_handwritten_source_preview(
     sf: f32,
     state: &RenderState<'_>,
     hovering_palette: bool,
+    active_qa_panel: Option<Rect>,
     phys_w: u32,
     phys_h: u32,
 ) -> Option<DamageRect> {
     // Prefer focused field, otherwise field currently hovered (when not over palette)
+    let has_preview = |f: &FillableField| -> bool {
+        f.handwritten_source.as_ref().is_some_and(|s| !s.is_empty())
+            || f.prompt
+                .as_deref()
+                .is_some_and(|p| p.starts_with("detected_math:"))
+    };
     let target = state
         .focused_field
         .and_then(|fid| {
@@ -12141,7 +13945,7 @@ fn draw_handwritten_source_preview(
                 .pages
                 .get(state.page_index)?
                 .find_field(fid)
-                .filter(|f| f.handwritten_source.as_ref().is_some_and(|s| !s.is_empty()))
+                .filter(|f| has_preview(f))
                 .map(|f| (state.page_index, f))
         })
         .or_else(|| {
@@ -12155,14 +13959,130 @@ fn draw_handwritten_source_preview(
                 .get(state.hover_page_index)?
                 .active_fields()
                 .into_iter()
-                .find(|f| {
-                    f.rect.contains_point(hpos)
-                        && f.handwritten_source.as_ref().is_some_and(|s| !s.is_empty())
-                })
+                .find(|f| f.rect.contains_point(hpos) && has_preview(f))
                 .map(|f| (state.hover_page_index, f))
         })?;
 
     let (pidx, field) = target;
+    let proj = PageProjector::for_page(vp, state.doc, pidx, sf);
+    let field_px = proj.rect(field.rect);
+    let inv_sf = 1.0 / sf.max(0.5);
+    let field_logical = Rect::new(
+        field_px.x * inv_sf,
+        field_px.y * inv_sf,
+        field_px.w * inv_sf,
+        field_px.h * inv_sf,
+    );
+
+    let (left_bound, right_bound) = if state.extras.use_docked_chrome {
+        let (lr, _) = left_rail_panel_and_tab_rects(logical_w, logical_h, state.toolbar_folded);
+        let (ri, _) = right_inspector_panel_and_tab_rects(
+            logical_w,
+            logical_h,
+            state.extras.right_panel_folded,
+            state.extras.right_panel_width,
+            state.extras.right_panel_popped_out,
+            state.extras.right_panel_float_size,
+        );
+        let lb = if state.toolbar_folded {
+            16.0
+        } else {
+            lr.right() + 8.0
+        };
+        let rb = if state.extras.right_panel_folded || state.extras.right_panel_popped_out {
+            logical_w - 16.0
+        } else {
+            ri.x - 8.0
+        };
+        (lb, rb)
+    } else {
+        (8.0, logical_w - 8.0)
+    };
+
+    let avoid_slice: [Rect; 1];
+    let avoid: &[Rect] = if let Some(qa) = active_qa_panel {
+        avoid_slice = [qa];
+        &avoid_slice
+    } else {
+        &[]
+    };
+
+    // Case A: Direct-ink calculated answer field showing detected equation cleanly above/below
+    if let Some(detected_raw) = field
+        .prompt
+        .as_deref()
+        .and_then(|p| p.strip_prefix("detected_math:"))
+    {
+        let detected = detected_raw.trim();
+        if detected.is_empty() {
+            return None;
+        }
+        let display_eq = detected.trim_matches('$').trim();
+        let px_hdr = 8.4 * sf;
+        let px_eq = 10.5 * sf;
+        let pad_l = 8.0_f32;
+        let hdr_txt = "Detected Equation (click answer to edit)";
+        let hdr_w_l = measure_text_width(font_atlas, FontFamilyHint::Monospace, hdr_txt, 8.4);
+        let eq_w_l = measure_text_width(font_atlas, FontFamilyHint::Sans, display_eq, 10.5);
+        let card_w_l = (hdr_w_l.max(eq_w_l) + pad_l * 2.0 + 16.0)
+            .clamp(150.0, (logical_w * 0.45).max(160.0));
+        let card_h_l = 48.0_f32;
+        let card_l = handwritten_source_preview_rect(
+            logical_w,
+            logical_h,
+            field_logical,
+            card_w_l,
+            card_h_l,
+            avoid,
+            left_bound,
+            right_bound,
+        );
+        let card = scale_rect(card_l, sf);
+        let pad = pad_l * sf;
+        let theme = state.theme;
+        fill_rect(pixmap, card, with_alpha(theme.window_bg, 248));
+        stroke_rect(pixmap, card, theme.accent, 1.3 * sf, None);
+        let (asc_h, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, px_hdr);
+        {
+            let mut pm = pixmap.as_mut();
+            draw_text_rgba(
+                &mut pm,
+                font_atlas,
+                FontFamilyHint::Monospace,
+                hdr_txt,
+                card.x + pad,
+                card.y + 4.0 * sf + asc_h,
+                px_hdr,
+                theme.accent,
+            );
+        }
+        let body = Rect::new(
+            card.x + pad,
+            card.y + 18.0 * sf,
+            (card.w - pad * 2.0).max(20.0 * sf),
+            (card.h - 23.0 * sf).max(16.0 * sf),
+        );
+        fill_rect(pixmap, body, with_alpha(theme.surface, 225));
+        stroke_rect(pixmap, body, with_alpha(theme.border, 160), 0.8 * sf, None);
+        let latex_src = if detected.starts_with('$') {
+            detected.to_string()
+        } else {
+            format!("${detected}$")
+        };
+        crate::render::math::draw_latex_field_rendered(
+            pixmap,
+            font_atlas,
+            &latex_src,
+            body,
+            4.0 * sf,
+            px_eq,
+            7.5 * sf,
+            theme.fg,
+        );
+        return Some(rect_to_damage(card, 3.0 * sf, phys_w, phys_h));
+    }
+
+    // Case B: Converted handwriting field showing Original Handwriting strokes
     let strokes = field.handwritten_source.as_ref()?;
     let mut bbox: Option<Rect> = None;
     for s in strokes {
@@ -12174,24 +14094,29 @@ fn draw_handwritten_source_preview(
         }
     }
     let bbox = bbox?;
-    let proj = PageProjector::for_page(vp, state.doc, pidx, sf);
-    let field_px = proj.rect(field.rect);
 
-    let card_w = (220.0 * sf).min(logical_w * sf * 0.4);
-    let hdr_h = 18.0 * sf;
-    let pad = 6.0 * sf;
+    let card_w_l = 220.0_f32.min(logical_w * 0.4);
+    let hdr_h_l = 18.0_f32;
+    let pad_l = 6.0_f32;
     let aspect = (bbox.h / bbox.w.max(1.0)).clamp(0.25, 0.9);
-    let body_h = ((card_w - pad * 2.0) * aspect).clamp(36.0 * sf, 92.0 * sf);
-    let card_h = hdr_h + body_h + pad * 2.0;
+    let body_h_l = ((card_w_l - pad_l * 2.0) * aspect).clamp(36.0, 92.0);
+    let card_h_l = hdr_h_l + body_h_l + pad_l * 2.0;
 
-    let mut cx = field_px.x.clamp(8.0 * sf, (logical_w * sf - card_w - 8.0 * sf).max(8.0 * sf));
-    let mut cy = field_px.y - card_h - 8.0 * sf;
-    if cy < 8.0 * sf {
-        cy = (field_px.bottom() + 8.0 * sf)
-            .min(((logical_h - STATUSLINE_HEIGHT) * sf - card_h - 8.0 * sf).max(8.0 * sf));
-    }
-    cx = cx.clamp(8.0 * sf, (logical_w * sf - card_w - 8.0 * sf).max(8.0 * sf));
-    let card = Rect::new(cx, cy, card_w, card_h);
+    let card_l = handwritten_source_preview_rect(
+        logical_w,
+        logical_h,
+        field_logical,
+        card_w_l,
+        card_h_l,
+        avoid,
+        left_bound,
+        right_bound,
+    );
+    let card = scale_rect(card_l, sf);
+    let card_w = card.w;
+    let hdr_h = hdr_h_l * sf;
+    let pad = pad_l * sf;
+    let body_h = body_h_l * sf;
     let theme = state.theme;
     fill_rect(pixmap, card, with_alpha(theme.window_bg, 248));
     stroke_rect(pixmap, card, theme.accent, 1.3 * sf, None);
@@ -12292,6 +14217,7 @@ fn draw_snip_menu(
         let lbl = match hit.action {
             SnipMenuHit::CopyPng => "Copy PNG",
             SnipMenuHit::PlaceRight => "Place Right",
+            SnipMenuHit::NewPageWith => "New Page",
             SnipMenuHit::AskAi => "Ask AI",
             SnipMenuHit::Cancel => "X",
         };
@@ -12793,7 +14719,7 @@ fn draw_stamps_popover(
 }
 
 #[inline]
-fn left_rail_panel_and_tab_rects(logical_w: f32, logical_h: f32, folded: bool) -> (Rect, Rect) {
+pub fn left_rail_panel_and_tab_rects(logical_w: f32, logical_h: f32, folded: bool) -> (Rect, Rect) {
     let usable_h = (logical_h - STATUSLINE_HEIGHT).max(160.0);
     let tab_w = 16.0_f32;
     let tab_h = 46.0_f32;
@@ -12949,7 +14875,7 @@ fn compute_right_inspector_sections(
 }
 
 #[inline]
-fn right_inspector_panel_and_tab_rects(
+pub fn right_inspector_panel_and_tab_rects(
     logical_w: f32,
     logical_h: f32,
     folded: bool,
@@ -12984,6 +14910,102 @@ fn right_inspector_panel_and_tab_rects(
         Rect::new((panel.x - tab_w).max(0.0), tab_y, tab_w, tab_h)
     };
     (panel, tab)
+}
+
+/// Logical hit-rect for the centered `<|>` split-pane resize lever straddling `split_x`
+/// (styled identically to the Left Tool Rail / Right Inspector collapse tabs).
+#[inline]
+pub fn split_divider_handle_rect(split_x: f32, logical_h: f32) -> Rect {
+    let usable_h = (logical_h - STATUSLINE_HEIGHT).max(160.0);
+    let tab_w = 24.0_f32;
+    let tab_h = 46.0_f32;
+    let tab_y = ((usable_h - tab_h) * 0.5).max(8.0);
+    Rect::new((split_x - tab_w * 0.5).max(0.0), tab_y, tab_w, tab_h)
+}
+
+/// Draws the crisp vertical split-pane divider line and the centered `<|>` double-arrow grab lever
+/// directly into the stitched Wayland BGRA framebuffer.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_split_divider_bgra(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    logical_h: f32,
+    split_x: f32,
+    sf: f32,
+    active: bool,
+    theme: &Theme,
+) {
+    let usable_h_px = ((logical_h - STATUSLINE_HEIGHT).max(0.0) * sf)
+        .floor()
+        .clamp(0.0, phys_h as f32) as u32;
+    let div_col = if active { theme.accent } else { theme.border };
+    let div_bgra = [div_col[2], div_col[1], div_col[0], 255];
+    let left_w = (split_x * sf).round().clamp(1.0, phys_w.saturating_sub(1) as f32) as usize;
+    let dst_stride = phys_w as usize * 4;
+    for row in 0..usable_h_px as usize {
+        let d_row = row * dst_stride;
+        let div_off = d_row + (left_w - 1) * 4;
+        if div_off + 4 <= buf.len() {
+            buf[div_off..div_off + 4].copy_from_slice(&div_bgra);
+        }
+        if div_off + 8 <= buf.len() {
+            buf[div_off + 4..div_off + 8].copy_from_slice(&div_bgra);
+        }
+    }
+
+    // Render centered `<|>` grab lever into a tiny Pixmap & replace-copy onto `buf`
+    let handle_l = split_divider_handle_rect(split_x, logical_h);
+    let handle_px = scale_rect(handle_l, sf);
+    let hx = handle_px.x.floor().max(0.0) as i32;
+    let hy = handle_px.y.floor().max(0.0) as i32;
+    let hw = (handle_px.right().ceil() as i32 - hx).max(1) as u32;
+    let hh = (handle_px.bottom().ceil() as i32 - hy).max(1) as u32;
+    if let Some(mut pm) = Pixmap::new(hw, hh) {
+        let r = Rect::new(0.0, 0.0, hw as f32, hh as f32);
+        fill_rect_replace(&mut pm, r, chrome_bar_bg(theme));
+        stroke_rect(
+            &mut pm,
+            Rect::new(0.5 * sf, 0.5 * sf, hw as f32 - sf, hh as f32 - sf),
+            if active { theme.accent } else { theme.border },
+            1.1 * sf,
+            None,
+        );
+        let cx = hw as f32 * 0.5;
+        let cy = hh as f32 * 0.5;
+        let ah = 3.8 * sf;
+        let arrow_col = if active { theme.accent } else { theme.fg };
+        // Left-pointing arrow `<`
+        let lx = cx - 5.2 * sf;
+        stroke_sharp_poly(
+            &mut pm,
+            &[(lx + ah * 0.45, cy - ah), (lx - ah * 0.55, cy), (lx + ah * 0.45, cy + ah)],
+            false,
+            arrow_col,
+            1.35 * sf,
+        );
+        // Subtle vertical center grip bar `|`
+        draw_sharp_line(
+            &mut pm,
+            Point::new(cx, cy - 6.0 * sf),
+            Point::new(cx, cy + 6.0 * sf),
+            if active { theme.accent } else { theme.fg_muted },
+            1.0 * sf,
+        );
+        // Right-pointing arrow `>`
+        let rx = cx + 5.2 * sf;
+        stroke_sharp_poly(
+            &mut pm,
+            &[(rx - ah * 0.45, cy - ah), (rx + ah * 0.55, cy), (rx - ah * 0.45, cy + ah)],
+            false,
+            arrow_col,
+            1.35 * sf,
+        );
+        let mut bgra = vec![0u8; (hw as usize) * (hh as usize) * 4];
+        rgba_to_bgra_slice(&mut bgra, pm.data());
+        let target = clamp_damage(DamageRect::new(hx, hy, hw as i32, hh as i32), phys_w, usable_h_px);
+        blit_bgra_buf_replace_rect(buf, phys_w, usable_h_px, &bgra, hw, hh, hx, hy, target);
+    }
 }
 
 /// Computes `(panel_rect, fold_tab_rect, hits)` for the full-height Docked / Pop-Out Right Inspector
@@ -13100,10 +15122,10 @@ pub fn right_inspector_hit_rects(
         let _ = color_count;
         let b = sections[1].body;
         let gap = 3.0_f32;
-        let cols = (((b.w + gap) / 28.0).floor() as usize).clamp(3, 12);
-        let rows = (((b.h + gap) / 22.0).floor() as usize).clamp(2, 12);
+        let cols = (((b.w + gap) / 24.0).floor() as usize).clamp(4, 12);
+        let rows = (((b.h + gap) / 18.0).floor() as usize).clamp(3, 14);
         let cw = (b.w - gap * (cols - 1) as f32) / cols as f32;
-        let ch = ((b.h - gap * (rows - 1) as f32) / rows as f32).clamp(14.0, 26.0);
+        let ch = ((b.h - gap * (rows - 1) as f32) / rows as f32).clamp(12.0, 24.0);
         let total_slots = cols * rows;
         let swatch_count = total_slots.saturating_sub(1);
         for idx in 0..swatch_count {
@@ -13420,21 +15442,22 @@ pub fn stamp_editor_hit_rects(
     (panel, hits)
 }
 
-/// Computes the top floating Find bar (`Ctrl+F` / Find icon) and its live OCR & field results dropdown!
+/// Computes the compact browser-style floating Find bar (`Ctrl+F` / Find icon) with Prev/Next/Close
+/// controls and a slim 3-row contextual match preview strip.
 pub fn find_bar_hit_rects(
     logical_w: f32,
     logical_h: f32,
     result_count: usize,
 ) -> (Rect, Vec<FindBarHitRect>) {
-    let bar_w = 430.0_f32.min((logical_w - 108.0).max(220.0));
+    let bar_w = 380.0_f32.min((logical_w - 108.0).max(220.0));
     let bar_h = 30.0_f32;
     let bx = ((logical_w - bar_w) * 0.5).max(46.0);
     let by = 8.0_f32;
 
-    let visible_rows = result_count.min(8);
-    let row_h = 22.0_f32;
+    let visible_rows = result_count.min(3);
+    let row_h = 19.0_f32;
     let drop_h = if visible_rows > 0 {
-        6.0 + visible_rows as f32 * row_h
+        4.0 + visible_rows as f32 * row_h
     } else {
         0.0
     };
@@ -13459,7 +15482,7 @@ pub fn find_bar_hit_rects(
         action: FindBarHit::Close,
     });
     for i in 0..visible_rows {
-        let ry = by + bar_h + 3.0 + i as f32 * row_h;
+        let ry = by + bar_h + 2.0 + i as f32 * row_h;
         if ry + row_h > by + total_h {
             break;
         }
@@ -13670,7 +15693,7 @@ fn draw_left_tool_rail_at(
 
     // Centered collapse/expand arrow tab (`<` when open, `>` when folded)
     let tab = shift(scale_rect(tab_l, sf));
-    fill_rect(pixmap, tab, with_alpha(theme.window_bg, 238));
+    fill_rect_replace(pixmap, tab, chrome_bar_bg(theme));
     stroke_rect(pixmap, tab, theme.border, 1.1 * sf, None);
     let mx = tab.x + tab.w * 0.5;
     let my = tab.y + tab.h * 0.5;
@@ -13695,7 +15718,7 @@ fn draw_left_tool_rail_at(
     }
 
     let panel = shift(scale_rect(panel_l, sf));
-    fill_rect(pixmap, panel, with_alpha(theme.window_bg, 246));
+    fill_rect_replace(pixmap, panel, chrome_bar_bg(theme));
     draw_sharp_line(
         pixmap,
         Point::new(panel.right() - 0.5 * sf, panel.y),
@@ -13720,11 +15743,11 @@ fn draw_left_tool_rail_at(
             _ => false,
         };
         if active {
-            fill_rect(pixmap, br, with_alpha(theme.accent, 48));
+            fill_rect(pixmap, br, with_alpha(theme.accent, 64));
             stroke_rect(pixmap, br, theme.accent, 1.1 * sf, None);
             fill_rect(pixmap, Rect::new(br.x, br.y, 2.0 * sf, br.h), theme.accent);
         } else {
-            fill_rect(pixmap, br, with_alpha(theme.surface, 145));
+            fill_rect(pixmap, br, with_alpha(theme.surface, 95));
             stroke_rect(pixmap, br, with_alpha(theme.border, 120), 0.7 * sf, None);
         }
 
@@ -14131,7 +16154,7 @@ fn draw_right_inspector_at(
     // Folded state: minimal `<` tab on right-middle edge
     let tab = shift(scale_rect(tab_l, sf));
     if state.extras.right_panel_folded {
-        fill_rect(pixmap, tab, with_alpha(theme.window_bg, 238));
+        fill_rect_replace(pixmap, tab, chrome_bar_bg(theme));
         stroke_rect(pixmap, tab, theme.border, 1.1 * sf, None);
         let mx = tab.x + tab.w * 0.5;
         let my = tab.y + tab.h * 0.5;
@@ -14147,7 +16170,7 @@ fn draw_right_inspector_at(
     }
 
     let panel = shift(scale_rect(panel_l, sf));
-    fill_rect(pixmap, panel, with_alpha(theme.window_bg, 246));
+    fill_rect_replace(pixmap, panel, chrome_bar_bg(theme));
     if state.extras.right_panel_popped_out {
         stroke_rect(pixmap, panel, theme.accent, 1.4 * sf, None);
     } else {
@@ -14160,7 +16183,7 @@ fn draw_right_inspector_at(
         );
     }
     // Middle `>` collapse arrow tab docked on left edge of inspector (both docked & popped-out)
-    fill_rect(pixmap, tab, with_alpha(theme.window_bg, 238));
+    fill_rect_replace(pixmap, tab, chrome_bar_bg(theme));
     stroke_rect(pixmap, tab, theme.border, 1.1 * sf, None);
     let mx = tab.x + tab.w * 0.5;
     let my = tab.y + tab.h * 0.5;
@@ -15261,6 +17284,59 @@ fn draw_bookmark_editor_modal(
     }
 }
 
+/// Draws browser-style exact character search highlights on `page_idx`:
+/// all matches in crisp translucent yellow, and the active current match on top in vivid orange.
+fn draw_page_search_matches(
+    pixmap: &mut Pixmap,
+    page_idx: usize,
+    proj: PageProjector,
+    sf: f32,
+    state: &RenderState<'_>,
+    clip_page_rect: Option<Rect>,
+) {
+    if !state.extras.search_page_matches.is_empty() {
+        // Pass 1: non-active matches in translucent yellow
+        for &(pidx, m, is_active) in state.extras.search_page_matches {
+            if pidx != page_idx || is_active {
+                continue;
+            }
+            if let Some(cr) = clip_page_rect {
+                if !m.intersects(&cr) {
+                    continue;
+                }
+            }
+            let sr = proj.rect(m);
+            fill_rect(pixmap, sr, [255, 224, 56, 118]);
+            stroke_rect(pixmap, sr, [210, 160, 0, 175], 0.8 * sf, None);
+        }
+        // Pass 2: active current match on top in vivid browser orange
+        for &(pidx, m, is_active) in state.extras.search_page_matches {
+            if pidx != page_idx || !is_active {
+                continue;
+            }
+            if let Some(cr) = clip_page_rect {
+                if !m.intersects(&cr) {
+                    continue;
+                }
+            }
+            let sr = proj.rect(m);
+            fill_rect(pixmap, sr, [255, 138, 0, 172]);
+            stroke_rect(pixmap, sr, [220, 82, 0, 245], 1.5 * sf, None);
+        }
+    } else if page_idx == state.page_index {
+        for m in state.search_matches {
+            if let Some(cr) = clip_page_rect {
+                if !m.intersects(&cr) {
+                    continue;
+                }
+            }
+            let sr = proj.rect(*m);
+            fill_rect(pixmap, sr, [255, 224, 56, 118]);
+            stroke_rect(pixmap, sr, [210, 160, 0, 185], 0.9 * sf, None);
+        }
+    }
+}
+
 /// Renders the top floating Find bar (`Ctrl+F` / Find button / `/`) with live OCR & field results!
 fn draw_find_bar(
     pixmap: &mut Pixmap,
@@ -15285,20 +17361,30 @@ fn draw_find_bar(
     let icon_r = Rect::new(panel.x + 4.0 * sf, panel.y + 4.0 * sf, 22.0 * sf, 22.0 * sf);
     draw_rail_action_icon(pixmap, LeftRailAction::Find, icon_r, true, theme, sf);
 
-    // Query text + live caret
+    // Query text + live caret + accurate document-wide `current/total` counter
     let q_px = 10.5 * sf;
     let (q_asc, _d, _lh) = font_atlas.line_metrics(FontFamilyHint::Sans, q_px);
     let q_x = icon_r.right() + 4.0 * sf;
+    let total_hits = state
+        .extras
+        .search_total_hits
+        .max(state.extras.search_results.len());
+    let cur_hit_idx = if state.extras.search_total_hits > 0 {
+        state.extras.search_active_index
+    } else {
+        state.extras.search_selected
+    };
     let count_lbl = if state.extras.search_query.is_empty() {
-        "Type to search OCR...".to_string()
-    } else if state.extras.search_results.is_empty() {
+        String::new()
+    } else if total_hits == 0 {
         "0/0".to_string()
     } else {
-        format!(
-            "{}/{}",
-            state.extras.search_selected + 1,
-            state.extras.search_results.len()
-        )
+        format!("{}/{}", (cur_hit_idx + 1).min(total_hits), total_hits)
+    };
+    let count_color = if !state.extras.search_query.is_empty() && total_hits == 0 {
+        theme.warning
+    } else {
+        theme.fg_muted
     };
     let count_w = measure_text_width(font_atlas, FontFamilyHint::Monospace, &count_lbl, 9.0 * sf);
     let right_controls_x = panel.right() - 80.0 * sf;
@@ -15309,7 +17395,7 @@ fn draw_find_bar(
             &mut pm,
             font_atlas,
             FontFamilyHint::Sans,
-            "Search OCR text & fields...",
+            "Find in document...",
             q_x,
             panel.y + (bar_h + q_asc) * 0.5 - sf,
             q_px,
@@ -15344,7 +17430,7 @@ fn draw_find_bar(
                 right_controls_x - count_w - 6.0 * sf,
                 panel.y + (bar_h + q_asc) * 0.5 - sf,
                 9.0 * sf,
-                theme.fg_muted,
+                count_color,
             );
         }
         let qw = measure_text_width(font_atlas, FontFamilyHint::Sans, q_vis, q_px);

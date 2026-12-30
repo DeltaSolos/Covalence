@@ -93,6 +93,24 @@ pub struct PlacedImage {
     pub png_bytes: Vec<u8>,
 }
 
+/// Destination of an interactive PDF `/Link` annotation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PdfLinkTarget {
+    InternalPage {
+        page_index: usize,
+        y_pt: Option<f32>,
+    },
+    ExternalUri(String),
+}
+
+/// Interactive hyperlink extracted from a PDF page's `/Link` annotations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PdfLink {
+    pub rect: Rect,
+    pub target: PdfLinkTarget,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageState {
     pub kind: PageKind,
@@ -105,6 +123,13 @@ pub struct PageState {
     /// Per-page clockwise rotation in degrees (`0`, `90`, `180`, `270`).
     #[serde(default)]
     pub rotation_deg: u16,
+    /// True for Obsidian-style inter-page Markdown note cards that auto-size height as you type
+    /// and expand their note text box synchronously with Left/Right/Top/Bottom page margin drags.
+    #[serde(default)]
+    pub is_dynamic_note: bool,
+    /// Minimum height floor (PDF points) for a dynamic note page (starts at 1-line height `56pt`).
+    #[serde(default)]
+    pub note_min_height: f32,
     pub scanned: bool,
     pub needs_invisible_ocr_layer: bool,
     pub ocr_words: Vec<OcrWord>,
@@ -113,6 +138,8 @@ pub struct PageState {
     pub detected_images: Vec<DetectedImage>,
     #[serde(default)]
     pub placed_images: Vec<PlacedImage>,
+    #[serde(default)]
+    pub links: Vec<PdfLink>,
     pub strokes: Vec<Stroke>,
     pub shapes: Vec<Shape>,
 }
@@ -130,12 +157,15 @@ impl PageState {
             margins: MarginExpansion::ZERO,
             margin_guide: PageGuide::Blank,
             rotation_deg: 0,
+            is_dynamic_note: false,
+            note_min_height: 0.0,
             scanned: false,
             needs_invisible_ocr_layer: false,
             ocr_words: Vec::new(),
             fields: Vec::new(),
             detected_images: Vec::new(),
             placed_images: Vec::new(),
+            links: Vec::new(),
             strokes: Vec::new(),
             shapes: Vec::new(),
         }
@@ -149,15 +179,103 @@ impl PageState {
             margins: MarginExpansion::ZERO,
             margin_guide: guide,
             rotation_deg: 0,
+            is_dynamic_note: false,
+            note_min_height: 0.0,
             scanned: true,
             needs_invisible_ocr_layer: false,
             ocr_words: Vec::new(),
             fields: Vec::new(),
             detected_images: Vec::new(),
             placed_images: Vec::new(),
+            links: Vec::new(),
             strokes: Vec::new(),
             shapes: Vec::new(),
         }
+    }
+
+    /// Creates a compact (~1 line tall) Obsidian-style Markdown note page that grows dynamically
+    /// as the user types and expands its note box alongside any manual margin drag.
+    pub fn new_dynamic_note(width: f32, guide: PageGuide) -> Self {
+        const INITIAL_NOTE_H: f32 = 54.0;
+        let mut pg = Self::new_blank(width, INITIAL_NOTE_H, guide);
+        pg.is_dynamic_note = true;
+        pg.note_min_height = INITIAL_NOTE_H;
+        pg
+    }
+
+    /// Interior text-box rectangle for a dynamic Obsidian note page, spanning the FULL page canvas
+    /// including any user-dragged Left/Right/Top/Bottom margin expansions.
+    pub fn dynamic_note_field_rect(&self) -> Rect {
+        let pad_x = 28.0_f32;
+        let pad_y = 14.0_f32;
+        let left = -self.margins.left + pad_x;
+        let top = -self.margins.top + pad_y;
+        let right = (self.effective_base_width() + self.margins.right - pad_x).max(left + 60.0);
+        let bottom = (self.effective_base_height() + self.margins.bottom - pad_y).max(top + 24.0);
+        Rect::from_ltrb(left, top, right, bottom)
+    }
+
+    /// Dynamically sizes a note page's height to fit its Markdown content (starting from ~1 line
+    /// and expanding smoothly as lines wrap or newlines are added) and keeps its primary note
+    /// text box stretched cleanly to match the full page + margin expansions.
+    pub fn sync_dynamic_note_layout(&mut self) {
+        if !self.is_dynamic_note {
+            return;
+        }
+        let pad_x = 28.0_f32;
+        let pad_y = 14.0_f32;
+        let min_h = if self.note_min_height > 20.0 {
+            self.note_min_height
+        } else {
+            54.0
+        };
+        let avail_w = (self.total_width() - pad_x * 2.0).max(80.0);
+        if let Some(note_field) = self.fields.iter().find(|f| !f.deleted) {
+            let body_pt = note_field
+                .font_hint
+                .as_ref()
+                .map(|h| h.size_pt)
+                .unwrap_or(12.5)
+                .clamp(10.0, 28.0);
+            let mut total_text_h = 0.0_f32;
+            let raw = note_field.value.as_str();
+            for line in raw.split('\n') {
+                let scale = if line.starts_with("# ") {
+                    1.45_f32
+                } else if line.starts_with("## ") {
+                    1.28_f32
+                } else if line.starts_with("### ") {
+                    1.15_f32
+                } else {
+                    1.0_f32
+                };
+                let line_pt = body_pt * scale;
+                let line_h = line_pt * 1.48;
+                let char_w = (line_pt * 0.56).max(4.0);
+                let chars_per_row = ((avail_w / char_w).floor() as usize).max(1);
+                let ch_len = line.chars().count();
+                let visual_rows = if ch_len == 0 {
+                    1
+                } else {
+                    (ch_len + chars_per_row - 1) / chars_per_row
+                };
+                total_text_h += visual_rows as f32 * line_h;
+                if line.starts_with("# ") {
+                    total_text_h += 6.0;
+                }
+            }
+            let needed_content_h = (total_text_h + pad_y * 2.0 + 4.0).max(min_h);
+            self.base_height = needed_content_h.max(54.0);
+        }
+        let target_rect = self.dynamic_note_field_rect();
+        if let Some(note_field) = self.fields.iter_mut().find(|f| !f.deleted) {
+            note_field.rect = target_rect;
+        }
+    }
+
+    /// Returns the interactive PDF hyperlink under `pt` (page coordinates), if any.
+    pub fn link_at(&self, pt: crate::model::Point) -> Option<&PdfLink> {
+        self.links.iter().find(|l| l.rect.inflate(1.5).contains_point(pt))
     }
 
     /// Base width accounting for 90°/270° single-page rotation.

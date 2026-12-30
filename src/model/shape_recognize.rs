@@ -5,7 +5,7 @@ use crate::model::stroke::{Stroke, StrokePoint};
 /// Result of holding `Ctrl` while drawing a freehand Pen stroke.
 #[derive(Debug, Clone)]
 pub enum RecognizedDrawing {
-    /// Recognized a crisp geometric primitive (Line, Triangle/Polygon, Rectangle/Square, Circle/Ellipse).
+    /// Recognized a crisp geometric primitive (Line, Polygon/Open Polyline, Rectangle/Square, Circle/Ellipse).
     Shape { shape: Shape, name: &'static str },
     /// Did not match a rigid primitive, so returned a clean smoothed version of the stroke.
     SmoothedStroke(Stroke),
@@ -25,14 +25,17 @@ fn sp_dist_sq(a: StrokePoint, b: StrokePoint) -> f32 {
     dx * dx + dy * dy
 }
 
-/// Recognizes geometric shapes drawn while holding `Ctrl` in Pen mode, with robust filtering
-/// for corner hover wobbles, pen-lift hooks, and short "bug-spot" micro-edges:
-/// - Straight lines (with near-0°/45°/90° snapping)
-/// - Triangles (collapsing corner-hover micro-edges & snapping vertices to edge intersections)
-/// - Rectangles & squares (axis-aligned snapping + near-square snap)
-/// - Circles & ellipses (radial fit + near-circle snap)
-/// - Closed polygons (5–6 vertices)
-/// - Fallback: Chaikin-smoothed clean stroke
+/// Recognizes geometric shapes drawn while holding `Ctrl` in Pen mode, with faithful low-margin
+/// auto-correction:
+/// - Axis-aligned Rectangle/Square snapping ONLY when all 4 corners are near-90° (<= 12°) AND all
+///   4 edges are within 10° of 0°/90° (parallelograms, trapezoids, and rotated quads stay faithful!)
+/// - Generous double-corner / hand-reset cleanup strictly focused at the close corner (origin seam),
+///   keeping interior corners crisp and accurate
+/// - Supports ALL closed N-gons (triangles, quads, pentagons, hexagons, octagons, stars, L-shapes...)
+/// - Supports OPEN multi-segment figures/polylines (`closed: false`) when endpoints stay apart,
+///   automatically connecting to the origin when the end is close to the start
+/// - Circles & ellipses (tight radial fit, never overriding crisp polygons)
+/// - Fallback: Chaikin-smoothed clean stroke for freeform curves
 pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawing {
     let pts = &stroke.points;
     if pts.len() < 2 {
@@ -66,12 +69,12 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
     let last = pts[pts.len() - 1].pos();
     let end_gap = first.dist(last);
 
-    // 1. Straight Line check (zero-alloc slice trim of small pen-down / pen-up hook jitter)
+    // 1. Single Straight Line check (tighter deviation tolerance + 10° 0/90° snap, 6° 45° snap)
     let (trimmed_line, trim_n) = trim_endpoint_hooks_sp(pts, diag);
     let l_first = trimmed_line[0].pos();
     let l_last = trimmed_line[trimmed_line.len() - 1].pos();
     let l_gap = l_first.dist(l_last);
-    if l_gap >= diag * 0.68 {
+    if l_gap >= diag * 0.72 {
         let l_len = if trim_n == 0 {
             path_len
         } else {
@@ -80,14 +83,14 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                 - polyline_length_sp(&pts[pts.len() - 1 - trim_n..]))
             .max(0.0)
         };
-        if l_len <= l_gap * 1.22 {
+        if l_len <= l_gap * 1.15 {
             let max_dev_sq = trimmed_line
                 .iter()
                 .map(|p| point_to_segment_dist_sq(p.pos(), l_first, l_last))
                 .fold(0.0_f32, f32::max);
-            let tol = (l_gap * 0.095).max(5.5);
+            let tol = (l_gap * 0.065).max(4.5);
             if max_dev_sq <= tol * tol {
-                let (a, b) = snap_line_angle(l_first, l_last, 8.0);
+                let (a, b) = snap_line_angle(l_first, l_last, 10.0, 6.0);
                 return RecognizedDrawing::Shape {
                     shape: Shape {
                         id: shape_id,
@@ -109,7 +112,9 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
         }
     }
 
-    // 2. Closed shape checks (zero-alloc overshoot trim directly on `&[StrokePoint]`)
+    let mut dist_scratch: Vec<f32> = Vec::new();
+
+    // 2. Closed-shape check: connect to origin ONLY when the end is close to the origin!
     let cleaned_sp = trim_closed_loop_overshoot_sp(pts, diag);
     let loop_first = cleaned_sp[0].pos();
     let loop_last = cleaned_sp[cleaned_sp.len() - 1].pos();
@@ -123,38 +128,74 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
         .sqrt()
         .max(1.0);
 
-    let is_closed =
-        (end_gap <= (diag * 0.38).max(24.0) || loop_gap <= (loop_diag * 0.34).max(24.0))
-            && loop_bbox.w >= 12.0
-            && loop_bbox.h >= 12.0;
+    let close_tol_raw = (diag * 0.24).clamp(16.0, 44.0);
+    let close_tol_loop = (loop_diag * 0.22).clamp(14.0, 40.0);
+    let is_closed = (end_gap <= close_tol_raw || loop_gap <= close_tol_loop)
+        && loop_bbox.w >= 12.0
+        && loop_bbox.h >= 12.0
+        && path_len >= (loop_bbox.w + loop_bbox.h) * 1.15;
 
     if is_closed {
         let cleaned_loop: Vec<Point> = cleaned_sp.iter().map(|p| p.pos()).collect();
 
-        // Compute simplified polygon with multi-stage corner jitter & micro-edge cleanup
-        let simp = extract_clean_polygon(&cleaned_loop, loop_diag);
+        // Uniform arc-length resampling (`N = 72`) for curvature/corner-sharpness & robust ellipse fitting!
+        let resampled = resample_polyline_uniform(&cleaned_loop, 72, true);
 
-        // Compute Circle / Ellipse radial fit error for comparison against polygons
-        let cx = loop_bbox.x + loop_bbox.w * 0.5;
-        let cy = loop_bbox.y + loop_bbox.h * 0.5;
-        let inv_rx = 1.0 / (loop_bbox.w * 0.5).max(1.0);
-        let inv_ry = 1.0 / (loop_bbox.h * 0.5).max(1.0);
-        let mean_radial_err = cleaned_loop
-            .iter()
-            .map(|&p| {
-                let nx = (p.x - cx) * inv_rx;
-                let ny = (p.y - cy) * inv_ry;
-                ((nx * nx + ny * ny).sqrt() - 1.0).abs()
-            })
-            .sum::<f32>()
-            / cleaned_loop.len().max(1) as f32;
+        // Extract simplified closed polygon with generous cleanup ONLY at the close corner (origin)
+        // and tight low-margin tolerances on all interior corners.
+        let simp = extract_clean_closed_polygon(&cleaned_loop, loop_diag);
 
-        let mut dist_scratch: Vec<f32> = Vec::new();
+        // Measure genuine intentional corner sharpness on the resampled stroke so smooth curves &
+        // hand-drawn circles (whose RDP approximations have curved sides and distributed curvature)
+        // are NEVER misclassified as polygons!
+        let (genuine_corners, sharp_ratio) =
+            analyze_closed_corner_sharpness(&resampled, &simp, cleaned_loop[0], loop_diag);
 
-        // 2a. Triangle (3 clean corners, including 4-corner wobbly triangles collapsed to 3!)
-        if simp.len() == 3 {
-            let tri_err = percentile_dist_to_polygon(&cleaned_loop, &simp, 0.92, &mut dist_scratch);
-            if tri_err <= (loop_diag * 0.11).max(7.5) {
+        // Robust centroid + RMS semi-axes Circle / Ellipse fit (immune to single-side bumps/overshoot
+        // that used to distort bbox-based radial error!)
+        let (cx, cy, rx, ry, mean_radial_err, p90_radial_err) =
+            fit_robust_ellipse(&resampled, loop_bbox);
+
+        // 2a. Circle / Ellipse FIRST when the loop is genuinely smooth (lacks sharp corners)
+        //     OR fits an ellipse cleanly!
+        let looks_like_smooth_ellipse = mean_radial_err <= 0.175
+            && p90_radial_err <= 0.30
+            && (genuine_corners <= 1
+                || (genuine_corners <= 2 && mean_radial_err <= 0.145)
+                || (simp.len() >= 5 && sharp_ratio < 0.62 && mean_radial_err <= 0.165)
+                || mean_radial_err <= 0.068);
+        if looks_like_smooth_ellipse {
+            let w = rx * 2.0;
+            let h = ry * 2.0;
+            let ratio = w / h.max(1.0);
+            let (rect, name) = if (0.82..=1.22).contains(&ratio) {
+                let d = (w + h) * 0.5;
+                (Rect::new(cx - d * 0.5, cy - d * 0.5, d, d), "Circle")
+            } else {
+                (Rect::new(cx - rx, cy - ry, w, h), "Ellipse")
+            };
+            return RecognizedDrawing::Shape {
+                shape: Shape {
+                    id: shape_id,
+                    page_index: stroke.page_index,
+                    kind: ShapeKind::Ellipse {
+                        rect,
+                        label: None,
+                        fill: None,
+                    },
+                    stroke_color: stroke.color,
+                    stroke_width: stroke.base_width,
+                    proposed: false,
+                    rationale: None,
+                },
+                name,
+            };
+        }
+
+        // 2b. Triangle (3 genuine sharp corners)
+        if simp.len() == 3 && genuine_corners >= 2 {
+            let tri_err = percentile_dist_to_polygon(&cleaned_loop, &simp, 0.90, &mut dist_scratch);
+            if tri_err <= (loop_diag * 0.085).max(6.5) {
                 return RecognizedDrawing::Shape {
                     shape: Shape {
                         id: shape_id,
@@ -174,12 +215,15 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
             }
         }
 
-        // 2b. Check if a 4-vertex polygon is actually a Triangle with a corner-hover "bug spot"
-        // (i.e. removing 1 short/shallow vertex yields a clean 3-vertex triangle with low error!)
-        if simp.len() == 4 {
-            if let Some(tri) =
-                try_collapse_quad_to_triangle(&cleaned_loop, &simp, loop_diag, &mut dist_scratch)
-            {
+        // 2c. 4-vertex closed shape: check close-corner bug-spot triangle collapse first,
+        //     then STRICT 10° axis-aligned Rectangle/Square (never mangling parallelograms/rotated quads!).
+        if simp.len() == 4 && genuine_corners >= 3 {
+            if let Some(tri) = try_collapse_close_corner_quad_to_triangle(
+                &cleaned_loop,
+                &simp,
+                loop_diag,
+                &mut dist_scratch,
+            ) {
                 return RecognizedDrawing::Shape {
                     shape: Shape {
                         id: shape_id,
@@ -198,17 +242,18 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                 };
             }
 
-            // Otherwise check Rectangle / Square
             let quad_err =
-                percentile_dist_to_polygon(&cleaned_loop, &simp, 0.92, &mut dist_scratch);
-            let right_angles = count_near_right_angles(&simp, 28.0);
-            if quad_err <= (loop_diag * 0.11).max(7.5)
-                && right_angles >= 3
-                && mean_radial_err > 0.11
+                percentile_dist_to_polygon(&cleaned_loop, &simp, 0.90, &mut dist_scratch);
+            let all_right = count_near_right_angles(&simp, 12.0) == 4;
+            let all_axis = all_edges_axis_aligned(&simp, 10.0);
+            if quad_err <= (loop_diag * 0.08).max(6.0)
+                && all_right
+                && all_axis
+                && mean_radial_err > 0.075
             {
                 let mut rect = loop_bbox;
                 let ratio = rect.w / rect.h.max(1.0);
-                let label = if (0.85..=1.18).contains(&ratio) {
+                let label = if (0.90..=1.11).contains(&ratio) {
                     let side = (rect.w + rect.h) * 0.5;
                     let c = rect.center();
                     rect = Rect::new(c.x - side * 0.5, c.y - side * 0.5, side, side);
@@ -236,22 +281,37 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
             }
         }
 
-        // 2c. Circle / Ellipse fit
-        if mean_radial_err <= 0.165 {
-            let ratio = loop_bbox.w / loop_bbox.h.max(1.0);
-            let (rect, name) = if (0.82..=1.22).contains(&ratio) {
-                let d = (loop_bbox.w + loop_bbox.h) * 0.5;
-                (Rect::new(cx - d * 0.5, cy - d * 0.5, d, d), "Circle")
-            } else {
-                (loop_bbox, "Ellipse")
+        // 2d. Any general closed polygon (3..=24 vertices: parallelograms, trapezoids, rotated
+        //     rectangles, pentagons, hexagons, octagons, stars, L-shapes, etc.) — ONLY when the
+        //     user actually drew genuine intentional corners (never forcing polygons onto curves)!
+        let poly_err_closed = if (3..=24).contains(&simp.len()) {
+            percentile_dist_to_polygon(&cleaned_loop, &simp, 0.90, &mut dist_scratch)
+        } else {
+            f32::MAX
+        };
+        let min_needed_corners = if simp.len() <= 4 {
+            simp.len().saturating_sub(1).max(2)
+        } else {
+            ((simp.len() as f32) * 0.65).ceil() as usize
+        };
+        if (3..=24).contains(&simp.len())
+            && genuine_corners >= min_needed_corners
+            && poly_err_closed <= (loop_diag * 0.085).max(6.5)
+        {
+            let name = match simp.len() {
+                3 => "Triangle",
+                4 => "Quad",
+                5 => "Pentagon",
+                6 => "Hexagon",
+                _ => "Polygon",
             };
             return RecognizedDrawing::Shape {
                 shape: Shape {
                     id: shape_id,
                     page_index: stroke.page_index,
-                    kind: ShapeKind::Ellipse {
-                        rect,
-                        label: None,
+                    kind: ShapeKind::Polygon {
+                        points: simp,
+                        closed: true,
                         fill: None,
                     },
                     stroke_color: stroke.color,
@@ -262,19 +322,33 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                 name,
             };
         }
-
-        // 2d. General clean closed polygon (4..=6 sides, e.g. diamond/pentagon/hexagon)
-        if (4..=6).contains(&simp.len()) {
-            let poly_err =
-                percentile_dist_to_polygon(&cleaned_loop, &simp, 0.92, &mut dist_scratch);
-            if poly_err <= (loop_diag * 0.105).max(7.0) {
+    } else {
+        // 3. Open multi-segment figures / polylines (L, V, U, Z, stairs, open brackets, open boxes...)
+        //    that intentionally do NOT connect back to the origin!
+        //    Require EVERY interior vertex to be a genuine sharp corner so smooth curves/arcs/waves
+        //    gracefully become SmoothedStroke instead of jagged polylines!
+        let raw_open: Vec<Point> = pts.iter().map(|p| p.pos()).collect();
+        let open_simp = extract_clean_open_polyline(&raw_open, diag);
+        if (3..=24).contains(&open_simp.len()) {
+            let open_err =
+                percentile_dist_to_open_polyline(&raw_open, &open_simp, 0.90, &mut dist_scratch);
+            let resampled_open = resample_polyline_uniform(&raw_open, 72, false);
+            if open_err <= (diag * 0.068).max(5.5)
+                && has_distinct_corners(&open_simp, 24.0)
+                && all_open_interior_corners_genuine(&resampled_open, &open_simp)
+            {
+                let name = if open_simp.len() == 3 {
+                    "Angle"
+                } else {
+                    "Polyline"
+                };
                 return RecognizedDrawing::Shape {
                     shape: Shape {
                         id: shape_id,
                         page_index: stroke.page_index,
                         kind: ShapeKind::Polygon {
-                            points: simp,
-                            closed: true,
+                            points: open_simp,
+                            closed: false,
                             fill: None,
                         },
                         stroke_color: stroke.color,
@@ -282,24 +356,23 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         proposed: false,
                         rationale: None,
                     },
-                    name: "Polygon",
+                    name,
                 };
             }
         }
     }
 
-    // 3. Fallback: Chaikin corner-cutting smooth stroke
+    // 4. Fallback: Chaikin corner-cutting smooth stroke
     RecognizedDrawing::SmoothedStroke(smooth_stroke(stroke))
 }
 
-/// Trims tiny pen-down / pen-up hook jitter (up to 6% of point count) without allocating.
-/// Returns `(slice, trim_n)` where `trim_n` is the number of points trimmed from each end.
+/// Trims tiny pen-down / pen-up hook jitter (up to 5% of point count) without allocating.
 #[inline]
 fn trim_endpoint_hooks_sp(pts: &[StrokePoint], diag: f32) -> (&[StrokePoint], usize) {
     if pts.len() < 12 {
         return (pts, 0);
     }
-    let trim_n = (pts.len() / 20).clamp(1, 3);
+    let trim_n = (pts.len() / 22).clamp(1, 3);
     let sub = &pts[trim_n..pts.len() - trim_n];
     let min_gap = diag * 0.55;
     if sub.len() >= 4 && sp_dist_sq(sub[0], sub[sub.len() - 1]) >= min_gap * min_gap {
@@ -328,7 +401,7 @@ fn trim_closed_loop_overshoot_sp(pts: &[StrokePoint], diag: f32) -> &[StrokePoin
             best_idx = i;
         }
     }
-    let max_d = (diag * 0.18).max(16.0);
+    let max_d = (diag * 0.16).max(14.0);
     if best_dist_sq <= max_d * max_d && best_idx >= search_from && best_idx < n - 1 {
         &pts[..=best_idx]
     } else {
@@ -336,23 +409,201 @@ fn trim_closed_loop_overshoot_sp(pts: &[StrokePoint], diag: f32) -> &[StrokePoin
     }
 }
 
-/// Extracts a clean simplified closed polygon by running iterative RDP, collapsing short "bug-spot"
-/// micro-edges (corner hover fluctuations), and merging nearly-colinear vertices in-place.
-fn extract_clean_polygon(pts: &[Point], diag: f32) -> Vec<Point> {
-    let eps = (diag * 0.068).clamp(5.0, 22.0);
+/// Extracts a clean simplified closed polygon:
+/// - Tighter RDP tolerance so real vertices (parallelograms, hexagons, stars, etc.) are preserved
+/// - Generous double-corner / hand-reset collapse strictly at the close corner (near `origin = pts[0]`)
+/// - Strict low-margin jitter cleanup on all other interior corners
+fn extract_clean_closed_polygon(pts: &[Point], diag: f32) -> Vec<Point> {
+    let origin = pts[0];
+    let eps = (diag * 0.042).clamp(3.8, 15.0);
     let mut simp = rdp_simplify_closed(pts, eps);
-    if simp.len() >= 2 && dist_sq(simp[0], *simp.last().unwrap()) <= (eps * 1.5) * (eps * 1.5) {
+    if simp.len() >= 2 && dist_sq(simp[0], *simp.last().unwrap()) <= (eps * 1.8) * (eps * 1.8) {
         simp.pop();
     }
+    if simp.len() <= 3 {
+        return simp;
+    }
 
-    // Iteratively remove micro-edges (corner wobble/hover bugs) and shallow elbows in-place
     let perim = closed_perimeter(&simp).max(1.0);
-    let min_edge = (perim * 0.095).max(14.0);
-    collapse_short_edges_in_place(&mut simp, min_edge);
-    merge_colinear_cycle_in_place(&mut simp, 28.0);
-    collapse_short_edges_in_place(&mut simp, min_edge);
-    merge_colinear_cycle_in_place(&mut simp, 26.0);
+    // Generous tolerance ONLY at the close corner (where hand resets often leave a 2-corner gap/stub)
+    let close_edge_max = (perim * 0.20).clamp(16.0, 48.0);
+    let close_zone_r = (diag * 0.24).max(22.0);
+    collapse_close_corner_edges_in_place(&mut simp, origin, close_zone_r, close_edge_max);
+    merge_close_corner_colinear_in_place(&mut simp, origin, close_zone_r, 26.0);
+
+    // Low-margin cleanup on interior corners (only tiny wobble/micro-jitter)
+    let min_interior_edge = (perim * 0.045).clamp(6.0, 21.0);
+    collapse_short_edges_in_place(&mut simp, min_interior_edge);
+    merge_colinear_cycle_in_place(&mut simp, 15.0);
+
+    // One final close-corner pass in case interior simplification exposed a seam stub
+    collapse_close_corner_edges_in_place(&mut simp, origin, close_zone_r, close_edge_max);
+    merge_close_corner_colinear_in_place(&mut simp, origin, close_zone_r, 24.0);
     simp
+}
+
+/// Extracts a clean simplified OPEN polyline (`closed: false`) for figures that do not return to origin.
+fn extract_clean_open_polyline(pts: &[Point], diag: f32) -> Vec<Point> {
+    let eps = (diag * 0.042).clamp(3.8, 14.0);
+    let mut simp = rdp_simplify_open(pts, eps);
+    if simp.len() <= 2 {
+        return simp;
+    }
+    let perim = open_perimeter(&simp).max(1.0);
+    let min_edge = (perim * 0.045).clamp(6.0, 16.0);
+    let min_edge_sq = min_edge * min_edge;
+
+    // Collapse tiny interior micro-edges while preserving start & end points
+    let mut changed = true;
+    while changed && simp.len() > 2 {
+        changed = false;
+        for i in 1..simp.len() - 1 {
+            let d_prev = dist_sq(simp[i - 1], simp[i]);
+            let d_next = dist_sq(simp[i], simp[i + 1]);
+            if d_prev < min_edge_sq || d_next < min_edge_sq {
+                if i > 1 && i + 1 < simp.len() - 1 && d_next < min_edge_sq {
+                    let mid = Point::new(
+                        (simp[i].x + simp[i + 1].x) * 0.5,
+                        (simp[i].y + simp[i + 1].y) * 0.5,
+                    );
+                    let max_snap_sq = (min_edge * 1.8) * (min_edge * 1.8);
+                    let snapped =
+                        line_intersection(simp[i - 1], simp[i], simp[i + 1], simp[i + 2])
+                            .filter(|&p| dist_sq(p, mid) <= max_snap_sq)
+                            .unwrap_or(mid);
+                    simp[i] = snapped;
+                    simp.remove(i + 1);
+                } else {
+                    simp.remove(i);
+                }
+                changed = true;
+                break;
+            }
+        }
+    }
+
+    // Merge nearly-colinear interior elbows (< 14°)
+    let min_cos = 14.0_f32.to_radians().cos();
+    let mut changed2 = true;
+    while changed2 && simp.len() > 2 {
+        changed2 = false;
+        for i in 1..simp.len() - 1 {
+            let prev = simp[i - 1];
+            let mid = simp[i];
+            let next = simp[i + 1];
+            let v1x = mid.x - prev.x;
+            let v1y = mid.y - prev.y;
+            let v2x = next.x - mid.x;
+            let v2y = next.y - mid.y;
+            let l1_sq = v1x * v1x + v1y * v1y;
+            let l2_sq = v2x * v2x + v2y * v2y;
+            if l1_sq < 16.0 || l2_sq < 16.0 {
+                simp.remove(i);
+                changed2 = true;
+                break;
+            }
+            let cos_a = (v1x * v2x + v1y * v2y) / (l1_sq * l2_sq).sqrt();
+            if cos_a >= min_cos {
+                simp.remove(i);
+                changed2 = true;
+                break;
+            }
+        }
+    }
+    simp
+}
+
+/// Collapses double-corner hand-reset stub edges ONLY near the close corner (`origin`).
+fn collapse_close_corner_edges_in_place(
+    cur: &mut Vec<Point>,
+    origin: Point,
+    zone_r: f32,
+    max_close_edge: f32,
+) {
+    let zone_r_sq = zone_r * zone_r;
+    let max_edge_sq = max_close_edge * max_close_edge;
+    let max_snap_sq = (max_close_edge * 1.8) * (max_close_edge * 1.8);
+    let mut changed = true;
+    while changed && cur.len() > 3 {
+        changed = false;
+        let n = cur.len();
+        let mut best_i: Option<usize> = None;
+        let mut best_len_sq = max_edge_sq;
+        for i in 0..n {
+            let a = cur[i];
+            let b = cur[(i + 1) % n];
+            let near_origin =
+                dist_sq(a, origin) <= zone_r_sq || dist_sq(b, origin) <= zone_r_sq;
+            if !near_origin {
+                continue;
+            }
+            let len_sq = dist_sq(a, b);
+            if len_sq < best_len_sq {
+                best_len_sq = len_sq;
+                best_i = Some(i);
+            }
+        }
+        if let Some(i_a) = best_i {
+            let i_prev = (i_a + n - 1) % n;
+            let i_b = (i_a + 1) % n;
+            let i_next = (i_a + 2) % n;
+            let mid = Point::new(
+                (cur[i_a].x + cur[i_b].x) * 0.5,
+                (cur[i_a].y + cur[i_b].y) * 0.5,
+            );
+            let snapped = line_intersection(cur[i_prev], cur[i_a], cur[i_b], cur[i_next])
+                .filter(|&p| dist_sq(p, mid) <= max_snap_sq)
+                .unwrap_or(mid);
+            cur[i_a] = snapped;
+            cur.remove(i_b);
+            changed = true;
+        }
+    }
+}
+
+/// Removes shallow elbow vertices right at the close corner (`origin`) where start & end meet
+/// at a slight hand-reset bend.
+fn merge_close_corner_colinear_in_place(
+    cur: &mut Vec<Point>,
+    origin: Point,
+    zone_r: f32,
+    colinear_deg_tol: f32,
+) {
+    if cur.len() <= 3 {
+        return;
+    }
+    let zone_r_sq = zone_r * zone_r;
+    let min_cos = colinear_deg_tol.to_radians().cos();
+    let mut changed = true;
+    while changed && cur.len() > 3 {
+        changed = false;
+        let n = cur.len();
+        for i in 0..n {
+            if dist_sq(cur[i], origin) > zone_r_sq {
+                continue;
+            }
+            let prev = cur[(i + n - 1) % n];
+            let mid = cur[i];
+            let next = cur[(i + 1) % n];
+            let v1x = mid.x - prev.x;
+            let v1y = mid.y - prev.y;
+            let v2x = next.x - mid.x;
+            let v2y = next.y - mid.y;
+            let l1_sq = v1x * v1x + v1y * v1y;
+            let l2_sq = v2x * v2x + v2y * v2y;
+            if l1_sq < 16.0 || l2_sq < 16.0 {
+                cur.remove(i);
+                changed = true;
+                break;
+            }
+            let cos_a = (v1x * v2x + v1y * v2y) / (l1_sq * l2_sq).sqrt();
+            if cos_a >= min_cos {
+                cur.remove(i);
+                changed = true;
+                break;
+            }
+        }
+    }
 }
 
 /// Collapses any edge shorter than `min_edge` in-place by replacing its two endpoints with the
@@ -379,7 +630,10 @@ fn collapse_short_edges_in_place(cur: &mut Vec<Point>, min_edge: f32) {
             let i_b = (shortest_i + 1) % n;
             let i_next = (shortest_i + 2) % n;
 
-            let mid = Point::new((cur[i_a].x + cur[i_b].x) * 0.5, (cur[i_a].y + cur[i_b].y) * 0.5);
+            let mid = Point::new(
+                (cur[i_a].x + cur[i_b].x) * 0.5,
+                (cur[i_a].y + cur[i_b].y) * 0.5,
+            );
             let snapped = line_intersection(cur[i_prev], cur[i_a], cur[i_b], cur[i_next])
                 .filter(|&p| dist_sq(p, mid) <= max_snap_sq)
                 .unwrap_or(mid);
@@ -391,32 +645,35 @@ fn collapse_short_edges_in_place(cur: &mut Vec<Point>, min_edge: f32) {
     }
 }
 
-/// Checks whether a 4-vertex polygon is actually a triangle with one corner-wobble/bug-spot
-/// edge (e.g., shortest edge < 24% of perimeter OR one angle near 180°, AND collapsing to 3
-/// vertices fits the stroke cleanly!).
-fn try_collapse_quad_to_triangle(
+/// Checks whether a 4-vertex polygon is actually a triangle with a close-corner hand-reset stub
+/// (or tiny micro-edge < 10% of perimeter). Never collapses real trapezoids/parallelograms!
+fn try_collapse_close_corner_quad_to_triangle(
     raw: &[Point],
     quad: &[Point],
     diag: f32,
     dist_scratch: &mut Vec<f32>,
 ) -> Option<Vec<Point>> {
-    if quad.len() != 4 {
+    if quad.len() != 4 || raw.is_empty() {
         return None;
     }
+    let origin = raw[0];
+    let close_zone_sq = ((diag * 0.24).max(22.0)).powi(2);
     let perim = closed_perimeter(quad).max(1.0);
-    let right_angles = count_near_right_angles(quad, 24.0);
-    let max_snap_sq = (diag * 0.28) * (diag * 0.28);
-    let max_err = (diag * 0.095).max(7.0);
+    let right_angles = count_near_right_angles(quad, 16.0);
+    let max_snap_sq = (diag * 0.24) * (diag * 0.24);
+    let max_err = (diag * 0.08).max(6.0);
     let mut best_tri: Option<(f32, [Point; 3])> = None;
 
     for i in 0..4 {
         let a = quad[i];
         let b = quad[(i + 1) % 4];
         let edge_len = a.dist(b);
-        if right_angles >= 3 && edge_len >= perim * 0.14 {
+        let at_close = dist_sq(a, origin) <= close_zone_sq || dist_sq(b, origin) <= close_zone_sq;
+        let allowed_frac = if at_close { 0.22 } else { 0.09 };
+        if right_angles >= 3 && edge_len >= perim * 0.12 {
             continue;
         }
-        if edge_len > perim * 0.24 {
+        if edge_len > perim * allowed_frac {
             continue;
         }
         let prev = quad[(i + 3) % 4];
@@ -471,6 +728,265 @@ fn closed_perimeter(poly: &[Point]) -> f32 {
         sum += poly[i].dist(poly[(i + 1) % poly.len()]);
     }
     sum
+}
+
+fn open_perimeter(poly: &[Point]) -> f32 {
+    poly.windows(2).map(|w| w[0].dist(w[1])).sum()
+}
+
+/// Returns true iff every edge of `poly` is within `deg_tol` degrees of horizontal (0°/180°)
+/// or vertical (±90°). Prevents rotated rectangles and parallelograms from snapping to 0°!
+fn all_edges_axis_aligned(poly: &[Point], deg_tol: f32) -> bool {
+    let n = poly.len();
+    if n < 2 {
+        return false;
+    }
+    let max_sin = deg_tol.to_radians().sin();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let dx = (b.x - a.x).abs();
+        let dy = (b.y - a.y).abs();
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-4 {
+            return false;
+        }
+        let min_comp = dx.min(dy);
+        if min_comp / len > max_sin {
+            return false;
+        }
+    }
+    true
+}
+
+/// Uniformly resamples an open or closed polyline into `n` equidistant arc-length samples.
+fn resample_polyline_uniform(pts: &[Point], n: usize, closed: bool) -> Vec<Point> {
+    if pts.len() < 2 || n < 4 {
+        return pts.to_vec();
+    }
+    let seg_count = if closed { pts.len() } else { pts.len() - 1 };
+    let mut cum = Vec::with_capacity(seg_count + 1);
+    cum.push(0.0_f32);
+    let mut total = 0.0_f32;
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        total += a.dist(b);
+        cum.push(total);
+    }
+    if total < 1e-3 {
+        return vec![pts[0]; n];
+    }
+    let mut out = Vec::with_capacity(n);
+    let denom = if closed { n as f32 } else { (n - 1) as f32 };
+    let mut seg = 0usize;
+    for k in 0..n {
+        let target = (k as f32 / denom) * total;
+        while seg + 1 < seg_count && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let s0 = cum[seg];
+        let s1 = cum[seg + 1];
+        let t = if s1 > s0 + 1e-5 {
+            ((target - s0) / (s1 - s0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = pts[seg];
+        let b = pts[(seg + 1) % pts.len()];
+        out.push(Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+    }
+    out
+}
+
+/// Computes robust ellipse center `(cx, cy)`, RMS semi-axes `(rx, ry)`, and `(mean_err, p90_err)`
+/// from uniformly resampled closed-loop points. Far less sensitive to hand bumps/overshoot than bbox!
+fn fit_robust_ellipse(resampled: &[Point], fallback_bbox: Rect) -> (f32, f32, f32, f32, f32, f32) {
+    if resampled.len() < 8 {
+        let cx = fallback_bbox.x + fallback_bbox.w * 0.5;
+        let cy = fallback_bbox.y + fallback_bbox.h * 0.5;
+        return (cx, cy, fallback_bbox.w * 0.5, fallback_bbox.h * 0.5, 1.0, 1.0);
+    }
+    let inv_n = 1.0 / resampled.len() as f32;
+    let mut cx = 0.0_f32;
+    let mut cy = 0.0_f32;
+    for &p in resampled {
+        cx += p.x;
+        cy += p.y;
+    }
+    cx *= inv_n;
+    cy *= inv_n;
+
+    let mut sum_x2 = 0.0_f32;
+    let mut sum_y2 = 0.0_f32;
+    for &p in resampled {
+        let dx = p.x - cx;
+        let dy = p.y - cy;
+        sum_x2 += dx * dx;
+        sum_y2 += dy * dy;
+    }
+    // For a uniform ellipse x = a cos(t), y = b sin(t), E[dx^2] = a^2 / 2, E[dy^2] = b^2 / 2
+    let rx = (2.0 * sum_x2 * inv_n).sqrt().max(1.0);
+    let ry = (2.0 * sum_y2 * inv_n).sqrt().max(1.0);
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+
+    let mut errs = Vec::with_capacity(resampled.len());
+    let mut sum_err = 0.0_f32;
+    for &p in resampled {
+        let nx = (p.x - cx) * inv_rx;
+        let ny = (p.y - cy) * inv_ry;
+        let e = ((nx * nx + ny * ny).sqrt() - 1.0).abs();
+        sum_err += e;
+        errs.push(e);
+    }
+    let mean_err = sum_err * inv_n;
+    let p90_idx = ((errs.len() - 1) as f32 * 0.90).round() as usize;
+    let (_, &mut p90_err, _) = errs.select_nth_unstable_by(p90_idx, |a, b| a.total_cmp(b));
+    (cx, cy, rx, ry, mean_err, p90_err)
+}
+
+#[inline]
+fn turn_angle_deg(prev: Point, mid: Point, next: Point) -> f32 {
+    let v1x = mid.x - prev.x;
+    let v1y = mid.y - prev.y;
+    let v2x = next.x - mid.x;
+    let v2y = next.y - mid.y;
+    let denom = ((v1x * v1x + v1y * v1y).max(1e-8) * (v2x * v2x + v2y * v2y).max(1e-8)).sqrt();
+    let cos_a = ((v1x * v2x + v1y * v2y) / denom).clamp(-1.0, 1.0);
+    cos_a.acos().to_degrees()
+}
+
+/// Evaluates whether each vertex of a closed simplified polygon corresponds to a **genuine sharp
+/// corner** on the uniformly resampled stroke (concentrated turning angle over a short arm vs a
+/// long arm) rather than a smooth curve / circle bend.
+/// Returns `(genuine_corner_count, fraction_of_vertices_that_are_genuine)`.
+fn analyze_closed_corner_sharpness(
+    resampled: &[Point],
+    simp: &[Point],
+    origin: Point,
+    diag: f32,
+) -> (usize, f32) {
+    let n = resampled.len();
+    if n < 16 || simp.len() < 3 {
+        return (0, 0.0);
+    }
+    let d_short = (n / 24).clamp(2, 4); // ~4% of perimeter
+    let d_long = (n / 8).clamp(6, 10); // ~12.5% of perimeter
+    let origin_r_sq = ((diag * 0.14).max(12.0)).powi(2);
+
+    let mut genuine = 0usize;
+    for &v in simp {
+        // Find nearest resampled sample index
+        let mut best_k = 0usize;
+        let mut best_d2 = f32::MAX;
+        for (k, &rp) in resampled.iter().enumerate() {
+            let d2 = dist_sq(rp, v);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_k = k;
+            }
+        }
+        // Check local peak around best_k (+/- 2 samples) for sharpest turn
+        let mut peak_local = 0.0_f32;
+        let mut peak_macro = 0.0_f32;
+        for delta in -2isize..=2isize {
+            let k = ((best_k as isize + delta).rem_euclid(n as isize)) as usize;
+            let p_prev_s = resampled[(k + n - d_short) % n];
+            let p_mid = resampled[k];
+            let p_next_s = resampled[(k + d_short) % n];
+            let p_prev_l = resampled[(k + n - d_long) % n];
+            let p_next_l = resampled[(k + d_long) % n];
+            let a_loc = turn_angle_deg(p_prev_s, p_mid, p_next_s);
+            let a_mac = turn_angle_deg(p_prev_l, p_mid, p_next_l);
+            if a_loc > peak_local {
+                peak_local = a_loc;
+                peak_macro = a_mac;
+            }
+        }
+        let concentration = peak_local / peak_macro.max(1.0);
+        // On a smooth circle, d_short/d_long ≈ 0.33 so concentration ≈ 0.33–0.44.
+        // On a real corner, the bend is concentrated at the vertex so concentration >= 0.56!
+        let near_origin = dist_sq(v, origin) <= origin_r_sq;
+        let is_genuine = if near_origin {
+            // Allow slightly lower concentration at the start/end close seam if the macro turn is steep
+            peak_macro >= 36.0 && peak_local >= 24.0 && concentration >= 0.50
+        } else {
+            peak_macro >= 28.0 && peak_local >= 24.0 && concentration >= 0.56
+        };
+        if is_genuine {
+            genuine += 1;
+        }
+    }
+    (genuine, genuine as f32 / simp.len() as f32)
+}
+
+/// Checks that EVERY interior vertex of an open simplified polyline is a genuine sharp corner on
+/// the uniformly resampled stroke (preventing smooth arcs, C-curves, and S-curves from being
+/// turned into jagged polylines!).
+fn all_open_interior_corners_genuine(resampled: &[Point], open_simp: &[Point]) -> bool {
+    let n = resampled.len();
+    if n < 16 || open_simp.len() < 3 {
+        return false;
+    }
+    let d_short = (n / 24).clamp(2, 4);
+    let d_long = (n / 8).clamp(6, 10);
+
+    for &v in &open_simp[1..open_simp.len() - 1] {
+        let mut best_k = 0usize;
+        let mut best_d2 = f32::MAX;
+        for (k, &rp) in resampled.iter().enumerate() {
+            let d2 = dist_sq(rp, v);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_k = k;
+            }
+        }
+        let mut peak_local = 0.0_f32;
+        let mut peak_macro = 0.0_f32;
+        for delta in -2isize..=2isize {
+            let k = (best_k as isize + delta).clamp(d_short as isize, (n - 1 - d_short) as isize)
+                as usize;
+            let dl = d_long.min(k).min(n - 1 - k).max(d_short + 1);
+            let a_loc = turn_angle_deg(resampled[k - d_short], resampled[k], resampled[k + d_short]);
+            let a_mac = turn_angle_deg(resampled[k - dl], resampled[k], resampled[k + dl]);
+            if a_loc > peak_local {
+                peak_local = a_loc;
+                peak_macro = a_mac;
+            }
+        }
+        let concentration = peak_local / peak_macro.max(1.0);
+        if !(peak_macro >= 28.0 && peak_local >= 24.0 && concentration >= 0.56) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies an open polyline has genuine sharp corners (rather than a smooth curved wave/arc).
+fn has_distinct_corners(poly: &[Point], min_turn_deg: f32) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let max_cos = min_turn_deg.to_radians().cos();
+    let mut sum_turn = 0.0_f32;
+    let mut count = 0usize;
+    let mut has_sharp = false;
+    for i in 1..poly.len() - 1 {
+        let v1x = poly[i].x - poly[i - 1].x;
+        let v1y = poly[i].y - poly[i - 1].y;
+        let v2x = poly[i + 1].x - poly[i].x;
+        let v2y = poly[i + 1].y - poly[i].y;
+        let denom =
+            ((v1x * v1x + v1y * v1y).max(1e-8) * (v2x * v2x + v2y * v2y).max(1e-8)).sqrt();
+        let cos_a = ((v1x * v2x + v1y * v2y) / denom).clamp(-1.0, 1.0);
+        if cos_a <= max_cos {
+            has_sharp = true;
+        }
+        sum_turn += cos_a.acos().to_degrees();
+        count += 1;
+    }
+    has_sharp && count > 0 && (sum_turn / count as f32) >= min_turn_deg
 }
 
 /// Applies light thinning + 2 passes of Chaikin corner-cutting smoothing while preserving pressure & tilt.
@@ -555,13 +1071,18 @@ pub fn smooth_stroke(stroke: &Stroke) -> Stroke {
     }
 }
 
-fn snap_line_angle(a: Point, b: Point, deg_tol: f32) -> (Point, Point) {
+fn snap_line_angle(a: Point, b: Point, axis_deg_tol: f32, diag_deg_tol: f32) -> (Point, Point) {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let len = (dx * dx + dy * dy).sqrt();
     let angle_deg = dy.atan2(dx).to_degrees();
     for step in (-180..=180).step_by(45) {
-        if (angle_deg - step as f32).abs() <= deg_tol {
+        let tol = if step % 90 == 0 {
+            axis_deg_tol
+        } else {
+            diag_deg_tol
+        };
+        if (angle_deg - step as f32).abs() <= tol {
             let rad = (step as f32).to_radians();
             return (a, Point::new(a.x + len * rad.cos(), a.y + len * rad.sin()));
         }
@@ -607,6 +1128,51 @@ fn point_to_segment_dist_sq(p: Point, a: Point, b: Point) -> f32 {
     let px = p.x - (a.x + t * dx);
     let py = p.y - (a.y + t * dy);
     px * px + py * py
+}
+
+/// Iterative stack-based Ramer-Douglas-Peucker simplification over an open polyline.
+fn rdp_simplify_open(pts: &[Point], eps: f32) -> Vec<Point> {
+    let n = pts.len();
+    if n <= 2 {
+        return pts.to_vec();
+    }
+    let eps_sq = eps * eps;
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(32);
+    stack.push((0, n - 1));
+
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let first = pts[start];
+        let last = pts[end];
+        let mut max_d_sq = 0.0_f32;
+        let mut idx = start;
+        for (i, &p) in pts.iter().enumerate().take(end).skip(start + 1) {
+            let d_sq = point_to_segment_dist_sq(p, first, last);
+            if d_sq > max_d_sq {
+                max_d_sq = d_sq;
+                idx = i;
+            }
+        }
+        if max_d_sq > eps_sq {
+            keep[idx] = true;
+            stack.push((idx, end));
+            stack.push((start, idx));
+        }
+    }
+
+    let mut out = Vec::with_capacity(16);
+    for (i, &k) in keep.iter().enumerate() {
+        if k {
+            out.push(pts[i]);
+        }
+    }
+    out
 }
 
 /// Iterative stack-based Ramer-Douglas-Peucker simplification over a virtually closed loop,
@@ -706,8 +1272,7 @@ fn merge_colinear_cycle_in_place(cur: &mut Vec<Point>, colinear_deg_tol: f32) {
     }
 }
 
-/// Computes the `q`-th percentile distance from stroke points to the polygon outline
-/// using squared distances, O(N) `select_nth_unstable_by`, and a single final `sqrt()`.
+/// Computes the `q`-th percentile distance from stroke points to a closed polygon outline.
 fn percentile_dist_to_polygon(
     pts: &[Point],
     poly: &[Point],
@@ -734,6 +1299,30 @@ fn percentile_dist_to_polygon(
     nth.sqrt()
 }
 
+/// Computes the `q`-th percentile distance from stroke points to an OPEN polyline (`n - 1` edges).
+fn percentile_dist_to_open_polyline(
+    pts: &[Point],
+    poly: &[Point],
+    q: f32,
+    dists_sq: &mut Vec<f32>,
+) -> f32 {
+    if poly.len() < 2 || pts.is_empty() {
+        return f32::MAX;
+    }
+    dists_sq.clear();
+    dists_sq.reserve(pts.len().saturating_sub(dists_sq.capacity()));
+    for &p in pts {
+        let mut best_sq = f32::MAX;
+        for w in poly.windows(2) {
+            best_sq = best_sq.min(point_to_segment_dist_sq(p, w[0], w[1]));
+        }
+        dists_sq.push(best_sq);
+    }
+    let idx = ((dists_sq.len() - 1) as f32 * q.clamp(0.5, 1.0)).round() as usize;
+    let (_, nth, _) = dists_sq.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+    nth.sqrt()
+}
+
 fn count_near_right_angles(poly: &[Point], deg_tol: f32) -> usize {
     let n = poly.len();
     let max_abs_cos = (90.0 - deg_tol).to_radians().cos();
@@ -746,7 +1335,8 @@ fn count_near_right_angles(poly: &[Point], deg_tol: f32) -> usize {
         let v1y = prev.y - mid.y;
         let v2x = next.x - mid.x;
         let v2y = next.y - mid.y;
-        let denom = ((v1x * v1x + v1y * v1y).max(1e-8) * (v2x * v2x + v2y * v2y).max(1e-8)).sqrt();
+        let denom =
+            ((v1x * v1x + v1y * v1y).max(1e-8) * (v2x * v2x + v2y * v2y).max(1e-8)).sqrt();
         let cos_a = ((v1x * v2x + v1y * v2y) / denom).clamp(-1.0, 1.0);
         if cos_a.abs() <= max_abs_cos {
             count += 1;
@@ -774,6 +1364,25 @@ mod tests {
         }
     }
 
+    fn sample_polyline(verts: &[Point], closed: bool, steps_per_edge: usize) -> Vec<Point> {
+        let mut pts = Vec::new();
+        let edges = if closed { verts.len() } else { verts.len() - 1 };
+        for e in 0..edges {
+            let a = verts[e];
+            let b = verts[(e + 1) % verts.len()];
+            for k in 0..steps_per_edge {
+                let t = k as f32 / steps_per_edge as f32;
+                pts.push(Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+            }
+        }
+        if closed {
+            pts.push(verts[0]);
+        } else {
+            pts.push(*verts.last().unwrap());
+        }
+        pts
+    }
+
     #[test]
     fn recognizes_line_triangle_rectangle_and_circle() {
         let line_pts: Vec<Point> = (0..=20)
@@ -791,28 +1400,21 @@ mod tests {
             _ => panic!("expected Line"),
         }
 
-        // Triangle with a nasty corner-hover "bug spot" creating a 4th micro-edge + overshoot!
-        let mut jitter_tri = Vec::new();
-        let v = [
-            Point::new(200.0, 100.0),
-            Point::new(100.0, 250.0),
-            Point::new(118.0, 258.0), // <-- corner-hover bug spot!
-            Point::new(300.0, 250.0),
-        ];
-        for e in 0..v.len() {
-            let a = v[e];
-            let b = v[(e + 1) % v.len()];
-            for k in 0..12 {
-                let t = k as f32 / 12.0;
-                jitter_tri.push(Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
-            }
-        }
-        // Overshoot slightly past top corner on pen lift
-        jitter_tri.push(Point::new(200.0, 100.0));
-        jitter_tri.push(Point::new(192.0, 112.0));
+        // Triangle with a close-corner hand-reset double-corner + overshoot!
+        let mut jitter_tri = sample_polyline(
+            &[
+                Point::new(200.0, 100.0),
+                Point::new(100.0, 250.0),
+                Point::new(300.0, 250.0),
+                Point::new(212.0, 114.0), // hand-reset extra corner near close corner!
+            ],
+            true,
+            12,
+        );
+        jitter_tri.push(Point::new(194.0, 110.0));
         match recognize_or_smooth(&make_stroke(jitter_tri), "s2".into()) {
             RecognizedDrawing::Shape { shape, name } => {
-                assert_eq!(name, "Triangle", "wobbly 4-corner bug-spot triangle must snap cleanly to Triangle!");
+                assert_eq!(name, "Triangle");
                 assert!(matches!(
                     shape.kind,
                     ShapeKind::Polygon {
@@ -839,28 +1441,209 @@ mod tests {
             _ => panic!("expected Circle"),
         }
 
-        let mut rect_pts = Vec::new();
-        let rv = [
-            Point::new(100.0, 100.0),
-            Point::new(280.0, 102.0),
-            Point::new(278.0, 190.0),
-            Point::new(101.0, 189.0),
-        ];
-        for e in 0..4 {
-            let a = rv[e];
-            let b = rv[(e + 1) % 4];
-            for k in 0..12 {
-                let t = k as f32 / 12.0;
-                rect_pts.push(Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
-            }
-        }
-        rect_pts.push(rv[0]);
+        let rect_pts = sample_polyline(
+            &[
+                Point::new(100.0, 100.0),
+                Point::new(280.0, 102.0),
+                Point::new(278.0, 190.0),
+                Point::new(101.0, 189.0),
+            ],
+            true,
+            12,
+        );
         match recognize_or_smooth(&make_stroke(rect_pts), "s4".into()) {
             RecognizedDrawing::Shape { shape, name } => {
                 assert_eq!(name, "Rectangle");
                 assert!(matches!(shape.kind, ShapeKind::Rectangle { .. }));
             }
             _ => panic!("expected Rectangle"),
+        }
+    }
+
+    #[test]
+    fn preserves_parallelogram_rotated_square_open_figures_and_ngons() {
+        // 1. Parallelogram (70°/110° angles) must NOT be snapped into an axis-aligned Rectangle!
+        let para_pts = sample_polyline(
+            &[
+                Point::new(140.0, 100.0),
+                Point::new(300.0, 100.0),
+                Point::new(260.0, 210.0),
+                Point::new(100.0, 210.0),
+            ],
+            true,
+            12,
+        );
+        match recognize_or_smooth(&make_stroke(para_pts), "p1".into()) {
+            RecognizedDrawing::Shape { shape, .. } => {
+                assert!(
+                    matches!(
+                        shape.kind,
+                        ShapeKind::Polygon {
+                            ref points,
+                            closed: true,
+                            ..
+                        } if points.len() == 4
+                    ),
+                    "parallelogram must remain a 4-vertex Polygon, got {:?}",
+                    shape.kind
+                );
+            }
+            other => panic!("expected Polygon for parallelogram, got {:?}", other),
+        }
+
+        // 2. Square rotated by 25° (> 10° margin) must NOT be forced straight to 0°!
+        let ang = 25.0_f32.to_radians();
+        let (c, s) = (ang.cos(), ang.sin());
+        let rot = |x: f32, y: f32| Point::new(200.0 + x * c - y * s, 200.0 + x * s + y * c);
+        let rot_sq = sample_polyline(
+            &[
+                rot(-60.0, -60.0),
+                rot(60.0, -60.0),
+                rot(60.0, 60.0),
+                rot(-60.0, 60.0),
+            ],
+            true,
+            12,
+        );
+        match recognize_or_smooth(&make_stroke(rot_sq), "p2".into()) {
+            RecognizedDrawing::Shape { shape, .. } => {
+                assert!(
+                    matches!(
+                        shape.kind,
+                        ShapeKind::Polygon {
+                            ref points,
+                            closed: true,
+                            ..
+                        } if points.len() == 4
+                    ),
+                    "25°-rotated square must remain rotated Polygon, got {:?}",
+                    shape.kind
+                );
+            }
+            other => panic!("expected rotated Polygon, got {:?}", other),
+        }
+
+        // 3. Open Z-shape figure (end far from origin) must stay OPEN (`closed: false`)!
+        let open_z = sample_polyline(
+            &[
+                Point::new(80.0, 100.0),
+                Point::new(220.0, 100.0),
+                Point::new(80.0, 220.0),
+                Point::new(220.0, 220.0),
+            ],
+            false,
+            12,
+        );
+        match recognize_or_smooth(&make_stroke(open_z), "p3".into()) {
+            RecognizedDrawing::Shape { shape, .. } => {
+                assert!(
+                    matches!(
+                        shape.kind,
+                        ShapeKind::Polygon {
+                            ref points,
+                            closed: false,
+                            ..
+                        } if points.len() == 4
+                    ),
+                    "open Z-figure must stay open 4-vertex Polyline, got {:?}",
+                    shape.kind
+                );
+            }
+            other => panic!("expected open Polyline, got {:?}", other),
+        }
+
+        // 4. 8-sided closed L-stair / octagon polygon must be supported (no 6-side cap)!
+        let oct_verts: Vec<Point> = (0..8)
+            .map(|i| {
+                let th = (i as f32 / 8.0) * std::f32::consts::TAU;
+                Point::new(200.0 + 90.0 * th.cos(), 200.0 + 90.0 * th.sin())
+            })
+            .collect();
+        let oct_pts = sample_polyline(&oct_verts, true, 10);
+        // Make octagon sharp by testing an 8-vertex concave cross/stair figure too
+        let stair = sample_polyline(
+            &[
+                Point::new(100.0, 100.0),
+                Point::new(180.0, 100.0),
+                Point::new(180.0, 160.0),
+                Point::new(260.0, 160.0),
+                Point::new(260.0, 240.0),
+                Point::new(180.0, 240.0),
+                Point::new(180.0, 300.0),
+                Point::new(100.0, 300.0),
+            ],
+            true,
+            10,
+        );
+        let _ = oct_pts;
+        match recognize_or_smooth(&make_stroke(stair), "p4".into()) {
+            RecognizedDrawing::Shape { shape, .. } => {
+                assert!(
+                    matches!(
+                        shape.kind,
+                        ShapeKind::Polygon {
+                            ref points,
+                            closed: true,
+                            ..
+                        } if points.len() == 8
+                    ),
+                    "8-vertex closed polygon must be recognized, got {:?}",
+                    shape.kind
+                );
+            }
+            other => panic!("expected 8-vertex closed Polygon, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn recognizes_wobbly_hand_drawn_circles_and_rejects_fake_corners_on_smooth_curves() {
+        // 1. Hand-drawn wobbly / slightly egg-shaped circle with closure kink must STILL be a Circle/Ellipse,
+        //    NOT a 5/6/7-sided polygon!
+        let mut wobbly_circ: Vec<Point> = (0..=60)
+            .map(|i| {
+                let th = (i as f32 / 60.0) * std::f32::consts::TAU;
+                // Add realistic hand-drawn radial wobble (~12% amplitude) + slight egg asymmetry
+                let r = 68.0 + 7.5 * (2.0 * th).sin() + 4.5 * (3.0 * th + 0.5).cos();
+                Point::new(200.0 + r * th.cos(), 200.0 + r * 0.94 * th.sin())
+            })
+            .collect();
+        // Slight closure gap + hook at end
+        wobbly_circ.push(Point::new(266.0, 206.0));
+        match recognize_or_smooth(&make_stroke(wobbly_circ), "c1".into()) {
+            RecognizedDrawing::Shape { shape, name } => {
+                assert!(
+                    matches!(name, "Circle" | "Ellipse"),
+                    "wobbly hand-drawn circle must be Circle/Ellipse, got {} ({:?})",
+                    name,
+                    shape.kind
+                );
+            }
+            other => panic!("expected Circle/Ellipse for wobbly circle, got {:?}", other),
+        }
+
+        // 2. Smooth open C-curve / arc must NOT be snapped into a jagged multi-corner Polyline!
+        let c_arc: Vec<Point> = (0..=40)
+            .map(|i| {
+                let th = -std::f32::consts::FRAC_PI_2
+                    + (i as f32 / 40.0) * std::f32::consts::PI * 1.1;
+                Point::new(200.0 + 90.0 * th.cos(), 200.0 + 90.0 * th.sin())
+            })
+            .collect();
+        match recognize_or_smooth(&make_stroke(c_arc), "c2".into()) {
+            RecognizedDrawing::SmoothedStroke(_) => {}
+            other => panic!("smooth C-arc must stay SmoothedStroke (not fake corners), got {:?}", other),
+        }
+
+        // 3. Smooth S-wave must NOT get fake polygon corners!
+        let s_wave: Vec<Point> = (0..=50)
+            .map(|i| {
+                let t = i as f32 / 50.0;
+                Point::new(80.0 + t * 220.0, 180.0 + 48.0 * (t * std::f32::consts::TAU).sin())
+            })
+            .collect();
+        match recognize_or_smooth(&make_stroke(s_wave), "c3".into()) {
+            RecognizedDrawing::SmoothedStroke(_) => {}
+            other => panic!("smooth S-wave must stay SmoothedStroke (not fake corners), got {:?}", other),
         }
     }
 }

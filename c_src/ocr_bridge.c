@@ -34,25 +34,6 @@ typedef struct {
     int word_count;
 } CovOcrScanOutput;
 
-static CovCvBox *boxa_to_cov(BOXA *boxa, int *out_count) {
-    *out_count = 0;
-    if (!boxa) return NULL;
-    int n = boxaGetCount(boxa);
-    if (n <= 0) return NULL;
-    CovCvBox *arr = (CovCvBox *)calloc((size_t)n, sizeof(CovCvBox));
-    if (!arr) return NULL;
-    for (int i = 0; i < n; i++) {
-        l_int32 x = 0, y = 0, w = 0, h = 0;
-        boxaGetBoxGeometry(boxa, i, &x, &y, &w, &h);
-        arr[i].x = (int)x;
-        arr[i].y = (int)y;
-        arr[i].w = (int)w;
-        arr[i].h = (int)h;
-    }
-    *out_count = n;
-    return arr;
-}
-
 /* Counts fraction of foreground (1) pixels in a rectangular window of a 1-bit PIX
  * using direct 32-bit word popcount (32x faster than pixel-by-pixel pixGetPixel). */
 static float bin_rect_density(PIX *bin, int x0, int y0, int x1, int y1) {
@@ -196,91 +177,166 @@ int cov_ocr_scan_rgba(
         }
     }
 
-    PIX *bin = NULL;
-    if (p80 < 235) {
-        PIX *norm = pixBackgroundNormSimple(gray, NULL, NULL);
-        if (norm) {
-            bin = pixThresholdToBinary(norm, 206);
-            pixDestroy(&norm);
-        }
+    /* Build two clean 1-bit views from 8-bit grayscale:
+     * 1) `bin_text`: illumination-normalized so text, underlines (`___`), and dotted blanks
+     *    inside green/gray/blue shaded boxes stay crisp dark ink on clean white background.
+     * 2) `bin_lines`: union of `bin_text` + thin light-gray rules (with solid tinted boxes
+     *    removed via 11x11 opening so shaded boxes never turn into solid black blobs). */
+    PIX *norm = pixBackgroundNormSimple(gray, NULL, NULL);
+    PIX *bin_text = NULL;
+    if (norm) {
+        bin_text = pixThresholdToBinary(norm, 174);
+        pixDestroy(&norm);
     }
-    if (!bin) {
-        bin = pixThresholdToBinary(gray, 222);
+    if (!bin_text) {
+        bin_text = pixThresholdToBinary(gray, p80 < 235 ? 196 : 206);
+    }
+
+    PIX *bin_light = NULL;
+    if (p80 >= 235) {
+        bin_light = pixThresholdToBinary(gray, 224);
+        if (bin_light) {
+            /* Strip solid filled tinted/shaded rectangles (>= 11x11px) while preserving thin
+             * 1..4px light-gray Karopapier grid lines and faint form borders! */
+            PIX *solid = pixOpenBrickDwa(NULL, bin_light, 11, 11);
+            if (!solid) solid = pixOpenBrick(NULL, bin_light, 11, 11);
+            if (solid) {
+                PIX *solid_dil = pixDilateBrickDwa(NULL, solid, 5, 5);
+                pixSubtract(bin_light, bin_light, solid_dil ? solid_dil : solid);
+                if (solid_dil) pixDestroy(&solid_dil);
+                pixDestroy(&solid);
+            }
+        }
     }
     /* Free 8-bit grayscale buffer immediately after binarization to lower peak RSS. */
     pixDestroy(&gray);
-    if (!bin) {
+    if (!bin_text) {
+        if (bin_light) pixDestroy(&bin_light);
+        return 0;
+    }
+
+    PIX *bin_lines = bin_light ? pixOr(NULL, bin_text, bin_light) : pixClone(bin_text);
+    if (bin_light) pixDestroy(&bin_light);
+    if (!bin_lines) {
+        pixDestroy(&bin_text);
         return 0;
     }
 
     /* Scale morphological kernels by DPI (tuned around 200 DPI baseline) */
     float scale = dpi > 10.0f ? (dpi / 200.0f) : 1.0f;
-    int h_len = (int)(44.0f * scale);
-    if (h_len < 15) h_len = 15;
-    int v_len = (int)(32.0f * scale);
+    int h_len = (int)(32.0f * scale);
+    if (h_len < 14) h_len = 14;
+    int v_len = (int)(30.0f * scale);
     if (v_len < 12) v_len = 12;
 
     /* 1. Solid horizontal & vertical lines with mild 1px skew tolerance using
      * composite DWA morphology (O(sqrt(N)) word ops instead of O(N) rasterops). */
-    PIX *bin_h_tol = pixDilateBrickDwa(NULL, bin, 1, 2);
-    PIX *hlines = pixOpenCompBrickDwa(NULL, bin_h_tol ? bin_h_tol : bin, h_len, 1);
+    PIX *bin_h_tol = pixDilateBrickDwa(NULL, bin_lines, 1, 2);
+    PIX *hlines = pixOpenCompBrickDwa(NULL, bin_h_tol ? bin_h_tol : bin_lines, h_len, 1);
     if (!hlines) {
-        hlines = pixOpenCompBrick(NULL, bin_h_tol ? bin_h_tol : bin, h_len, 1);
+        hlines = pixOpenCompBrick(NULL, bin_h_tol ? bin_h_tol : bin_lines, h_len, 1);
     }
     if (bin_h_tol) pixDestroy(&bin_h_tol);
 
-    PIX *bin_v_tol = pixDilateBrickDwa(NULL, bin, 2, 1);
-    PIX *vlines = pixOpenCompBrickDwa(NULL, bin_v_tol ? bin_v_tol : bin, 1, v_len);
+    PIX *bin_v_tol = pixDilateBrickDwa(NULL, bin_lines, 2, 1);
+    PIX *vlines = pixOpenCompBrickDwa(NULL, bin_v_tol ? bin_v_tol : bin_lines, 1, v_len);
     if (!vlines) {
-        vlines = pixOpenCompBrick(NULL, bin_v_tol ? bin_v_tol : bin, 1, v_len);
+        vlines = pixOpenCompBrick(NULL, bin_v_tol ? bin_v_tol : bin_lines, 1, v_len);
     }
     if (bin_v_tol) pixDestroy(&bin_v_tol);
 
-    BOXA *hbox = pixConnCompBB(hlines, 8);
-    BOXA *vbox = pixConnCompBB(vlines, 8);
-    out->h_lines = boxa_to_cov(hbox, &out->h_line_count);
-    out->v_lines = boxa_to_cov(vbox, &out->v_line_count);
-    boxaDestroy(&hbox);
-    boxaDestroy(&vbox);
+    int max_line_thick = (int)(9.0f * scale);
+    if (max_line_thick < 5) max_line_thick = 5;
 
-    /* 2. Dotted / dashed horizontal lines:
-     * Close small horizontal gaps, open to keep long thin runs, then subtract solid lines in-place. */
-    int dot_gap = (int)(16.0f * scale);
-    if (dot_gap < 6) dot_gap = 6;
-    PIX *h_closed = pixCloseCompBrickDwa(NULL, bin, dot_gap, 1);
-    if (!h_closed) {
-        h_closed = pixCloseCompBrick(NULL, bin, dot_gap, 1);
-    }
-    PIX *h_all = h_closed ? pixOpenCompBrickDwa(NULL, h_closed, h_len, 1) : NULL;
-    if (h_closed && !h_all) {
-        h_all = pixOpenCompBrick(NULL, h_closed, h_len, 1);
-    }
-    if (h_closed) pixDestroy(&h_closed);
-    if (h_all) {
-        if (hlines) {
-            pixSubtract(h_all, h_all, hlines);
+    BOXA *hbox = pixConnCompBB(hlines, 8);
+    if (hbox) {
+        int nh = boxaGetCount(hbox);
+        CovCvBox *harr = NULL;
+        int kept = 0, cap = 0;
+        for (int i = 0; i < nh; i++) {
+            l_int32 x = 0, y = 0, w = 0, h = 0;
+            boxaGetBoxGeometry(hbox, i, &x, &y, &w, &h);
+            if (h <= max_line_thick && w >= h_len) {
+                push_cov_box(&harr, &kept, &cap, (int)x, (int)y, (int)w, (int)h);
+            }
         }
-        /* Filter out tall blobs (text merged horizontally) by keeping thin components only */
-        BOXA *dbox_raw = pixConnCompBB(h_all, 8);
-        if (dbox_raw) {
-            int nd = boxaGetCount(dbox_raw);
-            CovCvBox *darr = NULL;
-            int kept = 0;
-            int cap = 0;
-            int max_thick = (int)(9.0f * scale);
-            if (max_thick < 4) max_thick = 4;
-            for (int i = 0; i < nd; i++) {
+        out->h_lines = harr;
+        out->h_line_count = kept;
+        boxaDestroy(&hbox);
+    }
+
+    BOXA *vbox = pixConnCompBB(vlines, 8);
+    if (vbox) {
+        int nv = boxaGetCount(vbox);
+        CovCvBox *varr = NULL;
+        int kept = 0, cap = 0;
+        for (int i = 0; i < nv; i++) {
+            l_int32 x = 0, y = 0, w = 0, h = 0;
+            boxaGetBoxGeometry(vbox, i, &x, &y, &w, &h);
+            if (w <= max_line_thick && h >= v_len) {
+                push_cov_box(&varr, &kept, &cap, (int)x, (int)y, (int)w, (int)h);
+            }
+        }
+        out->v_lines = varr;
+        out->v_line_count = kept;
+        boxaDestroy(&vbox);
+    }
+
+    /* 2. Dotted / spaced-dot horizontal lines (including inside shaded boxes!):
+     * Filter to dot-sized components first so normal text letters NEVER merge into fake
+     * dotted lines, then close horizontally across spaced dots (` . . . . . . `). */
+    int max_dot = (int)(7.0f * scale);
+    if (max_dot < 4) max_dot = 4;
+    int dot_gap = (int)(22.0f * scale);
+    if (dot_gap < 8) dot_gap = 8;
+    int dot_min_len = (int)(34.0f * scale);
+    if (dot_min_len < 16) dot_min_len = 16;
+
+    BOXA *cc_text = pixConnCompBB(bin_text, 8);
+    if (cc_text) {
+        PIX *dots_only = pixCreate(width, height, 1);
+        if (dots_only) {
+            int nt = boxaGetCount(cc_text);
+            int dot_cnt = 0;
+            for (int i = 0; i < nt; i++) {
                 l_int32 x = 0, y = 0, w = 0, h = 0;
-                boxaGetBoxGeometry(dbox_raw, i, &x, &y, &w, &h);
-                if (h <= max_thick && w >= h_len) {
-                    push_cov_box(&darr, &kept, &cap, (int)x, (int)y, (int)w, (int)h);
+                boxaGetBoxGeometry(cc_text, i, &x, &y, &w, &h);
+                if (w >= 1 && w <= max_dot && h >= 1 && h <= max_dot) {
+                    pixRasterop(dots_only, x, y, w, h, PIX_SET, NULL, 0, 0);
+                    dot_cnt++;
                 }
             }
-            out->dotted_lines = darr;
-            out->dotted_line_count = kept;
-            boxaDestroy(&dbox_raw);
+            if (dot_cnt >= 4) {
+                PIX *d_closed = pixCloseCompBrickDwa(NULL, dots_only, dot_gap, 2);
+                if (!d_closed) d_closed = pixCloseCompBrick(NULL, dots_only, dot_gap, 2);
+                PIX *d_open = d_closed ? pixOpenCompBrickDwa(NULL, d_closed, dot_min_len, 1) : NULL;
+                if (d_closed && !d_open) d_open = pixOpenCompBrick(NULL, d_closed, dot_min_len, 1);
+                if (d_closed) pixDestroy(&d_closed);
+                if (d_open) {
+                    if (hlines) pixSubtract(d_open, d_open, hlines);
+                    BOXA *dbox_raw = pixConnCompBB(d_open, 8);
+                    if (dbox_raw) {
+                        int nd = boxaGetCount(dbox_raw);
+                        CovCvBox *darr = NULL;
+                        int kept = 0, cap = 0;
+                        int max_thick = max_dot + 3;
+                        for (int i = 0; i < nd; i++) {
+                            l_int32 x = 0, y = 0, w = 0, h = 0;
+                            boxaGetBoxGeometry(dbox_raw, i, &x, &y, &w, &h);
+                            if (h <= max_thick && w >= dot_min_len) {
+                                push_cov_box(&darr, &kept, &cap, (int)x, (int)y, (int)w, (int)h);
+                            }
+                        }
+                        out->dotted_lines = darr;
+                        out->dotted_line_count = kept;
+                        boxaDestroy(&dbox_raw);
+                    }
+                    pixDestroy(&d_open);
+                }
+            }
+            pixDestroy(&dots_only);
         }
-        pixDestroy(&h_all);
+        boxaDestroy(&cc_text);
     }
 
     /* 3. Small square checkbox candidates (~9.5..24pt -> ~26..66px at 200 DPI)
@@ -289,7 +345,7 @@ int cov_ocr_scan_rgba(
     int min_cb = (int)(26.0f * scale);
     if (min_cb < 14) min_cb = 14;
     int max_cb = (int)(66.0f * scale);
-    BOXA *cc_all = pixConnCompBB(bin, 8);
+    BOXA *cc_all = pixConnCompBB(bin_lines, 8);
     if (cc_all) {
         int nc = boxaGetCount(cc_all);
         CovCvBox *cbs = NULL;
@@ -303,15 +359,15 @@ int cov_ocr_scan_rgba(
                 if (ratio >= 0.82f && ratio <= 1.22f) {
                     int pad = w / 4;
                     if (pad < 4) pad = 4;
-                    float interior = bin_rect_density(bin, x + pad, y + pad, x + w - pad, y + h - pad);
+                    float interior = bin_rect_density(bin_lines, x + pad, y + pad, x + w - pad, y + h - pad);
                     if (interior < 0.14f) {
                         int band = (int)(3.0f * scale);
                         if (band < 2) band = 2;
                         if (band > pad) band = pad;
-                        float top_d = bin_rect_density(bin, x + 1, y, x + w - 1, y + band);
-                        float bot_d = bin_rect_density(bin, x + 1, y + h - band, x + w - 1, y + h);
-                        float lft_d = bin_rect_density(bin, x, y + 1, x + band, y + h - 1);
-                        float rgt_d = bin_rect_density(bin, x + w - band, y + 1, x + w, y + h - 1);
+                        float top_d = bin_rect_density(bin_lines, x + 1, y, x + w - 1, y + band);
+                        float bot_d = bin_rect_density(bin_lines, x + 1, y + h - band, x + w - 1, y + h);
+                        float lft_d = bin_rect_density(bin_lines, x, y + 1, x + band, y + h - 1);
+                        float rgt_d = bin_rect_density(bin_lines, x + w - band, y + 1, x + w, y + h - 1);
                         if (top_d >= 0.55f && bot_d >= 0.55f && lft_d >= 0.55f && rgt_d >= 0.55f) {
                             push_cov_box(&cbs, &kept, &cap, (int)x, (int)y, (int)w, (int)h);
                         }
@@ -324,34 +380,36 @@ int cov_ocr_scan_rgba(
         boxaDestroy(&cc_all);
     }
 
+    pixDestroy(&bin_lines);
+
     /* 4. Skip line subtraction & OCR completely when run_tesseract == 0.
-     * When run_tesseract != 0, subtract lines in-place and pass 1-bit clean_bin directly
-     * to TessBaseAPISetImage2 (skips 8x pixConvert1To8 RAM bloat + Otsu re-binarization). */
+     * When run_tesseract != 0, subtract ONLY thin lines from background-normalized `bin_text`
+     * and pass 1-bit `bin_text` directly to TessBaseAPISetImage2! */
     if (run_tesseract) {
         if (hlines && vlines) {
             pixOr(hlines, hlines, vlines);
             pixDestroy(&vlines);
-            pixSubtract(bin, bin, hlines);
+            pixSubtract(bin_text, bin_text, hlines);
             pixDestroy(&hlines);
         } else if (hlines) {
-            pixSubtract(bin, bin, hlines);
+            pixSubtract(bin_text, bin_text, hlines);
             pixDestroy(&hlines);
         } else if (vlines) {
-            pixSubtract(bin, bin, vlines);
+            pixSubtract(bin_text, bin_text, vlines);
             pixDestroy(&vlines);
         }
 
         TessBaseAPI *api = TessBaseAPICreate();
         if (api) {
             const char *use_lang = (lang && lang[0]) ? lang : "eng";
-            /* bin is already normalized to dark ink (1) on white background (0), so skip
+            /* bin_text is already normalized to dark ink (1) on white background (0), so skip
              * Tesseract's costly second inverted-image LSTM pass on noisy lines. */
             char *scan_vars[1] = { (char *)"tessedit_do_invert" };
             char *scan_vals[1] = { (char *)"0" };
             if (TessBaseAPIInit4(
                     api, tessdata_dir, use_lang, OEM_DEFAULT, NULL, 0, scan_vars, scan_vals, 1, 0
                 ) == 0) {
-                TessBaseAPISetImage2(api, bin);
+                TessBaseAPISetImage2(api, bin_text);
                 TessBaseAPISetSourceResolution(api, (int)(dpi > 10.0f ? dpi : 200.0f));
                 if (TessBaseAPIRecognize(api, NULL) == 0) {
                     TessResultIterator *ri = TessBaseAPIGetIterator(api);
@@ -397,11 +455,11 @@ int cov_ocr_scan_rgba(
             }
             TessBaseAPIDelete(api);
         }
-        pixDestroy(&bin);
+        pixDestroy(&bin_text);
     } else {
         if (hlines) pixDestroy(&hlines);
         if (vlines) pixDestroy(&vlines);
-        pixDestroy(&bin);
+        pixDestroy(&bin_text);
     }
     return 1;
 }

@@ -3,22 +3,27 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use covalence::app::AppConfig;
+use covalence::app::{AppConfig, SessionState};
 use covalence::engine::{HybridOcrBackend, OcrBackend, PdfEngine};
-use covalence::mcp::{default_socket_path, run_stdio_server, McpTransportMode};
+use covalence::mcp::{
+    default_socket_path, run_stdio_server, try_forward_open_tabs, McpTransportMode,
+};
 use covalence::model::{McpPolicy, PageKind};
-use covalence::storage::{export_shareable_pdf_with_options, save_sidecar};
-use covalence::wayland::{open_document, run_gui};
+use covalence::storage::{
+    export_shareable_pdf_full, parse_export_page_range, save_sidecar, ExportOptions,
+};
+use covalence::wayland::{open_document, run_gui_with_session};
 
 fn print_usage() {
     eprintln!(
         "covalence {} — minimal-dependency native Wayland PDF editor\n\
          \n\
          USAGE:\n\
-           covalence <document.pdf>                       Open PDF in native Wayland GUI\n\
+           covalence [--new-window] [--restore] <doc1.pdf> [doc2.pdf ...]\n\
+                                                          Open PDF(s) as tabs (routes to live instance by default)\n\
            covalence --mcp [document.pdf] [--allow-mcp]   Run local-only MCP server on stdio\n\
            covalence --scan <document.pdf>                Run hybrid OCR/CV scan & cache sidecar\n\
-           covalence --export <document.pdf> [-o out.pdf] [--force]\n\
+           covalence --export <document.pdf> [--pages 1-5,8] [--clean] [-o out.pdf] [--force]\n\
                                                           Bake shareable PDF from backup + sidecar\n\
            covalence --help | --version\n",
         env!("CARGO_PKG_VERSION")
@@ -27,21 +32,28 @@ fn print_usage() {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    let config = AppConfig::load_default();
+
+    if args.is_empty() {
+        if config.restore_session && SessionState::load_default().is_some() {
+            if let Err(e) = run_gui_with_session(&[], config, true) {
+                eprintln!("covalence error: {e}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
         print_usage();
-        return if args.is_empty() {
-            ExitCode::from(2)
-        } else {
-            ExitCode::SUCCESS
-        };
+        return ExitCode::from(2);
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return ExitCode::SUCCESS;
     }
 
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("covalence {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-
-    let config = AppConfig::load_default();
 
     // Local-only MCP server over stdio
     if args[0] == "--mcp" {
@@ -154,12 +166,16 @@ fn main() -> ExitCode {
     // Headless shareable PDF export
     if args[0] == "--export" {
         let Some(path) = args.get(1) else {
-            eprintln!("usage: covalence --export <document.pdf> [-o out.pdf] [--force]");
+            eprintln!(
+                "usage: covalence --export <document.pdf> [--pages 1-5,8] [--clean] [-o out.pdf] [--force]"
+            );
             return ExitCode::from(2);
         };
         let pdf_path = PathBuf::from(path);
         let mut out_path = pdf_path.clone();
         let mut force = false;
+        let mut clean_copy = false;
+        let mut pages_spec: Option<String> = None;
         let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
@@ -167,6 +183,11 @@ fn main() -> ExitCode {
                     out_path = PathBuf::from(&args[i + 1]);
                     i += 1;
                 }
+                "--pages" | "-p" if i + 1 < args.len() => {
+                    pages_spec = Some(args[i + 1].clone());
+                    i += 1;
+                }
+                "--clean" => clean_copy = true,
                 "--force" => force = true,
                 _ => {}
             }
@@ -180,15 +201,29 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        match export_shareable_pdf_with_options(
-            &mut doc,
-            &out_path,
-            force,
-            config.pressure_gamma,
-            config.min_font_size_pt,
-        ) {
+        let page_range = match pages_spec {
+            Some(ref spec) => match parse_export_page_range(spec, doc.page_count()) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("invalid --pages '{spec}': {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
+        let opts = ExportOptions {
+            force_overwrite: force,
+            pressure_gamma: config.pressure_gamma,
+            min_font_size_pt: config.min_font_size_pt,
+            page_range,
+            clean_copy,
+            ..ExportOptions::default()
+        };
+        match export_shareable_pdf_full(&mut doc, &out_path, &opts, None) {
             Ok(_) => {
-                let _ = save_sidecar(&doc, true);
+                if !clean_copy && opts.page_range.is_none() {
+                    let _ = save_sidecar(&doc, true);
+                }
                 println!("Exported shareable PDF to {}", out_path.display());
                 return ExitCode::SUCCESS;
             }
@@ -199,9 +234,30 @@ fn main() -> ExitCode {
         }
     }
 
-    // Default: open Wayland GUI
-    let pdf_path = PathBuf::from(&args[0]);
-    if let Err(e) = run_gui(&pdf_path, config) {
+    // Default: open Wayland GUI (routing to running instance as tabs unless --new-window!)
+    let mut new_window = false;
+    let mut force_restore = false;
+    let mut pdf_paths: Vec<PathBuf> = Vec::new();
+    for a in &args {
+        match a.as_str() {
+            "--new-window" | "-n" => new_window = true,
+            "--restore" | "--session" => force_restore = true,
+            other if !other.starts_with('-') => pdf_paths.push(PathBuf::from(other)),
+            other => {
+                eprintln!("unknown option: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if !new_window && !pdf_paths.is_empty() && try_forward_open_tabs(&default_socket_path(), &pdf_paths)
+    {
+        return ExitCode::SUCCESS;
+    }
+    if pdf_paths.is_empty() && !force_restore && !config.restore_session {
+        print_usage();
+        return ExitCode::from(2);
+    }
+    if let Err(e) = run_gui_with_session(&pdf_paths, config, force_restore) {
         eprintln!("covalence error: {e}");
         return ExitCode::FAILURE;
     }

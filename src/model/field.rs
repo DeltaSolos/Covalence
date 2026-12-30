@@ -405,6 +405,17 @@ impl FillableField {
             || self.font_hint.as_ref().is_some_and(FontHint::has_rich_style)
     }
 
+    /// Returns `true` when this field should render math expressions in the bundled handwritten
+    /// font (`Excalifont` + handwritten-style math layout) instead of formal LaTeX serif.
+    pub fn is_handwritten_math_style(&self) -> bool {
+        self.font_hint
+            .as_ref()
+            .and_then(|h| h.custom_family.as_deref())
+            .is_some_and(|fam| {
+                fam.eq_ignore_ascii_case("Excalifont") || fam.eq_ignore_ascii_case("Handwritten")
+            })
+    }
+
     /// Zero-allocation borrowed resolution of effective character formatting at `char_idx`,
     /// layering `style_spans` over `font_hint`.
     #[inline]
@@ -764,29 +775,51 @@ impl FillableField {
     }
 }
 
-/// Returns `(move_tab, delete_btn, resize_corner)` in PDF page coordinates for a focused
+/// Returns `(move_tab, delete_btn, resize_tl, resize_br)` in PDF page coordinates for a focused
 /// non-Checkbox text field so pointer hit-testing and tiny-skia rendering match 1:1.
-pub fn field_control_rects(field_rect: Rect, zoom: f32) -> (Rect, Rect, Rect) {
+/// - `move_tab`: centered at the top middle of the text box
+/// - `delete_btn`: top-right `x` button
+/// - `resize_tl`: top-left corner resize handle
+/// - `resize_br`: bottom-right corner resize handle
+pub fn field_control_rects_full(field_rect: Rect, zoom: f32) -> (Rect, Rect, Rect, Rect) {
     let inv_z = 1.0 / zoom.max(0.35);
     let move_w = 24.0 * inv_z;
     let move_h = 12.0 * inv_z;
     let del_s = 13.0 * inv_z;
     let rsz = 9.0 * inv_z;
 
-    let move_tab = Rect::new(field_rect.x, field_rect.y - move_h, move_w, move_h);
+    let move_tab = Rect::new(
+        field_rect.x + (field_rect.w - move_w) * 0.5,
+        field_rect.y - move_h,
+        move_w,
+        move_h,
+    );
     let delete_btn = Rect::new(
         field_rect.right() - del_s,
         field_rect.y - del_s,
         del_s,
         del_s,
     );
-    let resize_corner = Rect::new(
+    let resize_tl = Rect::new(
+        field_rect.x - rsz * 0.5,
+        field_rect.y - rsz * 0.5,
+        rsz,
+        rsz,
+    );
+    let resize_br = Rect::new(
         field_rect.right() - rsz * 0.5,
         field_rect.bottom() - rsz * 0.5,
         rsz,
         rsz,
     );
-    (move_tab, delete_btn, resize_corner)
+    (move_tab, delete_btn, resize_tl, resize_br)
+}
+
+/// Returns `(move_tab, delete_btn, resize_br)` in PDF page coordinates for a focused
+/// non-Checkbox text field.
+pub fn field_control_rects(field_rect: Rect, zoom: f32) -> (Rect, Rect, Rect) {
+    let (move_tab, delete_btn, _resize_tl, resize_br) = field_control_rects_full(field_rect, zoom);
+    (move_tab, delete_btn, resize_br)
 }
 
 /// Strictly transitive reading-order comparator: quantizes `y` into `ROW_BAND_PT` row buckets

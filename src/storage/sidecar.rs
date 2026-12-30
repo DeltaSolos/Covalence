@@ -371,6 +371,9 @@ fn encode_page(
     if page.needs_invisible_ocr_layer {
         pflags |= 1 << 1;
     }
+    if page.is_dynamic_note {
+        pflags |= 1 << 2;
+    }
     w.push(pflags);
 
     // OCR words
@@ -528,6 +531,7 @@ fn decode_page(r: &mut ByteReader<'_>, version: u16) -> Result<PageState, Sideca
     let pflags = r.read_u8()?;
     let scanned = (pflags & (1 << 0)) != 0;
     let needs_invisible_ocr_layer = (pflags & (1 << 1)) != 0;
+    let is_dynamic_note = (pflags & (1 << 2)) != 0;
 
     let ow_count = r.read_varu32()? as usize;
     let mut ocr_words = Vec::with_capacity(ow_count.min(16384));
@@ -696,12 +700,19 @@ fn decode_page(r: &mut ByteReader<'_>, version: u16) -> Result<PageState, Sideca
         margins,
         margin_guide,
         rotation_deg,
+        is_dynamic_note,
+        note_min_height: if is_dynamic_note {
+            base_height.min(54.0)
+        } else {
+            0.0
+        },
         scanned,
         needs_invisible_ocr_layer,
         ocr_words,
         fields,
         detected_images,
         placed_images,
+        links: Vec::new(),
         strokes,
         shapes,
     })
