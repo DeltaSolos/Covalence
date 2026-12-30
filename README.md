@@ -67,6 +67,10 @@ built on top of:
 - hunspell (`en_US` and `de_DE` dicts), dejavu fonts, excalifont
 - pp-ocrv5 mobile det (`paddlepaddle/pp-ocrv5_mobile_det_onnx`), en/latin rec (`monkt/paddleocr-onnx`), and server rec (`paddlepaddle/pp-ocrv5_server_rec_onnx`)
 
+## ai disclosure
+
+this project was fully made using gemini under my supervision.
+
 ## license
 
 mit
