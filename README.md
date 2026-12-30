@@ -28,6 +28,37 @@ or build the nix package directly:
 nix build path:. --no-link
 ```
 
+## nixos flake
+
+in your `flake.nix`:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    covalence.url = "github:DeltaSolos/Covalence";
+  };
+
+  outputs = { self, nixpkgs, covalence, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      specialArgs = { inherit covalence; };
+      modules = [ ./configuration.nix ];
+    };
+  };
+}
+```
+
+in your `configuration.nix`:
+
+```nix
+{ pkgs, covalence, ... }: {
+  environment.systemPackages = [
+    covalence.packages.${pkgs.stdenv.hostPlatform.system}.default
+  ];
+}
+```
+
 ## credits
 
 built on top of:
