@@ -1741,7 +1741,9 @@ fn render_visual_inspection_screenshots() {
     fs::create_dir_all(&out_dir).unwrap();
 
     let tmp = TempDir::new().unwrap();
-    let src_phys = PathBuf::from("/home/eric/Downloads/01-physics-worksheet.pdf");
+    let src_phys = std::env::var("COVALENCE_PHYSICS_PDF")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     let pdf_path = if src_phys.exists() {
         let dst = tmp.path().join("physics.pdf");
         fs::copy(&src_phys, &dst).unwrap();
@@ -3728,8 +3730,12 @@ fn audit_downloads_and_school_pdfs() {
         }
     };
 
-    run_audit("Downloads 12 Test PDFs", "/home/eric/Downloads/covalence-test-pdfs", 20);
-    run_audit("School PDFs (first 2 pages each)", "/home/eric/Documents/School", 2);
+    if let Ok(dir) = std::env::var("COVALENCE_TEST_PDFS_DIR") {
+        run_audit("Downloads Test PDFs", &dir, 20);
+    }
+    if let Ok(dir) = std::env::var("COVALENCE_SCHOOL_DIR") {
+        run_audit("School PDFs (first 2 pages each)", &dir, 2);
+    }
 }
 
 #[test]

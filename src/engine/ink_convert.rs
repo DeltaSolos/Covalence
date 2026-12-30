@@ -4266,13 +4266,13 @@ mod tests {
     #[test]
     #[ignore]
     fn audit_user_rnote_math_strokes() {
-        let paths = [
-            "/home/eric/Documents/School/3.1/Math/Algebra/Analysis I, Integral- und Differentialrechnung, Hauptsatz/T_Analysis.rnote",
-            "/home/eric/Documents/School/3.1/Math/Algebra/Analysis I, Integral- und Differentialrechnung, Hauptsatz/A_S1-4.rnote",
-        ];
+        let paths: Vec<String> = ["COVALENCE_RNOTE_ANALYSIS", "COVALENCE_RNOTE_AS14"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .collect();
         let ocr = HybridOcrBackend::default();
-        for p in paths {
-            let Ok(out) = std::process::Command::new("gzip").args(["-dc", p]).output() else {
+        for p in &paths {
+            let Ok(out) = std::process::Command::new("gzip").args(["-dc", p.as_str()]).output() else {
                 continue;
             };
             if !out.status.success() {

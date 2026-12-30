@@ -4,3 +4,4 @@
 /.worktrees
 *.cov.tmp
 *.pdf.covtmp
+.env

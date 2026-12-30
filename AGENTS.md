@@ -12,7 +12,7 @@ Native Linux/Wayland PDF editor (Rust core + thin C bridges for PDFium 8110, ONN
 - Profiling, flamegraphs & optimization tickets: `.agents/hillclimbing/flamegraphs/` (`cpu_flamegraph_*.svg`, `ram_flamegraph_*.svg`, `report_*.md`) and `.agents/hillclimbing/tickets/` (`01`–`08`)
 - Product & UX spec: `.scratch/covalence/spec.md` (when adding features, keybindings, MCP tools, or export behavior)
 - Domain terms & ADRs: `GLOSSARY.md`, `docs/adr/0001-direct-wayland-client-for-tablet-input.md` (direct Wayland + `zwp_tablet_manager_v2`), `docs/adr/0002-rust-core-with-trait-seams-for-pdf-and-ocr.md` (`PdfEngine` / `Canvas` / `OcrBackend` trait seams)
-- System integration: consumed by `/etc/nixos/flake.nix` via `path:/home/eric/Documents/Projects/Covalence` (`homeManagerModules.default`, `programs.covalence.finalPackage` wired as Yazi's default PDF opener)
+- System integration: consumed by `/etc/nixos/flake.nix` via `path:$COVALENCE_PROJECT_DIR` (see local `.env`, gitignored; `homeManagerModules.default`, `programs.covalence.finalPackage` wired as Yazi's default PDF opener)
 
 ## Build, test & profile
 
