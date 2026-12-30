@@ -28,6 +28,14 @@ or build the nix package directly:
 nix build path:. --no-link
 ```
 
+## credits
+
+built on top of:
+
+- pdfium, onnx runtime, leptonica, tesseract, zstd, wayland, libxkbcommon
+- hunspell (`en_US` and `de_DE` dicts), dejavu fonts, excalifont
+- pp-ocrv5 mobile det (`paddlepaddle/pp-ocrv5_mobile_det_onnx`), en/latin rec (`monkt/paddleocr-onnx`), and server rec (`paddlepaddle/pp-ocrv5_server_rec_onnx`)
+
 ## license
 
 mit
