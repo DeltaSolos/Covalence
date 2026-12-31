@@ -1,5 +1,6 @@
 pub mod canvas;
 pub mod math;
+pub mod plot;
 pub mod text;
 pub mod theme;
 

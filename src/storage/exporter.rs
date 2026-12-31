@@ -1424,7 +1424,101 @@ fn write_accepted_fields(
 
                 let mut overflowed = false;
 
-                if needs_wysiwyg_xobj {
+                if let Some(plot_spec) = field.plot.as_ref() {
+                    // Unified Equation + 2D Vector Plot export:
+                    // 1. Crisp 300 DPI LaTeX equation header in the top band
+                    // 2. Sharp native PDF vector 2D coordinate plot in the lower band
+                    // (NEVER leaks `handwritten_source`!)
+                    let (header_pt, plot_pt) =
+                        crate::render::plot::unified_plot_rects(field.rect);
+                    let hdr_base_pt = field
+                        .font_hint
+                        .as_ref()
+                        .map(|h| h.size_pt)
+                        .unwrap_or_else(|| (header_pt.h * 0.55).clamp(8.0, 14.0));
+                    let max_dim = header_pt.w.max(header_pt.h).max(1.0);
+                    let dpi_scale = (300.0 / 72.0_f32).min(2400.0 / max_dim).max(1.5);
+                    let pw = (header_pt.w * dpi_scale).ceil().clamp(8.0, 2400.0) as u32;
+                    let ph = (header_pt.h * dpi_scale).ceil().clamp(8.0, 2400.0) as u32;
+                    if let Some(mut pm) = Pixmap::new(pw, ph) {
+                        let local_rect = Rect::new(0.0, 0.0, pw as f32, ph as f32);
+                        let pad_x = (2.5 * dpi_scale).clamp(1.5, 24.0);
+                        let math_col = field
+                            .font_hint
+                            .as_ref()
+                            .and_then(|h| h.color)
+                            .map(|c| resolve_export_color_for_page(c, page, opts, dark_theme))
+                            .unwrap_or(default_ink);
+                        draw_latex_field_rendered_styled(
+                            &mut pm,
+                            font_atlas,
+                            &field.value,
+                            local_rect,
+                            pad_x,
+                            (hdr_base_pt * dpi_scale).max(5.0),
+                            (min_pt * dpi_scale).max(4.0),
+                            math_col,
+                            field.is_handwritten_math_style(),
+                        );
+                        if let Some((xobj_id, cx0, cy0, cw, ch)) =
+                            add_transparent_pixmap_xobject_cropped(pdf, &pm)
+                        {
+                            let name = format!("CovFld{fidx}");
+                            let (x0, y_top) = to_pdf_xy(page, header_pt.x, header_pt.y);
+                            let inv_pw = header_pt.w / pw as f32;
+                            let inv_ph = header_pt.h / ph as f32;
+                            let sub_x0 = x0 + cx0 as f32 * inv_pw;
+                            let sub_w = cw as f32 * inv_pw;
+                            let sub_y_bot = y_top - (cy0 + ch) as f32 * inv_ph;
+                            let sub_h = ch as f32 * inv_ph;
+                            let _ = writeln!(
+                                out,
+                                "q {:.3} 0 0 {:.3} {:.3} {:.3} cm /{} Do Q",
+                                sub_w, sub_h, sub_x0, sub_y_bot, name
+                            );
+                            xobj_entries.push((name, xobj_id));
+                        }
+                    }
+
+                    // Native vector PDF 2D plot directly beneath the LaTeX header
+                    crate::render::plot::emit_math_plot_pdf_vectors(
+                        out,
+                        &field.value,
+                        plot_spec,
+                        plot_pt,
+                        |px, py| to_pdf_xy(page, px, py),
+                        opts.invert_dark,
+                    );
+
+                    // Crisp outer 0px border around the unified equation + plot box
+                    let (bx0, by_bot) = to_pdf_xy(page, field.rect.x, field.rect.bottom());
+                    let (bx1, by_top) = to_pdf_xy(page, field.rect.right(), field.rect.y);
+                    let (br, bg, bb) = if opts.invert_dark {
+                        (0.42, 0.46, 0.54)
+                    } else {
+                        (0.72, 0.76, 0.82)
+                    };
+                    let _ = writeln!(
+                        out,
+                        "q {br:.3} {bg:.3} {bb:.3} RG 0.75 w {:.3} {:.3} {:.3} {:.3} re S Q",
+                        bx0,
+                        by_bot,
+                        bx1 - bx0,
+                        by_top - by_bot
+                    );
+
+                    // Invisible searchable text layer wrapped in `q ... Q`
+                    let (tx, ty) = to_pdf_xy(page, header_pt.x + 2.0, header_pt.bottom() - 2.0);
+                    let _ = write!(
+                        out,
+                        "q BT 3 Tr /CovSans {:.2} Tf 1 0 0 1 {:.2} {:.2} Tm ",
+                        hdr_base_pt.clamp(6.0, 14.0),
+                        tx,
+                        ty
+                    );
+                    write_pdf_literal(out, &field.value);
+                    out.push_str(" Tj ET Q\n");
+                } else if needs_wysiwyg_xobj {
                     // Render Markdown note / LaTeX / rich formatted / custom native font / Unicode fields
                     // using the EXACT same tiny-skia + fontdue + math renderer as the live canvas at 300 DPI!
                     let max_dim = field.rect.w.max(field.rect.h).max(1.0);

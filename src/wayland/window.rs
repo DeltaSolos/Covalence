@@ -1537,6 +1537,7 @@ impl WaylandApp {
                         }
                         acts.push(QuickActionKind::ToText);
                         acts.push(QuickActionKind::ToMath);
+                        acts.push(QuickActionKind::Plot);
                     }
                     acts.push(QuickActionKind::SaveStamp);
                     // Reserve 30px vertical clearance above the selection top-center rotation knob
@@ -1614,11 +1615,19 @@ impl WaylandApp {
                     .and_then(|p| p.find_field(fid))
                 {
                     let mut acts = Vec::new();
-                    if f.field_type != FieldType::Checkbox
-                        && (f.is_math || f.has_math_content())
-                        && crate::engine::math_eval::expression_ends_with_equals(&f.value)
-                    {
-                        acts.push(QuickActionKind::Calculate);
+                    if f.field_type != FieldType::Checkbox && (f.is_math || f.has_math_content()) {
+                        if crate::engine::math_eval::expression_ends_with_equals(&f.value) {
+                            acts.push(QuickActionKind::Calculate);
+                        } else if crate::engine::math_eval::is_solvable_math_equation(&f.value) {
+                            acts.push(QuickActionKind::Solve);
+                        }
+                        if f.plot.is_some() {
+                            acts.push(QuickActionKind::PlotZoomOut);
+                            acts.push(QuickActionKind::PlotZoomIn);
+                            acts.push(QuickActionKind::HidePlot);
+                        } else if crate::engine::math_eval::is_plottable_math_expression(&f.value) {
+                            acts.push(QuickActionKind::Plot);
+                        }
                     }
                     if f.handwritten_source.as_ref().is_some_and(|s| !s.is_empty()) {
                         acts.push(QuickActionKind::RevertInk);
@@ -2808,6 +2817,9 @@ impl WaylandApp {
                         (QuickActionKind::Calculate, QuickActionContext::InkSelection) => {
                             self.apply_command(AppCommand::CalculateSelectionInk, qh);
                         }
+                        (QuickActionKind::Plot, QuickActionContext::InkSelection) => {
+                            self.apply_command(AppCommand::PlotSelectionInk, qh);
+                        }
                         (QuickActionKind::SaveStamp, QuickActionContext::InkSelection) => {
                             let name = format!("Stamp {}", self.stamps.custom.len() + 1);
                             self.controller.open_new_stamp_editor(name);
@@ -2863,6 +2875,68 @@ impl WaylandApp {
                                 AppCommand::CalculateMathField {
                                     page_index,
                                     field_id,
+                                },
+                                qh,
+                            );
+                        }
+                        (
+                            QuickActionKind::Solve,
+                            QuickActionContext::FieldActions {
+                                page_index,
+                                field_id,
+                            },
+                        ) => {
+                            self.apply_command(
+                                AppCommand::SolveMathField {
+                                    page_index,
+                                    field_id,
+                                },
+                                qh,
+                            );
+                        }
+                        (
+                            QuickActionKind::Plot | QuickActionKind::HidePlot,
+                            QuickActionContext::FieldActions {
+                                page_index,
+                                field_id,
+                            },
+                        ) => {
+                            self.apply_command(
+                                AppCommand::ToggleFieldPlot {
+                                    page_index,
+                                    field_id,
+                                },
+                                qh,
+                            );
+                        }
+                        (
+                            QuickActionKind::PlotZoomOut,
+                            QuickActionContext::FieldActions {
+                                page_index,
+                                field_id,
+                            },
+                        ) => {
+                            self.apply_command(
+                                AppCommand::ZoomFieldPlot {
+                                    page_index,
+                                    field_id,
+                                    factor: 1.6,
+                                },
+                                qh,
+                            );
+                        }
+                        (
+                            QuickActionKind::PlotZoomIn,
+                            QuickActionContext::FieldActions {
+                                page_index,
+                                field_id,
+                            },
+                        ) => {
+                            self.apply_command(
+                                AppCommand::ZoomFieldPlot {
+                                    page_index,
+                                    field_id,
+                                    factor: 0.625,
                                 },
                                 qh,
                             );
@@ -4013,6 +4087,233 @@ impl WaylandApp {
                             self.controller.set_toast(format!("Calculate failed: {e}"));
                         }
                     }
+                }
+                self.request_redraw(qh);
+            }
+            AppCommand::PlotSelectionInk => {
+                let pidx = self.controller.page_index;
+                let selected_ids = self.controller.selected_strokes.clone();
+                let strokes: Vec<_> = self
+                    .doc
+                    .pages
+                    .get(pidx)
+                    .map(|pg| {
+                        pg.strokes
+                            .iter()
+                            .filter(|s| selected_ids.contains(&s.id))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if strokes.is_empty() {
+                    self.controller.set_toast("Select handwritten math strokes first");
+                } else {
+                    match convert_strokes_to_field(pidx, &strokes, &*self.ocr_backend, true) {
+                        Ok(mut field) => {
+                            let spec = crate::engine::math_eval::parse_plot_expressions(&field.value)
+                                .and_then(|ps| ps.inline_domain)
+                                .map(|(lo, hi)| crate::model::MathPlotSpec::with_x_range(lo, hi))
+                                .unwrap_or_default();
+                            field.plot = Some(spec);
+                            field.is_math = true;
+                            let page_w = self
+                                .doc
+                                .pages
+                                .get(pidx)
+                                .map(|p| p.total_width())
+                                .unwrap_or(595.0);
+                            let target_w = field.rect.w.max(250.0).min((page_w - 24.0).max(160.0));
+                            let target_h = (field.rect.h.max(34.0) + 178.0).max(216.0);
+                            let clamped_x = field.rect.x.min((page_w - target_w - 12.0).max(12.0));
+                            field.rect = Rect::new(clamped_x, field.rect.y, target_w, target_h);
+                            let fid = field.id.clone();
+                            let preview = field.value.clone();
+                            self.doc.execute(UndoAction::ConvertInkToField {
+                                page_index: pidx,
+                                removed_strokes: strokes,
+                                added_field: field,
+                            });
+                            self.controller.clear_all_selections();
+                            self.controller.pen_tool = AppPenTool::Cursor;
+                            self.controller.focused_field = Some(fid);
+                            self.controller.set_toast(format!(
+                                "Plotted \"{}\" (click Revert Ink or Ctrl+Z to restore strokes)",
+                                preview.chars().take(44).collect::<String>()
+                            ));
+                        }
+                        Err(e) => self.controller.set_toast(format!("Plot conversion failed: {e}")),
+                    }
+                }
+                self.request_redraw(qh);
+            }
+            AppCommand::SolveMathField {
+                page_index,
+                field_id,
+            } => {
+                let maybe_old = self
+                    .doc
+                    .pages
+                    .get(page_index)
+                    .and_then(|p| p.find_field(&field_id))
+                    .map(|f| (f.value.clone(), f.user_modified, f.rect, f.field_type));
+                if let Some((old_val, old_um, old_rect, ftype)) = maybe_old {
+                    match crate::engine::math_eval::solve_field_equation(&old_val) {
+                        Ok(new_val) => {
+                            if self.controller.mode == AppMode::Insert {
+                                self.controller.unfocus_text_field(&mut self.doc);
+                                self.sync_text_input();
+                            }
+                            let mut actions = vec![UndoAction::SetFieldValue {
+                                page_index,
+                                field_id: field_id.clone(),
+                                old_value: old_val.clone(),
+                                new_value: new_val.clone(),
+                                old_user_modified: old_um,
+                            }];
+                            let extra_chars = new_val
+                                .chars()
+                                .count()
+                                .saturating_sub(old_val.chars().count());
+                            if extra_chars > 0 {
+                                let grow_w = (extra_chars as f32 * 8.2).clamp(32.0, 240.0);
+                                let new_rect = Rect::new(
+                                    old_rect.x,
+                                    old_rect.y,
+                                    (old_rect.w + grow_w).max(old_rect.w),
+                                    old_rect.h,
+                                );
+                                actions.push(UndoAction::ModifyFieldGeometry {
+                                    page_index,
+                                    field_id: field_id.clone(),
+                                    old_rect,
+                                    new_rect,
+                                    old_type: ftype,
+                                    new_type: ftype,
+                                    old_user_modified: old_um,
+                                });
+                            }
+                            self.doc.execute(UndoAction::Batch(actions));
+                            self.controller.focused_field = Some(field_id);
+                            let preview: String = new_val.chars().take(56).collect();
+                            self.controller.set_toast(format!("Solved: {preview}"));
+                        }
+                        Err(e) => {
+                            self.controller.set_toast(format!("Solve failed: {e}"));
+                        }
+                    }
+                }
+                self.request_redraw(qh);
+            }
+            AppCommand::ToggleFieldPlot {
+                page_index,
+                field_id,
+            } => {
+                let maybe_old = self
+                    .doc
+                    .pages
+                    .get(page_index)
+                    .and_then(|p| p.find_field(&field_id))
+                    .map(|f| {
+                        (
+                            f.value.clone(),
+                            f.rect,
+                            f.field_type,
+                            f.plot.clone(),
+                            f.is_math,
+                            f.user_modified,
+                        )
+                    });
+                if let Some((val, old_rect, ftype, old_plot, old_is_math, old_um)) = maybe_old {
+                    if self.controller.mode == AppMode::Insert {
+                        self.controller.unfocus_text_field(&mut self.doc);
+                        self.sync_text_input();
+                    }
+                    let page_w = self
+                        .doc
+                        .pages
+                        .get(page_index)
+                        .map(|p| p.total_width())
+                        .unwrap_or(595.0);
+                    let (new_plot, new_rect, msg) = if old_plot.is_some() {
+                        let (hdr, _) = crate::render::plot::unified_plot_rects(old_rect);
+                        let shrunk = Rect::new(
+                            old_rect.x,
+                            old_rect.y,
+                            old_rect.w,
+                            hdr.h.clamp(34.0, 56.0),
+                        );
+                        (None, shrunk, "Hid 2D plot (equation kept)")
+                    } else {
+                        let spec = crate::engine::math_eval::parse_plot_expressions(&val)
+                            .and_then(|ps| ps.inline_domain)
+                            .map(|(lo, hi)| crate::model::MathPlotSpec::with_x_range(lo, hi))
+                            .unwrap_or_default();
+                        let target_w = old_rect.w.max(250.0).min((page_w - 24.0).max(160.0));
+                        let target_h = (old_rect.h.max(34.0) + 178.0).max(216.0);
+                        let clamped_x = old_rect.x.min((page_w - target_w - 12.0).max(12.0));
+                        let expanded = Rect::new(clamped_x, old_rect.y, target_w, target_h);
+                        (
+                            Some(spec),
+                            expanded,
+                            "Attached 2D plot (edit LaTeX to update live)",
+                        )
+                    };
+                    self.doc.execute(UndoAction::Batch(vec![
+                        UndoAction::SetFieldPlot {
+                            page_index,
+                            field_id: field_id.clone(),
+                            old_plot,
+                            new_plot,
+                            old_is_math,
+                            new_is_math: true,
+                            old_user_modified: old_um,
+                        },
+                        UndoAction::ModifyFieldGeometry {
+                            page_index,
+                            field_id: field_id.clone(),
+                            old_rect,
+                            new_rect,
+                            old_type: ftype,
+                            new_type: ftype,
+                            old_user_modified: old_um,
+                        },
+                    ]));
+                    self.controller.focused_field = Some(field_id);
+                    self.controller.set_toast(msg);
+                }
+                self.request_redraw(qh);
+            }
+            AppCommand::ZoomFieldPlot {
+                page_index,
+                field_id,
+                factor,
+            } => {
+                let maybe_old = self
+                    .doc
+                    .pages
+                    .get(page_index)
+                    .and_then(|p| p.find_field(&field_id))
+                    .and_then(|f| {
+                        let p = f.plot.clone()?;
+                        Some((p, f.is_math, f.user_modified))
+                    });
+                if let Some((old_spec, old_is_math, old_um)) = maybe_old {
+                    let mut new_spec = old_spec.clone();
+                    new_spec.zoom_by(factor);
+                    self.doc.execute(UndoAction::SetFieldPlot {
+                        page_index,
+                        field_id: field_id.clone(),
+                        old_plot: Some(old_spec),
+                        new_plot: Some(new_spec.clone()),
+                        old_is_math,
+                        new_is_math: old_is_math,
+                        old_user_modified: old_um,
+                    });
+                    self.controller.focused_field = Some(field_id);
+                    self.controller.set_toast(format!(
+                        "Plot domain: [{:.2}, {:.2}]",
+                        new_spec.x_min, new_spec.x_max
+                    ));
                 }
                 self.request_redraw(qh);
             }

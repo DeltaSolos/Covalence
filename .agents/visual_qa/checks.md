@@ -59,3 +59,14 @@ Mark items as `[INTENDED]`, `[BUG]`, or `[NEEDS HUMAN REVIEW]` whenever the user
   - The semi-transparent `0px` Ruler overlay renders with cm/mm tick marks, angle readout (`15.0°`), rotation knob, snapped stroke along the edge, and live `"7.8 cm (78 mm)  15.0°"` measurement pill.
 - **`14_laser_pointer_trail.png`** `[INTENDED]`
   - `Laser` tool icon is highlighted in the Left Tool Rail; vivid glowing red + white-core laser trails render smoothly over the PDF canvas without mutating or dirtying the document.
+
+## Phase 2: Unified `= Plot` (LaTeX + 2D Vector Plot) & Extended Pure-Rust CAS
+
+- **`15_unified_latex_plot_with_hw_preview.png`** `[INTENDED]`
+  - Focused unified box displays the crisp LaTeX equation header (`f(x) = x^2 - 2; g(x) = x`), a sharp `0px` divider, and the 2D multi-curve vector plot (blue parabola + red line, gridlines, axes with arrowheads, numeric ticks, legend) as **ONE single unified object** with top-middle Move grip, top-right `x` delete, and top-left + bottom-right resize handles.
+  - Floating Quick Action Bar (`[Zoom -] [Zoom +] [Hide Plot] [Revert Ink]`) sits cleanly above the top handles with zero overlap.
+  - The `"Original Handwriting (Math)"` preview card sits cleanly clear of the unified plot box, handles, and Quick Action Bar (zero collision!).
+  - The second unified plot (`y = 1/x`) renders two crisp disconnected hyperbolic branches across `x = 0` with ZERO vertical asymptote streak!
+- **`16_extended_cas_solve_matrix_units.png`** `[INTENDED]`
+  - Focused equation `$x^2 - 5x + 6 = 0$` displays `[= Solve]` cleanly above its Move/Delete handles with zero overlap.
+  - `\begin{cases}` renders with a crisp tall left curly brace (`{`), `\begin{pmatrix}` and `\begin{vmatrix}` render with sharp aligned columns and delimiters, and physical units (`98.1 N`, `10 V`, `27.777778 m/s`) render legibly in LaTeX typography.

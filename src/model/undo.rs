@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::model::field::{FieldId, FieldType, FillableField, FontHint, TextStyleSpan};
+use crate::model::field::{FieldId, FieldType, FillableField, FontHint, MathPlotSpec, TextStyleSpan};
 use crate::model::geometry::{MarginExpansion, Rect};
 use crate::model::page::{PageState, PlacedImage};
 use crate::model::proposal::ProposedFill;
@@ -49,6 +49,15 @@ pub enum UndoAction {
         new_font_hint: Option<FontHint>,
         old_spans: Vec<TextStyleSpan>,
         new_spans: Vec<TextStyleSpan>,
+        old_user_modified: bool,
+    },
+    SetFieldPlot {
+        page_index: usize,
+        field_id: FieldId,
+        old_plot: Option<MathPlotSpec>,
+        new_plot: Option<MathPlotSpec>,
+        old_is_math: bool,
+        new_is_math: bool,
         old_user_modified: bool,
     },
     ReplaceFields {

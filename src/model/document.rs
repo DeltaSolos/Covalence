@@ -1538,6 +1538,23 @@ impl Document {
                     p.strokes.extend(restored_strokes.iter().cloned());
                 }
             }
+            UndoAction::SetFieldPlot {
+                page_index,
+                field_id,
+                new_plot,
+                new_is_math,
+                ..
+            } => {
+                if let Some(f) = self
+                    .pages
+                    .get_mut(*page_index)
+                    .and_then(|p| p.find_field_mut(field_id))
+                {
+                    f.plot = new_plot.clone();
+                    f.is_math = *new_is_math;
+                    f.user_modified = true;
+                }
+            }
             UndoAction::Batch(items) => {
                 for item in items {
                     self.apply_forward(item);
@@ -1901,6 +1918,24 @@ impl Document {
                     }
                     p.fields.push(removed_field.clone());
                     p.fields.sort_by(cmp_reading_order);
+                }
+            }
+            UndoAction::SetFieldPlot {
+                page_index,
+                field_id,
+                old_plot,
+                old_is_math,
+                old_user_modified,
+                ..
+            } => {
+                if let Some(f) = self
+                    .pages
+                    .get_mut(*page_index)
+                    .and_then(|p| p.find_field_mut(field_id))
+                {
+                    f.plot = old_plot.clone();
+                    f.is_math = *old_is_math;
+                    f.user_modified = *old_user_modified;
                 }
             }
             UndoAction::Batch(items) => {
