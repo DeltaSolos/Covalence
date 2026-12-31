@@ -1089,8 +1089,9 @@ fn measure_math_node_fast(
             }
             let inner_w: f32 =
                 col_w.iter().sum::<f32>() + col_gap * ncols.saturating_sub(1) as f32;
-            let dw = if *open != ' ' { px * 0.42 } else { 0.0 }
-                + if *close != ' ' { px * 0.42 } else { 0.0 };
+            let delim_pad = px * 0.16;
+            let dw = if *open != ' ' { px * 0.42 + delim_pad } else { 0.0 }
+                + if *close != ' ' { px * 0.42 + delim_pad } else { 0.0 };
             let half = total_h * 0.5;
             let axis = px * 0.30;
             MathBoxMetrics {
@@ -1301,8 +1302,9 @@ fn measure_into_arena(
 
             let inner_w: f32 =
                 col_w.iter().sum::<f32>() + col_gap * ncols.saturating_sub(1) as f32;
-            let dw = if *open != ' ' { px * 0.42 } else { 0.0 }
-                + if *close != ' ' { px * 0.42 } else { 0.0 };
+            let delim_pad = px * 0.16;
+            let dw = if *open != ' ' { px * 0.42 + delim_pad } else { 0.0 }
+                + if *close != ' ' { px * 0.42 + delim_pad } else { 0.0 };
             let half = total_h * 0.5;
             let axis = px * 0.30;
             MathBoxMetrics {
@@ -1665,10 +1667,11 @@ fn draw_measured_node(
             let top_y = axis_y - mat.total_h * 0.5;
             let bot_y = axis_y + mat.total_h * 0.5;
 
+            let delim_pad = px * 0.16;
             let mut cx = x;
             if *open != ' ' {
                 push_tall_delim(strokes, pixmap, *open, cx, top_y, bot_y, px * 0.40, color, sw);
-                cx += px * 0.46;
+                cx += px * 0.44 + delim_pad;
             }
             let inner_x0 = cx;
             let mut cur_y = top_y;
@@ -1703,7 +1706,7 @@ fn draw_measured_node(
                     strokes,
                     pixmap,
                     *close,
-                    inner_x0 + inner_w + px * 0.08,
+                    inner_x0 + inner_w + delim_pad,
                     top_y,
                     bot_y,
                     px * 0.40,

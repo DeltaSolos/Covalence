@@ -85,7 +85,7 @@
       "screenshot": "14_laser_pointer_trail.png"
     },
     {
-      "detail": "qa∩hw=0.0, qa∩move=0.0, qa∩del=0.0, hw∩box=0.0, hw∩asym=0.0, curve_px=11452",
+      "detail": "qa∩hw=0.0, qa∩move=0.0, qa∩del=0.0, hw∩box=0.0, hw∩asym=0.0, curve_px=11402",
       "id": "15_unified_latex_plot_with_hw_preview",
       "passed": true,
       "screenshot": "15_unified_latex_plot_with_hw_preview.png"
@@ -97,7 +97,7 @@
       "screenshot": "16_extended_cas_solve_matrix_units.png"
     }
   ],
-  "elapsed_ms": 879,
+  "elapsed_ms": 1019,
   "failures": 0,
   "screenshots_dir": ".agents/visual_qa/screenshots",
   "total_checks": 16

@@ -341,12 +341,12 @@ pub fn draw_math_plot_2d(
         axis_col,
     );
 
-    // Axis ticks & crisp numeric labels
+    // Axis ticks (marks drawn before curves; numeric labels drawn AFTER curves with an opaque
+    // paper-colored halo pad so curves like `1/x` never obscure tick numerals!)
     let tick_px = (7.8 * s).clamp(6.5 * sf, 10.5 * sf);
-    let (asc, _d, _lh) = font_atlas.line_metrics(FontFamilyHint::Sans, tick_px);
+    let (asc, desc, _lh) = font_atlas.line_metrics(FontFamilyHint::Sans, tick_px);
     let tick_len = (3.2 * sf).max(2.5);
 
-    // X ticks
     for &tx in &x_ticks {
         let sx = map_x(tx);
         if sx < inner.x + 2.0 * sf || sx > inner.right() - ah - 2.0 * sf {
@@ -359,22 +359,7 @@ pub fn draw_math_plot_2d(
             axis_col,
             axis_w * 0.85,
         );
-        if has_x_zero && has_y_zero && (sx - y_axis_x).abs() < 12.0 * sf {
-            continue;
-        }
-        let lbl = format_tick_label(tx);
-        let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, &lbl, tick_px);
-        let lx = (sx - tw * 0.5).clamp(plot_rect.x + 2.0 * sf, plot_rect.right() - tw - 2.0 * sf);
-        let ly = if x_axis_y + tick_len + asc + 2.0 * sf <= plot_rect.bottom() - 1.5 * sf {
-            x_axis_y + tick_len + asc + 1.0 * sf
-        } else {
-            x_axis_y - tick_len - 2.0 * sf
-        };
-        let mut pm = pixmap.as_mut();
-        draw_text_rgba(&mut pm, font_atlas, FontFamilyHint::Sans, &lbl, lx, ly, tick_px, tick_fg);
     }
-
-    // Y ticks
     for &ty in &y_ticks {
         let sy = map_y(ty);
         if sy < inner.y + ah + 2.0 * sf || sy > inner.bottom() - 2.0 * sf {
@@ -387,6 +372,96 @@ pub fn draw_math_plot_2d(
             axis_col,
             axis_w * 0.85,
         );
+    }
+
+    // 5. Crisp anti-aliased vector curve(s)
+    if curves.is_empty() {
+        let hint = "Enter f(x) to plot";
+        let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, hint, tick_px * 1.1);
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Sans,
+            hint,
+            inner.x + (inner.w - tw) * 0.5,
+            inner.y + (inner.h + asc) * 0.5,
+            tick_px * 1.1,
+            tick_fg,
+        );
+    } else {
+        let curve_w = (1.85 * s).clamp(1.25 * sf, 3.2 * sf);
+        let curve_stroke = SkiaStroke {
+            width: curve_w,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..SkiaStroke::default()
+        };
+
+        for (ci, curve) in curves.iter().enumerate() {
+            let col = plot_curve_color(ci, dark);
+            let paint = skia_paint(col);
+            let mut pb = PathBuilder::new();
+            let mut any = false;
+            for seg in &curve.segments {
+                if seg.len() < 2 {
+                    continue;
+                }
+                pb.move_to(map_x(seg[0].0), map_y(seg[0].1));
+                for &(x, y) in &seg[1..] {
+                    pb.line_to(map_x(x), map_y(y));
+                }
+                any = true;
+            }
+            if any {
+                if let Some(path) = pb.finish() {
+                    pixmap.stroke_path(&path, &paint, &curve_stroke, Transform::identity(), None);
+                }
+            }
+        }
+    }
+
+    // 6. Axis tick numerals & `x`/`y` labels drawn AFTER curves with an opaque paper-colored halo
+    // pad so plotted branches NEVER paint over tick labels (e.g. `y = 1/x` near `-4`)!
+    let halo_col = [bg_col[0], bg_col[1], bg_col[2], 248];
+    let halo_px = 2.0 * sf;
+    let halo_py = 1.0 * sf;
+    let desc_abs = desc.abs().max(tick_px * 0.20);
+
+    for &tx in &x_ticks {
+        let sx = map_x(tx);
+        if sx < inner.x + 2.0 * sf || sx > inner.right() - ah - 2.0 * sf {
+            continue;
+        }
+        if has_x_zero && has_y_zero && (sx - y_axis_x).abs() < 12.0 * sf {
+            continue;
+        }
+        let lbl = format_tick_label(tx);
+        let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, &lbl, tick_px);
+        let lx = (sx - tw * 0.5).clamp(plot_rect.x + 2.0 * sf, plot_rect.right() - tw - 2.0 * sf);
+        let ly = if x_axis_y + tick_len + asc + 2.0 * sf <= plot_rect.bottom() - 1.5 * sf {
+            x_axis_y + tick_len + asc + 1.0 * sf
+        } else {
+            x_axis_y - tick_len - 2.0 * sf
+        };
+        if let Some(hr) = tiny_skia::Rect::from_xywh(
+            lx - halo_px,
+            ly - asc - halo_py,
+            tw + halo_px * 2.0,
+            asc + desc_abs + halo_py * 2.0,
+        ) {
+            let hp = skia_paint(halo_col);
+            pixmap.fill_rect(hr, &hp, Transform::identity(), None);
+        }
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(&mut pm, font_atlas, FontFamilyHint::Sans, &lbl, lx, ly, tick_px, tick_fg);
+    }
+
+    for &ty in &y_ticks {
+        let sy = map_y(ty);
+        if sy < inner.y + ah + 2.0 * sf || sy > inner.bottom() - 2.0 * sf {
+            continue;
+        }
         if has_x_zero && has_y_zero && (sy - x_axis_y).abs() < 10.0 * sf {
             continue;
         }
@@ -398,11 +473,19 @@ pub fn draw_math_plot_2d(
             y_axis_x + tick_len + 2.5 * sf
         };
         let ly = (sy + asc * 0.38).clamp(plot_rect.y + asc + 1.0 * sf, plot_rect.bottom() - 2.0 * sf);
+        if let Some(hr) = tiny_skia::Rect::from_xywh(
+            lx - halo_px,
+            ly - asc - halo_py,
+            tw + halo_px * 2.0,
+            asc + desc_abs + halo_py * 2.0,
+        ) {
+            let hp = skia_paint(halo_col);
+            pixmap.fill_rect(hr, &hp, Transform::identity(), None);
+        }
         let mut pm = pixmap.as_mut();
         draw_text_rgba(&mut pm, font_atlas, FontFamilyHint::Sans, &lbl, lx, ly, tick_px, tick_fg);
     }
 
-    // Small `x` / `y` axis labels
     {
         let mut pm = pixmap.as_mut();
         let xw = measure_text_width(font_atlas, FontFamilyHint::Serif, "x", tick_px * 1.08);
@@ -428,55 +511,7 @@ pub fn draw_math_plot_2d(
         );
     }
 
-    // 5. Crisp anti-aliased vector curve(s)
-    if curves.is_empty() {
-        let hint = "Enter f(x) to plot";
-        let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, hint, tick_px * 1.1);
-        let mut pm = pixmap.as_mut();
-        draw_text_rgba(
-            &mut pm,
-            font_atlas,
-            FontFamilyHint::Sans,
-            hint,
-            inner.x + (inner.w - tw) * 0.5,
-            inner.y + (inner.h + asc) * 0.5,
-            tick_px * 1.1,
-            tick_fg,
-        );
-        return;
-    }
-
-    let curve_w = (1.85 * s).clamp(1.25 * sf, 3.2 * sf);
-    let curve_stroke = SkiaStroke {
-        width: curve_w,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..SkiaStroke::default()
-    };
-
-    for (ci, curve) in curves.iter().enumerate() {
-        let col = plot_curve_color(ci, dark);
-        let paint = skia_paint(col);
-        let mut pb = PathBuilder::new();
-        let mut any = false;
-        for seg in &curve.segments {
-            if seg.len() < 2 {
-                continue;
-            }
-            pb.move_to(map_x(seg[0].0), map_y(seg[0].1));
-            for &(x, y) in &seg[1..] {
-                pb.line_to(map_x(x), map_y(y));
-            }
-            any = true;
-        }
-        if any {
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &curve_stroke, Transform::identity(), None);
-            }
-        }
-    }
-
-    // 6. Compact 0px legend pill when plotting 2+ curves
+    // 7. Compact 0px legend pill when plotting 2+ curves
     if curves.len() >= 2 && inner.w >= 110.0 * sf && inner.h >= 60.0 * sf {
         draw_plot_legend(pixmap, font_atlas, &curves, inner, dark, tick_px, sf);
     }
@@ -740,9 +775,7 @@ pub fn emit_math_plot_pdf_vectors(
         yal1 - ah * 0.7
     );
 
-    // 4. Ticks & numeric PDF text labels
-    let tick_pt = 6.8_f32;
-    let _ = writeln!(out, "{tk_r:.3} {tk_g:.3} {tk_b:.3} rg");
+    // 4. Tick marks (emitted before curves)
     for &tx in &x_ticks {
         let sx = map_x(tx);
         if sx < inner.x + 2.0 || sx > inner.right() - ah - 2.0 {
@@ -750,17 +783,6 @@ pub fn emit_math_plot_pdf_vectors(
         }
         let (txp, typ) = to_pdf_xy(sx, x_axis_y);
         let _ = writeln!(out, "{txp:.3} {:.3} m {txp:.3} {:.3} l S", typ - 2.5, typ + 1.5);
-        if has_x_zero && has_y_zero && (sx - y_axis_x).abs() < 11.0 {
-            continue;
-        }
-        let lbl = format_tick_label(tx);
-        let tw = lbl.len() as f32 * tick_pt * 0.52;
-        let _ = writeln!(
-            out,
-            "BT 0 Tr /CovSans {tick_pt:.2} Tf 1 0 0 1 {:.2} {:.2} Tm ({lbl}) Tj ET",
-            txp - tw * 0.5,
-            (typ - tick_pt - 2.8).max(py_bot + 1.5)
-        );
     }
     for &ty in &y_ticks {
         let sy = map_y(ty);
@@ -769,34 +791,7 @@ pub fn emit_math_plot_pdf_vectors(
         }
         let (txp, typ) = to_pdf_xy(y_axis_x, sy);
         let _ = writeln!(out, "{:.3} {typ:.3} m {:.3} {typ:.3} l S", txp - 2.5, txp + 1.5);
-        if has_x_zero && has_y_zero && (sy - x_axis_y).abs() < 9.0 {
-            continue;
-        }
-        let lbl = format_tick_label(ty);
-        let tw = lbl.len() as f32 * tick_pt * 0.52;
-        let lx = if txp - tw - 4.0 >= px0 + 1.5 {
-            txp - tw - 4.0
-        } else {
-            txp + 4.0
-        };
-        let _ = writeln!(
-            out,
-            "BT 0 Tr /CovSans {tick_pt:.2} Tf 1 0 0 1 {:.2} {:.2} Tm ({lbl}) Tj ET",
-            lx,
-            typ - tick_pt * 0.32
-        );
     }
-    // `x` and `y` labels
-    let _ = writeln!(
-        out,
-        "{ax_r:.3} {ax_g:.3} {ax_b:.3} rg\n\
-         BT 0 Tr /CovSerif 7.5 Tf 1 0 0 1 {:.2} {:.2} Tm (x) Tj ET\n\
-         BT 0 Tr /CovSerif 7.5 Tf 1 0 0 1 {:.2} {:.2} Tm (y) Tj ET",
-        xal1 - 5.0,
-        xal_y + 4.0,
-        yal_x + 4.5,
-        yal1 - 6.0
-    );
 
     // 5. Clipped vector curve paths
     let (ix0, iy_bot) = to_pdf_xy(inner.x, inner.bottom());
@@ -826,6 +821,70 @@ pub fn emit_math_plot_pdf_vectors(
         }
     }
     out.push_str("Q\n"); // end clip
+
+    // 6. Numeric tick labels & `x`/`y` axis labels drawn AFTER curves with opaque background pads
+    // so curves never paint over tick numerals!
+    let tick_pt = 6.8_f32;
+    for &tx in &x_ticks {
+        let sx = map_x(tx);
+        if sx < inner.x + 2.0 || sx > inner.right() - ah - 2.0 {
+            continue;
+        }
+        if has_x_zero && has_y_zero && (sx - y_axis_x).abs() < 11.0 {
+            continue;
+        }
+        let (txp, typ) = to_pdf_xy(sx, x_axis_y);
+        let lbl = format_tick_label(tx);
+        let tw = lbl.len() as f32 * tick_pt * 0.54;
+        let lx = txp - tw * 0.5;
+        let ly = (typ - tick_pt - 2.8).max(py_bot + 1.5);
+        let _ = writeln!(
+            out,
+            "{bg_r:.3} {bg_g:.3} {bg_b:.3} rg {:.2} {:.2} {:.2} {:.2} re f\n\
+             {tk_r:.3} {tk_g:.3} {tk_b:.3} rg BT 0 Tr /CovSans {tick_pt:.2} Tf 1 0 0 1 {lx:.2} {ly:.2} Tm ({lbl}) Tj ET",
+            lx - 1.5,
+            ly - 1.2,
+            tw + 3.0,
+            tick_pt + 2.0
+        );
+    }
+    for &ty in &y_ticks {
+        let sy = map_y(ty);
+        if sy < inner.y + ah + 2.0 || sy > inner.bottom() - 2.0 {
+            continue;
+        }
+        if has_x_zero && has_y_zero && (sy - x_axis_y).abs() < 9.0 {
+            continue;
+        }
+        let (txp, typ) = to_pdf_xy(y_axis_x, sy);
+        let lbl = format_tick_label(ty);
+        let tw = lbl.len() as f32 * tick_pt * 0.54;
+        let lx = if txp - tw - 4.0 >= px0 + 1.5 {
+            txp - tw - 4.0
+        } else {
+            txp + 4.0
+        };
+        let ly = typ - tick_pt * 0.32;
+        let _ = writeln!(
+            out,
+            "{bg_r:.3} {bg_g:.3} {bg_b:.3} rg {:.2} {:.2} {:.2} {:.2} re f\n\
+             {tk_r:.3} {tk_g:.3} {tk_b:.3} rg BT 0 Tr /CovSans {tick_pt:.2} Tf 1 0 0 1 {lx:.2} {ly:.2} Tm ({lbl}) Tj ET",
+            lx - 1.5,
+            ly - 1.2,
+            tw + 3.0,
+            tick_pt + 2.0
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{ax_r:.3} {ax_g:.3} {ax_b:.3} rg\n\
+         BT 0 Tr /CovSerif 7.5 Tf 1 0 0 1 {:.2} {:.2} Tm (x) Tj ET\n\
+         BT 0 Tr /CovSerif 7.5 Tf 1 0 0 1 {:.2} {:.2} Tm (y) Tj ET",
+        xal1 - 5.0,
+        xal_y + 4.0,
+        yal_x + 4.5,
+        yal1 - 6.0
+    );
 
     out.push_str("Q\n");
 }
