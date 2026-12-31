@@ -7149,3 +7149,365 @@ fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
     let dmg = canvas.render_frame(&mut fb, 1280, 800, &st);
     assert!(!dmg.is_empty());
 }
+
+#[test]
+fn phase2_unified_plot_and_extended_cas() {
+    use covalence::app::{AppConfig, AppController, AppMode, Modifiers, PointerButton};
+    use covalence::engine::math_eval::{
+        evaluate_field_ending_with_equals, evaluate_math_expression, is_plottable_math_expression,
+        is_solvable_math_equation, sample_plot_curves, solve_field_equation,
+    };
+    use covalence::engine::pdf::{PdfEngine, PdfiumEngine};
+    use covalence::model::{
+        field_control_rects_full, Document, FieldSource, FieldType, FillableField, FontFamilyHint,
+        FontHint, MathPlotSpec, PageGuide, PageState, Point, Rect, Stroke, StrokePoint,
+        StrokeStyle, StrokeTool, UndoAction,
+    };
+    use covalence::render::{
+        handwritten_source_preview_rect, left_rail_panel_and_tab_rects, quick_action_bar_hit_rects,
+        right_inspector_panel_and_tab_rects, Canvas, PenToolKind as RenderTool, QuickActionKind,
+        RenderExtras, RenderMode, RenderState, Theme, TinySkiaCanvas, ViewportTransform,
+    };
+    use covalence::storage::{
+        export_shareable_pdf_full, load_sidecar, save_sidecar, ExportOptions,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let pdf_path = tmp.path().join("phase2.pdf");
+    let orig_path = tmp.path().join("phase2.orig.pdf");
+    let cov_path = tmp.path().join("phase2.cov");
+    {
+        use lopdf::{dictionary, Document as PdfDoc, Object, Stream};
+        let mut pdf = PdfDoc::with_version("1.5");
+        let pages_id = pdf.new_object_id();
+        let content_id =
+            pdf.add_object(Stream::new(dictionary! {}, b"q 1 1 1 rg 0 0 595 842 re f Q\n".to_vec()));
+        let page_id = pdf.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => content_id,
+        });
+        pdf.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        pdf.trailer.set("Root", cat_id);
+        pdf.save(&orig_path).unwrap();
+    }
+
+    let cfg = AppConfig::default();
+    let theme = Theme::dark_default();
+    let mut doc = Document::new(
+        pdf_path.clone(),
+        orig_path.clone(),
+        cov_path.clone(),
+        vec![PageState::new_original(0, 595.0, 842.0)],
+        [0u8; 32],
+    );
+
+    // 1. Unified `= Plot` from handwritten ink: equation + 2D plot as ONE object + Original Handwriting + Revert Ink
+    let hw_strokes = vec![
+        Stroke {
+            id: doc.alloc_id(),
+            page_index: 0,
+            tool: StrokeTool::Pen,
+            style: StrokeStyle::Solid,
+            color: [22, 52, 130, 255],
+            base_width: 2.2,
+            points: vec![
+                StrokePoint::new(90.0, 120.0, 0.65, 0.0, 0.0),
+                StrokePoint::new(130.0, 135.0, 0.65, 0.0, 0.0),
+                StrokePoint::new(180.0, 118.0, 0.65, 0.0, 0.0),
+            ],
+        },
+        Stroke {
+            id: doc.alloc_id(),
+            page_index: 0,
+            tool: StrokeTool::Pen,
+            style: StrokeStyle::Solid,
+            color: [22, 52, 130, 255],
+            base_width: 2.2,
+            points: vec![
+                StrokePoint::new(190.0, 128.0, 0.65, 0.0, 0.0),
+                StrokePoint::new(240.0, 128.0, 0.65, 0.0, 0.0),
+            ],
+        },
+    ];
+    doc.pages[0].strokes = hw_strokes.clone();
+    doc.bump_revision();
+
+    let mut unified = FillableField::new(
+        0,
+        Rect::new(80.0, 110.0, 280.0, 230.0),
+        FieldType::DrawingMathBox,
+        FieldSource::Manual,
+    );
+    unified.value = "$f(x) = x^2 - 2; g(x) = x$".to_string();
+    unified.is_math = true;
+    unified.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 13.0, None));
+    unified.handwritten_source = Some(hw_strokes.clone());
+    unified.plot = Some(MathPlotSpec::with_x_range(-4.0, 4.0));
+    let u_id = unified.id.clone();
+
+    assert!(is_plottable_math_expression(&unified.value));
+    doc.execute(UndoAction::ConvertInkToField {
+        page_index: 0,
+        removed_strokes: hw_strokes.clone(),
+        added_field: unified.clone(),
+    });
+    assert!(doc.pages[0].strokes.is_empty());
+    assert_eq!(doc.pages[0].fields.len(), 1);
+    assert!(doc.pages[0].fields[0].plot.is_some());
+    assert!(doc.pages[0].fields[0].handwritten_source.is_some());
+
+    // 2. Move grip moves BOTH equation and plot together as ONE unified object!
+    let mut ctrl = AppController::new(&cfg);
+    ctrl.zoom = 1.0;
+    ctrl.focused_field = Some(u_id.clone());
+    let orig_rect = doc.pages[0].find_field(&u_id).unwrap().rect;
+    let (move_tab, _del_btn, _rsz_tl, rsz_br) = field_control_rects_full(orig_rect, ctrl.zoom);
+    let m_start = move_tab.center();
+    ctrl.handle_pointer_down(&mut doc, &cfg, m_start, PointerButton::Left, Modifiers::default());
+    ctrl.handle_pointer_motion(
+        &mut doc,
+        &cfg,
+        Point::new(m_start.x + 40.0, m_start.y + 25.0),
+        true,
+        Modifiers::default(),
+    );
+    ctrl.handle_pointer_up(&mut doc);
+    let moved_rect = doc.pages[0].find_field(&u_id).unwrap().rect;
+    assert!((moved_rect.x - (orig_rect.x + 40.0)).abs() < 1.0);
+    assert!((moved_rect.y - (orig_rect.y + 25.0)).abs() < 1.0);
+    assert!(doc.pages[0].find_field(&u_id).unwrap().plot.is_some());
+
+    // 3. Resize bottom-right handle resizes the unified box cleanly
+    let r_start = rsz_br.translate(40.0, 25.0).center();
+    ctrl.handle_pointer_down(&mut doc, &cfg, r_start, PointerButton::Left, Modifiers::default());
+    ctrl.handle_pointer_motion(
+        &mut doc,
+        &cfg,
+        Point::new(r_start.x + 35.0, r_start.y + 30.0),
+        true,
+        Modifiers::default(),
+    );
+    ctrl.handle_pointer_up(&mut doc);
+    let resized_rect = doc.pages[0].find_field(&u_id).unwrap().rect;
+    assert!(resized_rect.w > moved_rect.w + 25.0);
+    assert!(resized_rect.h > moved_rect.h + 20.0);
+
+    // 4. Live edit in Insert mode updates plotted curve(s) live on canvas
+    doc.execute(UndoAction::SetFieldValue {
+        page_index: 0,
+        field_id: u_id.clone(),
+        old_value: unified.value.clone(),
+        new_value: "$y = \\frac{1}{x}$".to_string(),
+        old_user_modified: true,
+    });
+    let (curves_1x, _, _) =
+        sample_plot_curves(&doc.pages[0].find_field(&u_id).unwrap().value, -4.0, 4.0, None, None, 240)
+            .unwrap();
+    assert!(curves_1x[0].segments.len() >= 2, "live edited 1/x must split asymptote");
+    // Undo back to multi-curve parabola + line for export/sidecar checks
+    assert!(doc.undo());
+
+    // 5. Render unified box + Quick Action Bar + Original Handwriting card and verify ZERO collision
+    let mut canvas = TinySkiaCanvas::new();
+    let mut fb = vec![0u8; 1280 * 800 * 4];
+    let cur_rect = doc.pages[0].find_field(&u_id).unwrap().rect;
+    let vp = ViewportTransform::new(1280, 800, ctrl.zoom, ctrl.pan_x, ctrl.pan_y);
+    let anchor = Rect::from_points(
+        vp.page_to_screen_in_doc(&doc, 0, Point::new(cur_rect.x, cur_rect.y)),
+        vp.page_to_screen_in_doc(&doc, 0, Point::new(cur_rect.right(), cur_rect.bottom())),
+    );
+    let acts = [
+        QuickActionKind::PlotZoomOut,
+        QuickActionKind::PlotZoomIn,
+        QuickActionKind::HidePlot,
+        QuickActionKind::RevertInk,
+    ];
+    let (qa_panel, qa_hits) = quick_action_bar_hit_rects(1280.0, 800.0, anchor, &acts).unwrap();
+    assert_eq!(qa_hits.len(), 4);
+    let (lr, _) = left_rail_panel_and_tab_rects(1280.0, 800.0, false);
+    let (ri, _) = right_inspector_panel_and_tab_rects(1280.0, 800.0, false, 248.0, false, (248.0, 560.0));
+    let hw_card = handwritten_source_preview_rect(
+        1280.0,
+        800.0,
+        anchor,
+        220.0,
+        84.0,
+        &[qa_panel],
+        lr.right() + 8.0,
+        ri.x - 8.0,
+    );
+    let ov_qa_hw = (qa_panel.right().min(hw_card.right()) - qa_panel.x.max(hw_card.x)).max(0.0)
+        * (qa_panel.bottom().min(hw_card.bottom()) - qa_panel.y.max(hw_card.y)).max(0.0);
+    assert_eq!(ov_qa_hw, 0.0, "QA bar and Original Handwriting card must not overlap");
+
+    let st = RenderState {
+        doc: &doc,
+        page_index: 0,
+        hover_page_index: 0,
+        zoom: ctrl.zoom,
+        pan_x: ctrl.pan_x,
+        pan_y: ctrl.pan_y,
+        scale_factor: 1.0,
+        page_tiles: &[],
+        mode: RenderMode::Pen,
+        focused_field: Some(&u_id),
+        insert_cursor_char: 0,
+        insert_selection: None,
+        pen_tool: RenderTool::Cursor,
+        pen_color: cfg.pen_colors[0],
+        pen_width: 2.0,
+        highlighter_color: cfg.highlighter_colors[0],
+        highlighter_width: 12.0,
+        eraser_radius: 10.0,
+        pressure_gamma: cfg.pressure_gamma,
+        active_stroke: None,
+        draft_shape: None,
+        selection_rect: None,
+        selected_strokes: &[],
+        selected_shapes: &[],
+        hover_pos: None,
+        hover_screen_pos: None,
+        min_font_size_pt: 7.0,
+        hint_labels: &[],
+        search_matches: &[],
+        text_selection_page: None,
+        text_selection_rects: &[],
+        ime_preedit: None,
+        pan_grab_active: false,
+        palette_colors: &cfg.pen_colors,
+        active_color_idx: 0,
+        toolbar_folded: false,
+        toolbar_cols: 1,
+        toolbar_color_rows: 1,
+        toolbar_y_offset: 0.0,
+        color_picker_open: false,
+        picker_hsv: (0.0, 0.0, 0.0),
+        active_margin_drag: None,
+        quick_actions_anchor: Some(anchor),
+        quick_actions: &acts,
+        command_line: None,
+        command_suggestions: &[],
+        command_suggest_selected: 0,
+        command_autofill: None,
+        status_toast: None,
+        scan_status: "Ready",
+        copen_open: false,
+        copen_selected: 0,
+        settings_open: false,
+        settings_selected: 0,
+        settings_rows: &[],
+        help_open: false,
+        help_scroll: 0,
+        help_lines: &[],
+        pinned_popover_field: None,
+        force_default_font: false,
+        theme: &theme,
+        extras: RenderExtras {
+            use_docked_chrome: true,
+            show_right_bar: true,
+            right_panel_width: 248.0,
+            ..RenderExtras::default()
+        },
+    };
+    canvas.render_frame(&mut fb, 1280, 800, &st);
+
+    // 6. Sidecar v5 round-trip WITH MathPlotSpec AND backwards compatibility with non-plot v5 files
+    save_sidecar(&doc, true).unwrap();
+    let loaded = load_sidecar(&cov_path).unwrap();
+    let lf = &loaded.pages[0].fields[0];
+    assert_eq!(lf.plot, Some(MathPlotSpec::with_x_range(-4.0, 4.0)));
+    assert_eq!(lf.handwritten_source.as_ref().map(Vec::len), Some(2));
+
+    // Legacy v5 file (field with rich styling but NO plot) loads cleanly with plot = None
+    let legacy_cov = tmp.path().join("legacy_v5.cov");
+    let mut legacy_doc = Document::new(
+        pdf_path.clone(),
+        orig_path.clone(),
+        legacy_cov.clone(),
+        vec![PageState::new_blank(595.0, 842.0, PageGuide::Blank)],
+        [0u8; 32],
+    );
+    let mut styled_f = FillableField::new(
+        0,
+        Rect::new(50.0, 50.0, 150.0, 30.0),
+        FieldType::SingleLineText,
+        FieldSource::Manual,
+    );
+    styled_f.value = "Legacy styled".into();
+    let mut fh = FontHint::new(FontFamilyHint::Sans, 12.0, None);
+    fh.bold = true;
+    styled_f.font_hint = Some(fh);
+    legacy_doc.pages[0].fields.push(styled_f);
+    save_sidecar(&legacy_doc, true).unwrap();
+    let legacy_loaded = load_sidecar(&legacy_cov).unwrap();
+    assert_eq!(legacy_loaded.pages[0].fields[0].plot, None);
+    assert!(legacy_loaded.pages[0].fields[0].font_hint.as_ref().unwrap().bold);
+
+    // 7. WYSIWYG PDF Export: vector plot + LaTeX header baked, handwritten_source NEVER baked!
+    let out_pdf = tmp.path().join("phase2_export.pdf");
+    export_shareable_pdf_full(&mut doc, &out_pdf, &ExportOptions::default(), None).unwrap();
+    let eng = PdfiumEngine::open(&out_pdf).unwrap();
+    let rendered = eng.render_page(0, 150.0).unwrap();
+    // Verify non-white ink pixels exist in the exported plot area
+    let colored_px = rendered
+        .rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] < 220 || px[1] < 220 || px[2] < 220)
+        .count();
+    assert!(colored_px > 600, "exported PDF must contain baked LaTeX header + vector plot, got {colored_px}");
+
+    // 8. 1-step Revert Ink restores original handwritten strokes and removes the unified plot box!
+    let cur_field = doc.pages[0].find_field(&u_id).unwrap().clone();
+    let restored = cur_field.handwritten_source.clone().unwrap();
+    doc.execute(UndoAction::RevertFieldToInk {
+        page_index: 0,
+        removed_field: cur_field,
+        restored_strokes: restored,
+    });
+    assert!(doc.pages[0].fields.is_empty());
+    assert_eq!(doc.pages[0].strokes.len(), 2);
+    // And Undo brings the unified equation + plot right back!
+    assert!(doc.undo());
+    assert_eq!(doc.pages[0].fields.len(), 1);
+    assert!(doc.pages[0].fields[0].plot.is_some());
+
+    // 9. Extended CAS end-to-end assertions
+    assert!(is_solvable_math_equation("$x^2 - 5x + 6 = 0$"));
+    assert_eq!(
+        solve_field_equation("$x^2 - 5x + 6 = 0$").unwrap(),
+        "$x^2 - 5x + 6 = 0 \\implies x = 2,\\; 3$"
+    );
+    assert_eq!(
+        evaluate_field_ending_with_equals("expand((x + 2)^3) =").unwrap(),
+        "expand((x + 2)^3) = x^3 + 6x^2 + 12x + 8"
+    );
+    assert_eq!(
+        evaluate_math_expression("factor(2x^2 + 5x + 2)").unwrap(),
+        "(2x + 1)(x + 2)"
+    );
+    assert_eq!(
+        evaluate_math_expression("simplify(\\frac{x^2 - 1}{x - 1})").unwrap(),
+        "x + 1"
+    );
+    assert_eq!(
+        evaluate_math_expression("\\begin{vmatrix} 3 & 1 \\\\ 2 & 5 \\end{vmatrix}").unwrap(),
+        "13"
+    );
+    assert_eq!(
+        evaluate_math_expression("10\\text{ kg} \\cdot 9.81\\text{ m/s}^2").unwrap(),
+        "98.1\\text{ N}"
+    );
+    assert!(evaluate_math_expression("5 m + 3 s").is_err());
+
+    let _ = AppMode::Insert;
+}

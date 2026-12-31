@@ -15,6 +15,12 @@
 use std::collections::HashMap;
 use std::f64::consts::{E, PI, TAU};
 
+pub use crate::engine::math_cas::{
+    is_plottable_math_expression, is_solvable_math_equation, parse_plot_expressions,
+    sample_plot_curves, solve_field_equation, solve_math_equation, ParsedPlotCurve, ParsedPlotSet,
+    SampledPlotCurve,
+};
+
 const PHI: f64 = 1.6180339887498948482;
 
 /// Returns `true` if `raw` (optionally wrapped in `$...$` / `$$...$$`) ends with a standalone `=`
@@ -55,6 +61,10 @@ pub fn evaluate_field_ending_with_equals(raw: &str) -> Result<String, String> {
 /// Evaluates a LaTeX / plain-text math expression (with optional preceding variable definitions
 /// separated by newlines or `;`) and returns the formatted LaTeX result.
 pub fn evaluate_math_expression(input: &str) -> Result<String, String> {
+    if let Some(cas_res) = crate::engine::math_cas::try_eval_extended_cas(input) {
+        return cas_res;
+    }
+
     let mut env: HashMap<String, f64> = HashMap::new();
     let mut sym_env: HashMap<String, Expr> = HashMap::new();
 
@@ -132,7 +142,7 @@ fn normalize_for_cmp(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn split_outer_math_delims(s: &str) -> (&str, &str, &str) {
+pub(crate) fn split_outer_math_delims(s: &str) -> (&str, &str, &str) {
     if s.starts_with("$$") && s.ends_with("$$") && s.len() >= 4 {
         ("$$", &s[2..s.len() - 2], "$$")
     } else if s.starts_with('$') && s.ends_with('$') && s.len() >= 2 {
@@ -146,11 +156,11 @@ fn split_outer_math_delims(s: &str) -> (&str, &str, &str) {
     }
 }
 
-fn strip_outer_math_delims(s: &str) -> &str {
+pub(crate) fn strip_outer_math_delims(s: &str) -> &str {
     split_outer_math_delims(s.trim()).1
 }
 
-fn trim_latex_trailing_space(mut s: &str) -> &str {
+pub(crate) fn trim_latex_trailing_space(mut s: &str) -> &str {
     loop {
         let t = s.trim_end();
         if let Some(rest) = t.strip_suffix("\\,") {
@@ -196,7 +206,7 @@ fn split_assignment(seg: &str) -> Option<(String, &str)> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
-enum Expr {
+pub(crate) enum Expr {
     Num(f64),
     Const(MathConst),
     Var(String),
@@ -244,7 +254,7 @@ enum Expr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MathConst {
+pub(crate) enum MathConst {
     Pi,
     E,
     Tau,
@@ -642,7 +652,7 @@ struct Parser {
     pos: usize,
 }
 
-fn parse_latex_expr(input: &str) -> Result<Expr, String> {
+pub(crate) fn parse_latex_expr(input: &str) -> Result<Expr, String> {
     let toks = tokenize(input)?;
     if toks.is_empty() {
         return Err("Empty math expression".into());
@@ -1332,7 +1342,7 @@ fn detect_primary_var(expr: &Expr) -> Option<String> {
     }
 }
 
-fn contains_var(expr: &Expr, var: &str) -> bool {
+pub(crate) fn contains_var(expr: &Expr, var: &str) -> bool {
     match expr {
         Expr::Var(v) => v == var,
         Expr::Num(_) | Expr::Const(_) => false,
@@ -1387,7 +1397,7 @@ fn contains_var(expr: &Expr, var: &str) -> bool {
     }
 }
 
-fn has_any_free_var(expr: &Expr, env: &HashMap<String, f64>) -> bool {
+pub(crate) fn has_any_free_var(expr: &Expr, env: &HashMap<String, f64>) -> bool {
     match expr {
         Expr::Var(v) => !env.contains_key(v),
         Expr::Num(_) | Expr::Const(_) => false,
@@ -1455,7 +1465,7 @@ fn has_any_free_var(expr: &Expr, env: &HashMap<String, f64>) -> bool {
     }
 }
 
-fn substitute_vars(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
+pub(crate) fn substitute_vars(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
     if map.is_empty() {
         return expr.clone();
     }
@@ -1652,6 +1662,8 @@ fn eval_expr_to_latex(
         if !has_any_free_var(&simp, env) {
             let v = eval_numeric(&simp, env)?;
             Ok(format_exact_number(v, allow_pi_sym))
+        } else if let Some(poly_tex) = crate::engine::math_cas::try_combine_like_poly_terms(&simp) {
+            Ok(poly_tex)
         } else {
             Ok(expr_to_latex(&simp))
         }
@@ -2274,7 +2286,7 @@ fn replace_subexpr(expr: &Expr, target: &Expr, replacement: &Expr) -> Expr {
 // Algebraic Simplifier
 // ---------------------------------------------------------------------------
 
-fn simplify(expr: &Expr) -> Expr {
+pub(crate) fn simplify(expr: &Expr) -> Expr {
     let mut cur = simplify_once(expr);
     for _ in 0..4 {
         let next = simplify_once(&cur);
@@ -2614,7 +2626,7 @@ fn simplify_once(expr: &Expr) -> Expr {
 // High-Precision Numeric Evaluator (with Adaptive 15-pt Gauss-Kronrod Quadrature)
 // ---------------------------------------------------------------------------
 
-fn eval_numeric(expr: &Expr, env: &HashMap<String, f64>) -> Result<f64, String> {
+pub(crate) fn eval_numeric(expr: &Expr, env: &HashMap<String, f64>) -> Result<f64, String> {
     match expr {
         Expr::Num(v) => Ok(*v),
         Expr::Const(c) => Ok(c.value()),
@@ -3080,7 +3092,7 @@ fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
 // Smart Exact LaTeX Formatting
 // ---------------------------------------------------------------------------
 
-fn format_decimal(v: f64) -> String {
+pub(crate) fn format_decimal(v: f64) -> String {
     if v.abs() < 1e-11 {
         return "0".into();
     }
@@ -3093,7 +3105,7 @@ fn format_decimal(v: f64) -> String {
     }
 }
 
-fn format_exact_number(v: f64, allow_pi_sym: bool) -> String {
+pub(crate) fn format_exact_number(v: f64, allow_pi_sym: bool) -> String {
     if v.is_infinite() {
         return if v.is_sign_positive() {
             "\\infty".into()
@@ -3193,7 +3205,7 @@ fn best_rational(x: f64, tol: f64, max_den: i64) -> Option<(i64, i64)> {
     None
 }
 
-fn expr_to_latex(expr: &Expr) -> String {
+pub(crate) fn expr_to_latex(expr: &Expr) -> String {
     expr_to_latex_prec(expr, 0)
 }
 

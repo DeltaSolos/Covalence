@@ -83,10 +83,22 @@
       "id": "14_laser_pointer_trail",
       "passed": true,
       "screenshot": "14_laser_pointer_trail.png"
+    },
+    {
+      "detail": "qa∩hw=0.0, qa∩move=0.0, qa∩del=0.0, hw∩box=0.0, hw∩asym=0.0, curve_px=11402",
+      "id": "15_unified_latex_plot_with_hw_preview",
+      "passed": true,
+      "screenshot": "15_unified_latex_plot_with_hw_preview.png"
+    },
+    {
+      "detail": "solve_qa_hits=1, qa∩move=0.0, qa∩del=0.0",
+      "id": "16_extended_cas_solve_matrix_units",
+      "passed": true,
+      "screenshot": "16_extended_cas_solve_matrix_units.png"
     }
   ],
-  "elapsed_ms": 530,
+  "elapsed_ms": 1019,
   "failures": 0,
   "screenshots_dir": ".agents/visual_qa/screenshots",
-  "total_checks": 14
+  "total_checks": 16
 }

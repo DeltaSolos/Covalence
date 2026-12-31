@@ -11,8 +11,8 @@ pub mod undo;
 pub use document::{Bookmark, Document, McpPolicy, SideCanvasConfig, SideCanvasSide};
 pub use field::{
     cmp_reading_order, field_control_rects, field_control_rects_full, FieldId, FieldSource,
-    FieldType, FillableField, FontFamilyHint, FontHint, ResolvedCharStyle, TextStylePatch,
-    TextStyleSpan,
+    FieldType, FillableField, FontFamilyHint, FontHint, MathPlotSpec, ResolvedCharStyle,
+    TextStylePatch, TextStyleSpan,
 };
 pub use geometry::{
     point_in_polygon, polygon_bbox, GeometrySnapLock, GeometryToolKind, GeometryToolState,

@@ -24,6 +24,7 @@ use covalence::engine::pdf::{PdfEngine, PdfiumEngine};
 use covalence::model::document::Document;
 use covalence::model::field::{
     field_control_rects_full, FieldSource, FieldType, FillableField, FontFamilyHint, FontHint,
+    MathPlotSpec,
 };
 use covalence::model::geometry::{GeometryToolKind, GeometryToolState, Point, Rect};
 use covalence::model::page::{PageGuide, PageState};
@@ -1160,6 +1161,291 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             shot,
             doc.pages[0].strokes.is_empty() && !doc.dirty && red_glow_px > 250,
             format!("doc_strokes={}, dirty={}, red_glow_px={red_glow_px}", doc.pages[0].strokes.len(), doc.dirty),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 15: Unified LaTeX Equation + 2D Vector Plot with Original Handwriting Preview
+    // -----------------------------------------------------------------------
+    {
+        let mut doc = make_base_doc(PathBuf::from("/tmp/vqa_15.pdf"));
+        // Synthesize realistic handwritten strokes for `y = x^2 - 2`
+        let col = [26, 78, 168, 255];
+        let ox = 72.0_f32;
+        let oy = 114.0_f32;
+        let hw_strokes = vec![
+            // 'y'
+            make_stroke(501, &[(ox, oy + 6.0), (ox + 6.0, oy + 16.0)], col, 2.0),
+            make_stroke(502, &[(ox + 12.0, oy + 6.0), (ox + 3.0, oy + 25.0)], col, 2.0),
+            // '='
+            make_stroke(503, &[(ox + 22.0, oy + 10.0), (ox + 36.0, oy + 10.0)], col, 2.0),
+            make_stroke(504, &[(ox + 22.0, oy + 16.0), (ox + 36.0, oy + 16.0)], col, 2.0),
+            // 'x'
+            make_stroke(505, &[(ox + 46.0, oy + 7.0), (ox + 58.0, oy + 20.0)], col, 2.0),
+            make_stroke(506, &[(ox + 58.0, oy + 7.0), (ox + 46.0, oy + 20.0)], col, 2.0),
+            // '^2'
+            make_stroke(
+                507,
+                &[
+                    (ox + 62.0, oy + 2.0),
+                    (ox + 68.0, oy + 0.0),
+                    (ox + 70.0, oy + 4.0),
+                    (ox + 62.0, oy + 10.0),
+                    (ox + 71.0, oy + 10.0),
+                ],
+                col,
+                1.8,
+            ),
+            // '-'
+            make_stroke(508, &[(ox + 80.0, oy + 13.0), (ox + 92.0, oy + 13.0)], col, 2.0),
+            // '2'
+            make_stroke(
+                509,
+                &[
+                    (ox + 100.0, oy + 6.0),
+                    (ox + 108.0, oy + 3.0),
+                    (ox + 112.0, oy + 9.0),
+                    (ox + 100.0, oy + 20.0),
+                    (ox + 113.0, oy + 20.0),
+                ],
+                col,
+                2.0,
+            ),
+        ];
+
+        // Focused unified equation + multi-curve 2D plot box (with preserved handwritten_source!)
+        let mut plot_field = FillableField::new(
+            0,
+            Rect::new(56.0, 96.0, 356.0, 232.0),
+            FieldType::DrawingMathBox,
+            FieldSource::Manual,
+        );
+        plot_field.value = "$f(x) = x^2 - 2; g(x) = x$".to_string();
+        plot_field.is_math = true;
+        plot_field.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 13.0, None));
+        plot_field.handwritten_source = Some(hw_strokes);
+        plot_field.plot = Some(MathPlotSpec::with_x_range(-4.0, 4.0));
+        let pf_id = plot_field.id.clone();
+
+        // Second unfocused unified plot placed cleanly below the Original Handwriting card
+        // demonstrating clean vertical asymptote splitting (`y = 1/x`)
+        let mut asym_field = FillableField::new(
+            0,
+            Rect::new(56.0, 456.0, 356.0, 206.0),
+            FieldType::DrawingMathBox,
+            FieldSource::Manual,
+        );
+        asym_field.value = "$y = \\frac{1}{x}$".to_string();
+        asym_field.is_math = true;
+        asym_field.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 13.0, None));
+        asym_field.plot = Some(MathPlotSpec::with_x_range(-5.0, 5.0));
+
+        doc.pages[0].fields.push(plot_field.clone());
+        doc.pages[0].fields.push(asym_field.clone());
+        doc.bump_revision();
+
+        let mut ctrl = AppController::new(&cfg);
+        ctrl.zoom = 0.92;
+        ctrl.focused_field = Some(pf_id);
+        let vp = ViewportTransform::new(W, H, ctrl.zoom, ctrl.pan_x, ctrl.pan_y);
+        let anchor = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(plot_field.rect.x, plot_field.rect.y)),
+            vp.page_to_screen_in_doc(
+                &doc,
+                0,
+                Point::new(plot_field.rect.right(), plot_field.rect.bottom()),
+            ),
+        );
+        let asym_scr = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(asym_field.rect.x, asym_field.rect.y)),
+            vp.page_to_screen_in_doc(
+                &doc,
+                0,
+                Point::new(asym_field.rect.right(), asym_field.rect.bottom()),
+            ),
+        );
+        let acts = [
+            QuickActionKind::PlotZoomOut,
+            QuickActionKind::PlotZoomIn,
+            QuickActionKind::HidePlot,
+            QuickActionKind::RevertInk,
+        ];
+
+        let mut state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        state.quick_actions_anchor = Some(anchor);
+        state.quick_actions = &acts;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "15_unified_latex_plot_with_hw_preview.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (qa_panel, qa_hits) = quick_action_bar_hit_rects(W as f32, H as f32, anchor, &acts)
+            .expect("Plot QA bar present");
+        let (move_tab_pt, del_pt, _, _) = field_control_rects_full(plot_field.rect, ctrl.zoom);
+        let move_scr = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(move_tab_pt.x, move_tab_pt.y)),
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(move_tab_pt.right(), move_tab_pt.bottom())),
+        );
+        let del_scr = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(del_pt.x, del_pt.y)),
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(del_pt.right(), del_pt.bottom())),
+        );
+        let (lr, _) = left_rail_panel_and_tab_rects(W as f32, H as f32, false);
+        let (ri, _) = right_inspector_panel_and_tab_rects(W as f32, H as f32, false, 248.0, false, (280.0, 480.0));
+        let hw_card = handwritten_source_preview_rect(
+            W as f32,
+            H as f32,
+            anchor,
+            220.0,
+            84.0,
+            &[qa_panel],
+            lr.right() + 8.0,
+            ri.x - 8.0,
+        );
+        let ov_qa_hw = rect_overlap_area(qa_panel, hw_card);
+        let ov_qa_move = rect_overlap_area(qa_panel, move_scr);
+        let ov_qa_del = rect_overlap_area(qa_panel, del_scr);
+        let ov_hw_box = rect_overlap_area(hw_card, anchor);
+        let ov_hw_asym = rect_overlap_area(hw_card, asym_scr);
+        // Count blue + red curve pixels inside the unified plot area
+        let mut curve_px = 0usize;
+        for px in buf.chunks_exact(4) {
+            let b = px[0];
+            let g = px[1];
+            let r = px[2];
+            let is_blue = b > 140 && r < 90;
+            let is_red = r > 150 && g < 85 && b < 95;
+            if is_blue || is_red {
+                curve_px += 1;
+            }
+        }
+        let ok = qa_hits.len() == 4
+            && ov_qa_hw == 0.0
+            && ov_qa_move == 0.0
+            && ov_qa_del == 0.0
+            && ov_hw_box == 0.0
+            && ov_hw_asym == 0.0
+            && curve_px > 400;
+        record_check(
+            "15_unified_latex_plot_with_hw_preview",
+            shot,
+            ok,
+            format!(
+                "qa∩hw={ov_qa_hw:.1}, qa∩move={ov_qa_move:.1}, qa∩del={ov_qa_del:.1}, hw∩box={ov_hw_box:.1}, hw∩asym={ov_hw_asym:.1}, curve_px={curve_px}"
+            ),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 16: Extended Pure-Rust CAS Showcase (`[= Solve]`, Cases, Matrices, Units)
+    // -----------------------------------------------------------------------
+    {
+        let mut doc = make_base_doc(PathBuf::from("/tmp/vqa_16.pdf"));
+        let mut eq_field = FillableField::new(
+            0,
+            Rect::new(56.0, 92.0, 260.0, 44.0),
+            FieldType::DrawingMathBox,
+            FieldSource::Manual,
+        );
+        eq_field.value = "$x^2 - 5x + 6 = 0$".to_string();
+        eq_field.is_math = true;
+        eq_field.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 14.0, None));
+        let eq_id = eq_field.id.clone();
+
+        let cas_samples = [
+            (
+                56.0,
+                160.0,
+                460.0,
+                68.0,
+                "$\\begin{cases} x + y = 5 \\\\ 2x - y = 1 \\end{cases} \\implies x = 2,\\; y = 3$",
+            ),
+            (
+                56.0,
+                248.0,
+                460.0,
+                74.0,
+                "$\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix} \\cdot \\begin{pmatrix} 2 & 0 \\\\ 1 & 3 \\end{pmatrix} = \\begin{pmatrix} 4 & 6 \\\\ 10 & 12 \\end{pmatrix}$",
+            ),
+            (
+                56.0,
+                342.0,
+                460.0,
+                64.0,
+                "$\\begin{vmatrix} 3 & 1 \\\\ 2 & 5 \\end{vmatrix} = 13, \\quad (x + 2)^3 = x^3 + 6x^2 + 12x + 8$",
+            ),
+            (
+                56.0,
+                426.0,
+                460.0,
+                54.0,
+                "$10\\text{ kg} \\cdot 9.81\\text{ m/s}^2 = 98.1\\text{ N}, \\quad 2\\text{ A} \\cdot 5\\text{ }\\Omega = 10\\text{ V}$",
+            ),
+            (
+                56.0,
+                500.0,
+                460.0,
+                54.0,
+                "$100\\text{ km/h} \\to 27.777778\\text{ m/s}, \\quad \\frac{x^2 - 1}{x - 1} = x + 1$",
+            ),
+        ];
+
+        doc.pages[0].fields.push(eq_field.clone());
+        for (x, y, w, h, val) in cas_samples {
+            let mut f = FillableField::new(
+                0,
+                Rect::new(x, y, w, h),
+                FieldType::DrawingMathBox,
+                FieldSource::Manual,
+            );
+            f.value = val.to_string();
+            f.is_math = true;
+            f.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 13.0, None));
+            doc.pages[0].fields.push(f);
+        }
+        doc.bump_revision();
+
+        let mut ctrl = AppController::new(&cfg);
+        ctrl.zoom = 0.98;
+        ctrl.focused_field = Some(eq_id);
+        let vp = ViewportTransform::new(W, H, ctrl.zoom, ctrl.pan_x, ctrl.pan_y);
+        let anchor = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(eq_field.rect.x, eq_field.rect.y)),
+            vp.page_to_screen_in_doc(
+                &doc,
+                0,
+                Point::new(eq_field.rect.right(), eq_field.rect.bottom()),
+            ),
+        );
+        let acts = [QuickActionKind::Solve];
+
+        let mut state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        state.quick_actions_anchor = Some(anchor);
+        state.quick_actions = &acts;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "16_extended_cas_solve_matrix_units.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (qa_panel, qa_hits) = quick_action_bar_hit_rects(W as f32, H as f32, anchor, &acts)
+            .expect("Solve QA bar present");
+        let (move_tab_pt, del_pt, _, _) = field_control_rects_full(eq_field.rect, ctrl.zoom);
+        let move_scr = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(move_tab_pt.x, move_tab_pt.y)),
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(move_tab_pt.right(), move_tab_pt.bottom())),
+        );
+        let del_scr = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(del_pt.x, del_pt.y)),
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(del_pt.right(), del_pt.bottom())),
+        );
+        let ov_move = rect_overlap_area(qa_panel, move_scr);
+        let ov_del = rect_overlap_area(qa_panel, del_scr);
+        let ok = qa_hits.len() == 1 && ov_move == 0.0 && ov_del == 0.0;
+        record_check(
+            "16_extended_cas_solve_matrix_units",
+            shot,
+            ok,
+            format!("solve_qa_hits={}, qa∩move={ov_move:.1}, qa∩del={ov_del:.1}", qa_hits.len()),
         );
     }
 

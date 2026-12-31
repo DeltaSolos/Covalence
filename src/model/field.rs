@@ -346,6 +346,72 @@ impl std::fmt::Display for FieldId {
     }
 }
 
+/// Configuration for an embedded 2D vector mathematical plot attached directly to a
+/// `FillableField` so the LaTeX equation header and 2D coordinate plot act as ONE unified
+/// movable, resizable, live-editable, and undoable object (preserving `handwritten_source`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MathPlotSpec {
+    pub x_min: f64,
+    pub x_max: f64,
+    #[serde(default)]
+    pub y_min: Option<f64>,
+    #[serde(default)]
+    pub y_max: Option<f64>,
+    #[serde(default = "default_plot_show_grid")]
+    pub show_grid: bool,
+}
+
+fn default_plot_show_grid() -> bool {
+    true
+}
+
+impl Default for MathPlotSpec {
+    fn default() -> Self {
+        Self {
+            x_min: -6.0,
+            x_max: 6.0,
+            y_min: None,
+            y_max: None,
+            show_grid: true,
+        }
+    }
+}
+
+impl MathPlotSpec {
+    pub fn with_x_range(x_min: f64, x_max: f64) -> Self {
+        let (lo, hi) = if x_min.is_finite() && x_max.is_finite() && x_max > x_min {
+            (x_min, x_max)
+        } else {
+            (-6.0, 6.0)
+        };
+        Self {
+            x_min: lo,
+            x_max: hi,
+            y_min: None,
+            y_max: None,
+            show_grid: true,
+        }
+    }
+
+    /// Zooms the plot x-domain (and explicit y-domain if set) around its center by `factor`
+    /// (`factor < 1.0` zooms in, `factor > 1.0` zooms out).
+    pub fn zoom_by(&mut self, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let cx = 0.5 * (self.x_min + self.x_max);
+        let half_x = (0.5 * (self.x_max - self.x_min) * factor).clamp(0.25, 1000.0);
+        self.x_min = cx - half_x;
+        self.x_max = cx + half_x;
+        if let (Some(ymin), Some(ymax)) = (self.y_min, self.y_max) {
+            let cy = 0.5 * (ymin + ymax);
+            let half_y = (0.5 * (ymax - ymin) * factor).clamp(0.25, 1000.0);
+            self.y_min = Some(cy - half_y);
+            self.y_max = Some(cy + half_y);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FillableField {
     pub id: FieldId,
@@ -365,13 +431,17 @@ pub struct FillableField {
     /// When true (or when `value` contains `$...$` / LaTeX commands), renders equation typography.
     #[serde(default)]
     pub is_math: bool,
-    /// Original handwritten strokes preserved after Ink-to-Text / Ink-to-Math conversion
-    /// (displayed on hover/select in-editor; NEVER baked into exported shareable PDFs).
+    /// Original handwritten strokes preserved after Ink-to-Text / Ink-to-Math / Ink-to-Plot
+    /// conversion (displayed on hover/select in-editor; NEVER baked into exported shareable PDFs).
     #[serde(default)]
     pub handwritten_source: Option<Vec<Stroke>>,
     /// Per-range rich text formatting spans (bold, italic, underline, strikethrough, font family, size, color).
     #[serde(default)]
     pub style_spans: Vec<TextStyleSpan>,
+    /// Optional embedded 2D coordinate plot rendered beneath the LaTeX equation header as ONE
+    /// unified object.
+    #[serde(default)]
+    pub plot: Option<MathPlotSpec>,
 }
 
 impl FillableField {
@@ -397,6 +467,7 @@ impl FillableField {
             is_math: false,
             handwritten_source: None,
             style_spans: Vec::new(),
+            plot: None,
         }
     }
 
@@ -684,7 +755,7 @@ impl FillableField {
     /// Returns true if this field should render LaTeX math equations when not being actively edited.
     #[inline]
     pub fn has_math_content(&self) -> bool {
-        if self.is_math {
+        if self.is_math || self.plot.is_some() {
             return true;
         }
         let v = self.value.trim();
@@ -713,6 +784,18 @@ impl FillableField {
             || v.contains("\\alpha")
             || v.contains("\\beta")
             || v.contains("\\pi")
+            || v.contains("\\begin{")
+            || v.contains("\\det")
+            || v.contains("\\Omega")
+            || v.contains("\\mu")
+            || v.contains("\\sin")
+            || v.contains("\\cos")
+            || v.contains("\\tan")
+            || v.contains("\\ln")
+            || v.contains("\\log")
+            || v.contains("\\implies")
+            || v.contains("\\text{")
+            || v.contains("\\mathrm{")
     }
 
     pub fn is_empty(&self) -> bool {

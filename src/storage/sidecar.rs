@@ -7,9 +7,9 @@ use thiserror::Error;
 
 use crate::model::{
     Bookmark, DetectedImage, Document, FieldId, FieldSource, FieldType, FillableField,
-    FontFamilyHint, FontHint, MarginExpansion, McpPolicy, OcrWord, PageGuide, PageKind, PageState,
-    PlacedImage, ProposedFill, Rect, Shape, SideCanvasConfig, SideCanvasSide, Stroke, StrokePoint,
-    StrokeStyle, StrokeTool, TextStyleSpan,
+    FontFamilyHint, FontHint, MarginExpansion, MathPlotSpec, McpPolicy, OcrWord, PageGuide,
+    PageKind, PageState, PlacedImage, ProposedFill, Rect, Shape, SideCanvasConfig, SideCanvasSide,
+    Stroke, StrokePoint, StrokeStyle, StrokeTool, TextStyleSpan,
 };
 
 const MAGIC: &[u8; 4] = b"COVL";
@@ -67,6 +67,9 @@ fn estimate_payload_size(doc: &Document) -> usize {
             }
             if f.has_rich_formatting() {
                 est += 128 + f.style_spans.len() * 96;
+            }
+            if f.plot.is_some() {
+                est += 96;
             }
         }
         for s in &page.strokes {
@@ -488,19 +491,29 @@ fn encode_page(
     }
 
     // Format v5: rich text formatting attributes (FontHint extras + per-range TextStyleSpans)
+    // plus optional backwards-compatible 3rd tuple element `Option<MathPlotSpec>` when `plot.is_some()`.
     let styled_count = page
         .fields
         .iter()
-        .filter(|f| f.has_rich_formatting())
+        .filter(|f| f.has_rich_formatting() || f.plot.is_some())
         .count();
     write_varu32(w, styled_count as u32);
     if styled_count > 0 {
         for (fidx, f) in page.fields.iter().enumerate() {
-            if f.has_rich_formatting() {
+            if f.has_rich_formatting() || f.plot.is_some() {
                 write_varu32(w, fidx as u32);
                 json_buf.clear();
-                serde_json::to_writer(&mut *json_buf, &(&f.font_hint, &f.style_spans))
-                    .map_err(|e| SidecarError::Corrupted(format!("style json encode failed: {e}")))?;
+                if f.plot.is_some() {
+                    serde_json::to_writer(&mut *json_buf, &(&f.font_hint, &f.style_spans, &f.plot))
+                        .map_err(|e| {
+                            SidecarError::Corrupted(format!("style+plot json encode failed: {e}"))
+                        })?;
+                } else {
+                    serde_json::to_writer(&mut *json_buf, &(&f.font_hint, &f.style_spans))
+                        .map_err(|e| {
+                            SidecarError::Corrupted(format!("style json encode failed: {e}"))
+                        })?;
+                }
                 write_varu32(w, json_buf.len() as u32);
                 w.extend_from_slice(json_buf);
             }
@@ -592,6 +605,7 @@ fn decode_page(r: &mut ByteReader<'_>, version: u16) -> Result<PageState, Sideca
             is_math: (fflags & (1 << 3)) != 0,
             handwritten_source: None,
             style_spans: Vec::new(),
+            plot: None,
         });
     }
 
@@ -680,7 +694,20 @@ fn decode_page(r: &mut ByteReader<'_>, version: u16) -> Result<PageState, Sideca
             let fidx = r.read_varu32()? as usize;
             let len = r.read_varu32()? as usize;
             let slice = r.read_bytes(len)?;
-            if let Ok((fh, spans)) =
+            if let Ok((fh, spans, plot)) = serde_json::from_slice::<(
+                Option<FontHint>,
+                Vec<TextStyleSpan>,
+                Option<MathPlotSpec>,
+            )>(slice)
+            {
+                if let Some(f) = fields.get_mut(fidx) {
+                    if fh.is_some() {
+                        f.font_hint = fh;
+                    }
+                    f.style_spans = spans;
+                    f.plot = plot;
+                }
+            } else if let Ok((fh, spans)) =
                 serde_json::from_slice::<(Option<FontHint>, Vec<TextStyleSpan>)>(slice)
             {
                 if let Some(f) = fields.get_mut(fidx) {

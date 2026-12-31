@@ -662,6 +662,7 @@ fn parse_atom(chars: &[char], pos: &mut usize) -> Option<MathNode> {
         '<' => " < ".to_string(),
         '>' => " > ".to_string(),
         ',' => ", ".to_string(),
+        ';' => "; ".to_string(),
         _ => ch.to_string(),
     };
     Some(MathNode::Text(mapped))
@@ -705,6 +706,28 @@ fn parse_command(cmd: &str, chars: &[char], pos: &mut usize) -> MathNode {
             inner: Box::new(parse_atom(chars, pos).unwrap_or_else(|| MathNode::Text(String::new()))),
         },
         "text" | "mathrm" | "mathbf" | "mathit" | "operatorname" => {
+            skip_ws(chars, pos);
+            if *pos < chars.len() && chars[*pos] == '{' {
+                let save = *pos;
+                *pos += 1;
+                let start = *pos;
+                let mut depth = 1usize;
+                let mut has_backslash = false;
+                while *pos < chars.len() && depth > 0 {
+                    match chars[*pos] {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        '\\' => has_backslash = true,
+                        _ => {}
+                    }
+                    *pos += 1;
+                }
+                if depth == 0 && !has_backslash {
+                    let s: String = chars[start..*pos - 1].iter().collect();
+                    return MathNode::Text(s);
+                }
+                *pos = save;
+            }
             parse_atom(chars, pos).unwrap_or_else(|| MathNode::Text(String::new()))
         }
         "left" => {
@@ -734,6 +757,7 @@ fn parse_command(cmd: &str, chars: &[char], pos: &mut usize) -> MathNode {
                 "bmatrix" => ('[', ']'),
                 "vmatrix" => ('|', '|'),
                 "Bmatrix" => ('{', '}'),
+                "cases" => ('{', ' '),
                 _ => (' ', ' '),
             };
             let mut rows: Vec<Vec<MathNode>> = Vec::new();
@@ -854,12 +878,13 @@ fn lookup_latex_symbol(cmd: &str) -> String {
         "cap" => " ∩ ",
         "emptyset" => "∅",
         "deg" | "circ" => "°",
+        "top" => "⊤",
         "ldots" | "cdots" | "dots" => "…",
         "quad" => "  ",
         "qquad" => "    ",
         // Named standard functions
         "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "ln" | "log" | "exp" | "lim"
-        | "det" | "max" | "min" | "sup" | "inf" | "arg" | "mod" => return format!("{cmd} "),
+        | "det" | "tr" | "max" | "min" | "sup" | "inf" | "arg" | "mod" => return format!("{cmd} "),
         other => return other.to_string(),
     }
     .to_string()
@@ -1064,8 +1089,9 @@ fn measure_math_node_fast(
             }
             let inner_w: f32 =
                 col_w.iter().sum::<f32>() + col_gap * ncols.saturating_sub(1) as f32;
-            let dw = if *open != ' ' { px * 0.42 } else { 0.0 }
-                + if *close != ' ' { px * 0.42 } else { 0.0 };
+            let delim_pad = px * 0.16;
+            let dw = if *open != ' ' { px * 0.42 + delim_pad } else { 0.0 }
+                + if *close != ' ' { px * 0.42 + delim_pad } else { 0.0 };
             let half = total_h * 0.5;
             let axis = px * 0.30;
             MathBoxMetrics {
@@ -1276,8 +1302,9 @@ fn measure_into_arena(
 
             let inner_w: f32 =
                 col_w.iter().sum::<f32>() + col_gap * ncols.saturating_sub(1) as f32;
-            let dw = if *open != ' ' { px * 0.42 } else { 0.0 }
-                + if *close != ' ' { px * 0.42 } else { 0.0 };
+            let delim_pad = px * 0.16;
+            let dw = if *open != ' ' { px * 0.42 + delim_pad } else { 0.0 }
+                + if *close != ' ' { px * 0.42 + delim_pad } else { 0.0 };
             let half = total_h * 0.5;
             let axis = px * 0.30;
             MathBoxMetrics {
@@ -1640,10 +1667,11 @@ fn draw_measured_node(
             let top_y = axis_y - mat.total_h * 0.5;
             let bot_y = axis_y + mat.total_h * 0.5;
 
+            let delim_pad = px * 0.16;
             let mut cx = x;
             if *open != ' ' {
                 push_tall_delim(strokes, pixmap, *open, cx, top_y, bot_y, px * 0.40, color, sw);
-                cx += px * 0.46;
+                cx += px * 0.44 + delim_pad;
             }
             let inner_x0 = cx;
             let mut cur_y = top_y;
@@ -1678,7 +1706,7 @@ fn draw_measured_node(
                     strokes,
                     pixmap,
                     *close,
-                    inner_x0 + inner_w + px * 0.08,
+                    inner_x0 + inner_w + delim_pad,
                     top_y,
                     bot_y,
                     px * 0.40,
@@ -2141,6 +2169,32 @@ fn push_tall_delim(
                 color,
                 sw,
             );
+        }
+        '{' => {
+            let h = bot_y - top_y;
+            let pts = [
+                (x + w * 0.88, top_y),
+                (x + w * 0.52, top_y + h * 0.08),
+                (x + w * 0.52, mid_y - h * 0.08),
+                (x + w * 0.14, mid_y),
+                (x + w * 0.52, mid_y + h * 0.08),
+                (x + w * 0.52, bot_y - h * 0.08),
+                (x + w * 0.88, bot_y),
+            ];
+            strokes.push_polyline(pixmap, &pts, color, sw);
+        }
+        '}' => {
+            let h = bot_y - top_y;
+            let pts = [
+                (x + w * 0.12, top_y),
+                (x + w * 0.48, top_y + h * 0.08),
+                (x + w * 0.48, mid_y - h * 0.08),
+                (x + w * 0.86, mid_y),
+                (x + w * 0.48, mid_y + h * 0.08),
+                (x + w * 0.48, bot_y - h * 0.08),
+                (x + w * 0.12, bot_y),
+            ];
+            strokes.push_polyline(pixmap, &pts, color, sw);
         }
         _ => {}
     }

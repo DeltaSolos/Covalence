@@ -194,6 +194,11 @@ pub enum QuickActionKind {
     ToText,
     ToMath,
     Calculate,
+    Solve,
+    Plot,
+    PlotZoomOut,
+    PlotZoomIn,
+    HidePlot,
     RevertInk,
     SaveStamp,
     FontDropdown,
@@ -217,6 +222,11 @@ impl QuickActionKind {
             Self::ToText => "To Text",
             Self::ToMath => "To Math",
             Self::Calculate => "= Calculate",
+            Self::Solve => "= Solve",
+            Self::Plot => "= Plot",
+            Self::PlotZoomOut => "Zoom -",
+            Self::PlotZoomIn => "Zoom +",
+            Self::HidePlot => "Hide Plot",
             Self::RevertInk => "Revert Ink",
             Self::SaveStamp => "+Stamp",
             Self::FontDropdown => "Font v",
@@ -1806,6 +1816,11 @@ pub fn quick_action_bar_hit_rects(
             QuickActionKind::ToText => 58.0,
             QuickActionKind::ToMath => 60.0,
             QuickActionKind::Calculate => 76.0,
+            QuickActionKind::Solve => 62.0,
+            QuickActionKind::Plot => 54.0,
+            QuickActionKind::PlotZoomOut => 52.0,
+            QuickActionKind::PlotZoomIn => 52.0,
+            QuickActionKind::HidePlot => 64.0,
             QuickActionKind::RevertInk => 72.0,
             QuickActionKind::SaveStamp => 58.0,
             QuickActionKind::FontDropdown => 86.0,
@@ -1869,6 +1884,11 @@ pub fn quick_action_bar_hit_rects(
         matches!(
             a,
             QuickActionKind::Calculate
+                | QuickActionKind::Solve
+                | QuickActionKind::Plot
+                | QuickActionKind::PlotZoomOut
+                | QuickActionKind::PlotZoomIn
+                | QuickActionKind::HidePlot
                 | QuickActionKind::RevertInk
                 | QuickActionKind::FontDropdown
                 | QuickActionKind::FormatBold
@@ -8436,11 +8456,18 @@ fn draw_fields(
                 .map(|h| h.family)
                 .unwrap_or(FontFamilyHint::Sans)
         };
+        let outer_rect = rect;
+        let (rect, maybe_plot_rect) = if field.plot.is_some() {
+            let (hdr, plt) = crate::render::plot::unified_plot_rects(outer_rect);
+            (hdr, Some(plt))
+        } else {
+            (outer_rect, None)
+        };
         let base_pt = field
             .font_hint
             .as_ref()
             .map(|h| h.size_pt)
-            .unwrap_or_else(|| (field.rect.h * 0.65).clamp(8.0, 14.0));
+            .unwrap_or_else(|| (rect.h / s.max(0.01) * 0.65).clamp(8.0, 14.0));
         let is_text_box_normal = is_focused
             && state.mode == RenderMode::Normal
             && state.extras.text_box_normal
@@ -8916,6 +8943,35 @@ fn draw_fields(
         }
         }
 
+        // Embedded 2D vector plot rendered directly below the LaTeX equation header as ONE unified
+        // object (updates live even while editing the LaTeX equation in Insert mode!).
+        if let (Some(plot_spec), Some(plot_rect)) = (field.plot.as_ref(), maybe_plot_rect) {
+            let dark_plot = state.extras.invert_paper || (page.is_dynamic_note && theme.is_dark());
+            crate::render::plot::draw_math_plot_2d(
+                pixmap,
+                font_atlas,
+                display_value,
+                plot_spec,
+                plot_rect,
+                s,
+                sf,
+                dark_plot,
+                theme,
+            );
+            // Re-stroke crisp 0px outer frame around the entire unified equation+plot box
+            if is_focused {
+                stroke_rect(pixmap, outer_rect, theme.field_focus_border, 2.0 * sf, None);
+            } else {
+                stroke_rect(
+                    pixmap,
+                    outer_rect,
+                    with_alpha(theme.accent, 130),
+                    1.0 * sf,
+                    None,
+                );
+            }
+        }
+
         if field.field_type != FieldType::Checkbox
             && !display_value.is_empty()
             && !field.has_math_content()
@@ -8934,9 +8990,9 @@ fn draw_fields(
             );
         }
 
-        if overflowed {
+        if overflowed && maybe_plot_rect.is_none() {
             overflowed_fields.push((page_index, field.id.clone()));
-            draw_overflow_indicator(pixmap, rect, theme, sf);
+            draw_overflow_indicator(pixmap, outer_rect, theme, sf);
         }
 
         // Crisp 0px Mango-rice interactive handles on the focused non-Checkbox text field:
@@ -9142,7 +9198,13 @@ fn draw_quick_action_bar(
             }
             continue;
         }
-        let is_ai = matches!(hit.action, QuickActionKind::AskAi | QuickActionKind::Calculate);
+        let is_ai = matches!(
+            hit.action,
+            QuickActionKind::AskAi
+                | QuickActionKind::Calculate
+                | QuickActionKind::Solve
+                | QuickActionKind::Plot
+        );
         let is_active_fmt = match hit.action {
             QuickActionKind::FormatBold => state.extras.active_text_bold,
             QuickActionKind::FormatItalic => state.extras.active_text_italic,
