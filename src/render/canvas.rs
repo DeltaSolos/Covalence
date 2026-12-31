@@ -356,6 +356,7 @@ pub enum LeftRailAction {
     Split,
     InvertPaper,
     Rotate,
+    Layers,
     Revert,
     Settings,
     Help,
@@ -373,6 +374,7 @@ impl LeftRailAction {
             Self::Split => "Split Pane [Ctrl+W v]",
             Self::InvertPaper => "Dark Paper Invert [I]",
             Self::Rotate => "Rotate Page +90 deg",
+            Self::Layers => "Annotation Layers (:layers)",
             Self::Revert => "Revert Changes (:revert)",
             Self::Settings => "Settings (:settings)",
             Self::Help => "Help & Keybindings [?]",
@@ -658,6 +660,19 @@ pub struct RenderExtras<'a> {
     /// Ephemeral Laser Pointer trails (never saved or exported).
     pub laser_trails: &'a [LaserTrail],
     pub laser_fade_alpha: f32,
+    /// Smart size-aware multi-page spread layout toggle (`AppConfig::smart_spread`).
+    pub smart_spread: bool,
+    /// Pending outward drag preview on an already-cropped edge: `(page_index, edge_code, delta_pt)`.
+    pub pending_crop_outward_preview: Option<(usize, u8, f32)>,
+    /// Open inline choice popover after releasing an outward drag on a cropped edge:
+    /// `(page_index, edge_code, delta_pt)`.
+    pub crop_choice_popover: Option<(usize, u8, f32)>,
+    /// Hovered page row in the Right Inspector `PAGES` section: `(page_index, row_rect_logical)`.
+    pub hovered_inspector_page: Option<(usize, Rect)>,
+    /// Multi-Layer Annotations floating panel open state & optional inline rename state.
+    pub layers_panel_open: bool,
+    pub renaming_layer_id: Option<u32>,
+    pub renaming_layer_text: &'a str,
 }
 
 impl Default for RenderExtras<'_> {
@@ -735,6 +750,13 @@ impl Default for RenderExtras<'_> {
             geometry_snap_readout: None,
             laser_trails: &[],
             laser_fade_alpha: 1.0,
+            smart_spread: false,
+            pending_crop_outward_preview: None,
+            crop_choice_popover: None,
+            hovered_inspector_page: None,
+            layers_panel_open: false,
+            renaming_layer_id: None,
+            renaming_layer_text: "",
         }
     }
 }
@@ -846,6 +868,284 @@ pub struct HelpDisplayLine {
     pub description: String,
 }
 
+/// Hit-testable action inside the inline cropped-edge Restore-vs-Expand choice popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropChoiceHit {
+    RestorePdf,
+    ExpandGuide(PageGuide),
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropChoiceHitRect {
+    pub rect: Rect,
+    pub action: CropChoiceHit,
+}
+
+/// Hit-testable action inside the floating `LAYERS` panel anchored beside the Left Tool Rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayersPanelHit {
+    SelectLayer(u32),
+    ToggleVisible(u32),
+    ToggleLocked(u32),
+    ToggleExport(u32),
+    RenameLayer(u32),
+    DeleteLayer(u32),
+    AddLayer,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayersPanelHitRect {
+    pub rect: Rect,
+    pub action: LayersPanelHit,
+}
+
+/// Hit-testable action inside the empty-launch Welcome Launcher screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WelcomeHit {
+    OpenPdfCard,
+    CreateNoteCard,
+    RecentPdf(usize),
+    BackHome,
+    DirUp,
+    DirEntry(usize),
+    NoteGuide(PageGuide),
+    NoteSize(crate::storage::NotebookPageSize),
+    NoteCreateConfirm,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WelcomeHitRect {
+    pub rect: Rect,
+    pub action: WelcomeHit,
+}
+
+/// Logical document-space placement rectangle of one page (used by Smart Multi-Page Spread layout).
+/// `x` is centered around `0.0` (so `screen_x = vp.width * 0.5 + layout.x * s + vp.pan_x`);
+/// `y` is measured downward from document top (`>= PAGE_TOP_PAD_PT`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageLayoutRect {
+    pub page_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+const SPREAD_COL_GAP_PT: f32 = 24.0;
+const SPREAD_SUB_GAP_PT: f32 = 16.0;
+
+/// Computes the smart size-aware 2D page layout in document points (`O(P)`).
+///
+/// - Determines the document's reference ("default") page size `(ref_w, ref_h)` from the median
+///   standard non-dynamic page dimensions (defaulting to `595 × 842 pt`).
+/// - Standard pages sit cleanly side-by-side (`[P1] [P2]`).
+/// - Smaller/compact pages (e.g., ~1/3-height Snip pages or dynamic note cards) stack vertically
+///   within a half-column beside a full-height page up to `~ref_h`, while narrow pages
+///   (`w <= 0.65 * ref_w`) pack multiple cards horizontally across one spread row.
+/// - Extra-wide landscape or heavily margin-expanded pages (`w > 1.35 * ref_w`) get their own
+///   centered full row so neighbors never overlap.
+pub fn compute_smart_spread_layout(doc: &Document) -> Vec<PageLayoutRect> {
+    let n = doc.pages.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // 1. Compute reference default page size (median of standard non-dynamic pages).
+    let max_h = doc
+        .pages
+        .iter()
+        .map(|p| p.effective_base_height())
+        .fold(0.0_f32, f32::max);
+    let mut std_ws: Vec<f32> = Vec::with_capacity(n);
+    let mut std_hs: Vec<f32> = Vec::with_capacity(n);
+    for p in &doc.pages {
+        if !p.is_dynamic_note && p.effective_base_height() >= max_h * 0.55 {
+            std_ws.push(p.effective_base_width());
+            std_hs.push(p.effective_base_height());
+        }
+    }
+    if std_ws.is_empty() {
+        for p in &doc.pages {
+            std_ws.push(p.total_width());
+            std_hs.push(p.total_height());
+        }
+    }
+    std_ws.sort_by(f32::total_cmp);
+    std_hs.sort_by(f32::total_cmp);
+    let ref_w = std_ws
+        .get(std_ws.len() / 2)
+        .copied()
+        .unwrap_or(595.0)
+        .max(144.0);
+    let ref_h = std_hs
+        .get(std_hs.len() / 2)
+        .copied()
+        .unwrap_or(842.0)
+        .max(144.0);
+
+    let row_target_w = ref_w * 2.0 + SPREAD_COL_GAP_PT;
+    let wide_thresh = ref_w * 1.35;
+    let narrow_thresh = ref_w * 0.65;
+
+    let mut out: Vec<PageLayoutRect> = Vec::with_capacity(n);
+    let mut cur_y = PAGE_TOP_PAD_PT;
+    let mut i = 0usize;
+
+    while i < n {
+        let pw = doc.pages[i].total_width();
+        let ph = doc.pages[i].total_height();
+
+        // Case A: Extra-wide landscape / heavily expanded page gets its own centered row
+        if pw > wide_thresh {
+            out.push(PageLayoutRect {
+                page_index: i,
+                x: -pw * 0.5,
+                y: cur_y,
+                w: pw,
+                h: ph,
+            });
+            cur_y += ph + PAGE_GAP_PT;
+            i += 1;
+            continue;
+        }
+
+        // Case B: Consecutive narrow cards (<= 0.65 * ref_w) pack horizontally across one row
+        if pw <= narrow_thresh {
+            let start = i;
+            let mut row_w = pw;
+            let mut row_h = ph;
+            let mut end = i + 1;
+            while end < n {
+                let nw = doc.pages[end].total_width();
+                let nh = doc.pages[end].total_height();
+                if nw <= narrow_thresh && row_w + SPREAD_COL_GAP_PT + nw <= row_target_w + 1.0 {
+                    row_w += SPREAD_COL_GAP_PT + nw;
+                    row_h = row_h.max(nh);
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut cx = -row_w * 0.5;
+            for idx in start..end {
+                let cw = doc.pages[idx].total_width();
+                let ch = doc.pages[idx].total_height();
+                out.push(PageLayoutRect {
+                    page_index: idx,
+                    x: cx,
+                    y: cur_y + (row_h - ch) * 0.5,
+                    w: cw,
+                    h: ch,
+                });
+                cx += cw + SPREAD_COL_GAP_PT;
+            }
+            cur_y += row_h + PAGE_GAP_PT;
+            i = end;
+            continue;
+        }
+
+        // Case C: Smart 2-column spread row with vertical sub-column stacking of short/compact pages
+        let mut left_col: Vec<(usize, f32, f32)> = vec![(i, pw, ph)];
+        let mut left_w = pw;
+        let mut left_h = ph;
+        i += 1;
+
+        // If the first page in left_col is short (<= 0.65 * ref_h), stack subsequent short pages in left_col
+        if ph <= ref_h * 0.65 {
+            while i < n {
+                let nw = doc.pages[i].total_width();
+                let nh = doc.pages[i].total_height();
+                if nw <= ref_w * 1.15
+                    && nh <= ref_h * 0.65
+                    && left_h + SPREAD_SUB_GAP_PT + nh <= ref_h * 1.08
+                {
+                    left_col.push((i, nw, nh));
+                    left_w = left_w.max(nw);
+                    left_h += SPREAD_SUB_GAP_PT + nh;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Build right_col if the next page fits beside left_col
+        let mut right_col: Vec<(usize, f32, f32)> = Vec::new();
+        let mut right_w = 0.0_f32;
+        let mut right_h = 0.0_f32;
+        if i < n {
+            let nw = doc.pages[i].total_width();
+            let nh = doc.pages[i].total_height();
+            if nw <= wide_thresh && left_w + SPREAD_COL_GAP_PT + nw <= row_target_w * 1.18 {
+                right_col.push((i, nw, nh));
+                right_w = nw;
+                right_h = nh;
+                i += 1;
+
+                // Stack additional compact pages vertically inside right_col up to ~max(left_h, ref_h)
+                let col_h_cap = left_h.max(ref_h) * 1.08;
+                let short_thresh = left_h.max(ref_h) * 0.65;
+                if right_h <= short_thresh {
+                    while i < n {
+                        let fw = doc.pages[i].total_width();
+                        let fh = doc.pages[i].total_height();
+                        if fw <= ref_w * 1.15
+                            && fh <= short_thresh
+                            && right_h + SPREAD_SUB_GAP_PT + fh <= col_h_cap
+                        {
+                            right_col.push((i, fw, fh));
+                            right_w = right_w.max(fw);
+                            right_h += SPREAD_SUB_GAP_PT + fh;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let row_h = left_h.max(right_h);
+        let total_row_w = if right_col.is_empty() {
+            left_w
+        } else {
+            left_w + SPREAD_COL_GAP_PT + right_w
+        };
+        let left_x = -total_row_w * 0.5;
+        let mut ly = cur_y + (row_h - left_h) * 0.5;
+        for (pidx, cw, ch) in left_col {
+            out.push(PageLayoutRect {
+                page_index: pidx,
+                x: left_x + (left_w - cw) * 0.5,
+                y: ly,
+                w: cw,
+                h: ch,
+            });
+            ly += ch + SPREAD_SUB_GAP_PT;
+        }
+        if !right_col.is_empty() {
+            let right_x = left_x + left_w + SPREAD_COL_GAP_PT;
+            let mut ry = cur_y + (row_h - right_h) * 0.5;
+            for (pidx, cw, ch) in right_col {
+                out.push(PageLayoutRect {
+                    page_index: pidx,
+                    x: right_x + (right_w - cw) * 0.5,
+                    y: ry,
+                    w: cw,
+                    h: ch,
+                });
+                ry += ch + SPREAD_SUB_GAP_PT;
+            }
+        }
+        cur_y += row_h + PAGE_GAP_PT;
+    }
+
+    out
+}
+
 /// Exact logical viewport mapping shared between rendering and mouse/stylus/hit-testing code.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportTransform {
@@ -854,6 +1154,7 @@ pub struct ViewportTransform {
     pub zoom: f32,
     pub pan_x: f32,
     pub pan_y: f32,
+    pub smart_spread: bool,
 }
 
 impl ViewportTransform {
@@ -864,6 +1165,7 @@ impl ViewportTransform {
             zoom,
             pan_x,
             pan_y,
+            smart_spread: false,
         }
     }
 
@@ -874,7 +1176,14 @@ impl ViewportTransform {
             zoom,
             pan_x,
             pan_y,
+            smart_spread: false,
         }
+    }
+
+    #[inline]
+    pub const fn with_smart_spread(mut self, smart_spread: bool) -> Self {
+        self.smart_spread = smart_spread;
+        self
     }
 
     #[inline]
@@ -895,8 +1204,8 @@ impl ViewportTransform {
         let total_left = (self.width - total.w * s) * 0.5 + self.pan_x;
         let total_top = (usable_h - total.h * s) * 0.5 + self.pan_y;
         Point::new(
-            total_left + page.margins.left * s,
-            total_top + page.margins.top * s,
+            total_left - total.x * s,
+            total_top - total.y * s,
         )
     }
 
@@ -919,7 +1228,7 @@ impl ViewportTransform {
     }
 
     /// Vertical offset (in PDF points) of the top of `page_index`'s full canvas inside the
-    /// continuous multi-page document stack.
+    /// continuous single-column multi-page document stack.
     pub fn page_y_offset_pt(doc: &Document, page_index: usize) -> f32 {
         let mut y = PAGE_TOP_PAD_PT;
         for page in doc.pages.iter().take(page_index) {
@@ -928,7 +1237,7 @@ impl ViewportTransform {
         y
     }
 
-    /// Total height (in PDF points) of the entire continuous multi-page document stack,
+    /// Total height (in PDF points) of the entire continuous single-column document stack,
     /// including top/bottom padding and inter-page gaps.
     pub fn total_doc_height_pt(doc: &Document) -> f32 {
         if doc.pages.is_empty() {
@@ -939,12 +1248,40 @@ impl ViewportTransform {
         PAGE_TOP_PAD_PT * 2.0 + pages_h + gaps_h
     }
 
+    /// Total document height in PDF points respecting `smart_spread` layout mode.
+    pub fn total_doc_height_pt_for(doc: &Document, smart_spread: bool) -> f32 {
+        if !smart_spread {
+            return Self::total_doc_height_pt(doc);
+        }
+        let layout = compute_smart_spread_layout(doc);
+        let max_bot = layout
+            .iter()
+            .map(|r| r.y + r.h)
+            .fold(0.0_f32, f32::max);
+        if max_bot <= 0.0 {
+            0.0
+        } else {
+            max_bot + PAGE_TOP_PAD_PT
+        }
+    }
+
     /// Logical screen rectangle of the full white expanded canvas for `page_index`.
     pub fn page_total_screen_rect(&self, doc: &Document, page_index: usize) -> Rect {
         let Some(page) = doc.pages.get(page_index) else {
             return Rect::default();
         };
         let s = self.scale();
+        if self.smart_spread {
+            let layout = compute_smart_spread_layout(doc);
+            if let Some(lr) = layout.get(page_index) {
+                return Rect::new(
+                    self.width * 0.5 + lr.x * s + self.pan_x,
+                    lr.y * s + self.pan_y,
+                    lr.w * s,
+                    lr.h * s,
+                );
+            }
+        }
         let total_w = page.total_width() * s;
         let total_h = page.total_height() * s;
         let x = (self.width - total_w) * 0.5 + self.pan_x;
@@ -952,16 +1289,17 @@ impl ViewportTransform {
         Rect::new(x, y, total_w, total_h)
     }
 
-    /// Logical screen position of original PDF `(0, 0)` on `page_index` in continuous layout.
+    /// Logical screen position of original PDF `(0, 0)` on `page_index` in continuous or spread layout.
     pub fn pdf_origin_in_doc(&self, doc: &Document, page_index: usize) -> Point {
         let Some(page) = doc.pages.get(page_index) else {
             return Point::new(0.0, 0.0);
         };
         let total_rect = self.page_total_screen_rect(doc, page_index);
+        let total_page = page.total_rect();
         let s = self.scale();
         Point::new(
-            total_rect.x + page.margins.left * s,
-            total_rect.y + page.margins.top * s,
+            total_rect.x - total_page.x * s,
+            total_rect.y - total_page.y * s,
         )
     }
 
@@ -979,14 +1317,59 @@ impl ViewportTransform {
         Point::new((screen_pt.x - origin.x) / s, (screen_pt.y - origin.y) / s)
     }
 
-    /// Maps a logical screen point to the page directly under it (or the closest page vertically
-    /// if the point lies in an inter-page gap / above page 0 / below the last page), returning
-    /// `(page_index, page_space_point)`.
+    /// Maps a logical screen point to the page directly under it (or the closest page
+    /// if the point lies in a gap), returning `(page_index, page_space_point)`.
     pub fn screen_to_page_hit(&self, doc: &Document, screen_pt: Point) -> Option<(usize, Point)> {
         if doc.pages.is_empty() {
             return None;
         }
         let s = self.scale();
+        if self.smart_spread {
+            let layout = compute_smart_spread_layout(doc);
+            let mut best_idx = 0usize;
+            let mut best_d2 = f32::INFINITY;
+            let mut best_rect = Rect::default();
+            for lr in &layout {
+                let r = Rect::new(
+                    self.width * 0.5 + lr.x * s + self.pan_x,
+                    lr.y * s + self.pan_y,
+                    lr.w * s,
+                    lr.h * s,
+                );
+                let dx = if screen_pt.x < r.x {
+                    r.x - screen_pt.x
+                } else if screen_pt.x > r.right() {
+                    screen_pt.x - r.right()
+                } else {
+                    0.0
+                };
+                let dy = if screen_pt.y < r.y {
+                    r.y - screen_pt.y
+                } else if screen_pt.y > r.bottom() {
+                    screen_pt.y - r.bottom()
+                } else {
+                    0.0
+                };
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = lr.page_index;
+                    best_rect = r;
+                    if d2 == 0.0 {
+                        break;
+                    }
+                }
+            }
+            let page = &doc.pages[best_idx];
+            let tp = page.total_rect();
+            let ox = best_rect.x - tp.x * s;
+            let oy = best_rect.y - tp.y * s;
+            return Some((
+                best_idx,
+                Point::new((screen_pt.x - ox) / s, (screen_pt.y - oy) / s),
+            ));
+        }
+
         let mut best_idx = 0usize;
         let mut best_dist = f32::INFINITY;
         let mut best_y_pt = PAGE_TOP_PAD_PT;
@@ -1017,8 +1400,9 @@ impl ViewportTransform {
         let total_w = page.total_width() * s;
         let rect_x = (self.width - total_w) * 0.5 + self.pan_x;
         let rect_y = best_y_pt * s + self.pan_y;
-        let origin_x = rect_x + page.margins.left * s;
-        let origin_y = rect_y + page.margins.top * s;
+        let tp = page.total_rect();
+        let origin_x = rect_x - tp.x * s;
+        let origin_y = rect_y - tp.y * s;
         Some((
             best_idx,
             Point::new((screen_pt.x - origin_x) / s, (screen_pt.y - origin_y) / s),
@@ -1034,15 +1418,8 @@ impl ViewportTransform {
         tol_px: f32,
     ) -> Option<(usize, crate::app::MarginEdge)> {
         use crate::app::MarginEdge;
-        let s = self.scale();
         let mut best: Option<(f32, usize, MarginEdge)> = None;
-        let mut y_pt = PAGE_TOP_PAD_PT;
-        for (i, page) in doc.pages.iter().enumerate() {
-            let total_w = page.total_width() * s;
-            let total_h = page.total_height() * s;
-            let x = (self.width - total_w) * 0.5 + self.pan_x;
-            let y = y_pt * s + self.pan_y;
-            let r = Rect::new(x, y, total_w, total_h);
+        let mut check_rect = |i: usize, r: Rect| {
             let candidates = [
                 (
                     MarginEdge::Top,
@@ -1072,7 +1449,29 @@ impl ViewportTransform {
                     }
                 }
             }
-            y_pt += page.total_height() + PAGE_GAP_PT;
+        };
+
+        let s = self.scale();
+        if self.smart_spread {
+            for lr in compute_smart_spread_layout(doc) {
+                let r = Rect::new(
+                    self.width * 0.5 + lr.x * s + self.pan_x,
+                    lr.y * s + self.pan_y,
+                    lr.w * s,
+                    lr.h * s,
+                );
+                check_rect(lr.page_index, r);
+            }
+        } else {
+            let mut y_pt = PAGE_TOP_PAD_PT;
+            for (i, page) in doc.pages.iter().enumerate() {
+                let total_w = page.total_width() * s;
+                let total_h = page.total_height() * s;
+                let x = (self.width - total_w) * 0.5 + self.pan_x;
+                let y = y_pt * s + self.pan_y;
+                check_rect(i, Rect::new(x, y, total_w, total_h));
+                y_pt += page.total_height() + PAGE_GAP_PT;
+            }
         }
         best.map(|(_, idx, edge)| (idx, edge))
     }
@@ -1082,6 +1481,10 @@ impl ViewportTransform {
     pub fn page_gap_screen_rect(&self, doc: &Document, after_page_index: usize) -> Option<Rect> {
         let page_a = doc.pages.get(after_page_index)?;
         let s = self.scale();
+        if self.smart_spread {
+            let r = self.page_total_screen_rect(doc, after_page_index);
+            return Some(Rect::new(r.x, r.bottom(), r.w, PAGE_GAP_PT * s));
+        }
         let y_a_bot = (Self::page_y_offset_pt(doc, after_page_index) + page_a.total_height()) * s
             + self.pan_y;
         let gap_h = PAGE_GAP_PT * s;
@@ -1106,15 +1509,39 @@ impl ViewportTransform {
         if gap_px < 10.0 {
             return None;
         }
-        // Keep the top/bottom 8px (or 24% of gap) reserved for margin edge handles!
         let edge_pad = (gap_px * 0.24).clamp(4.0, 9.0);
+        if self.smart_spread {
+            let layout = compute_smart_spread_layout(doc);
+            for lr in &layout {
+                let r = Rect::new(
+                    self.width * 0.5 + lr.x * s + self.pan_x,
+                    lr.y * s + self.pan_y,
+                    lr.w * s,
+                    lr.h * s,
+                );
+                let is_last = lr.page_index + 1 >= doc.pages.len();
+                let bot_limit = if is_last {
+                    r.bottom() + gap_px + edge_pad
+                } else {
+                    r.bottom() + gap_px - edge_pad
+                };
+                if screen_pt.x >= r.x
+                    && screen_pt.x <= r.right()
+                    && screen_pt.y >= r.bottom() + edge_pad
+                    && screen_pt.y <= bot_limit
+                {
+                    return Some(lr.page_index);
+                }
+            }
+            return None;
+        }
+
         let mut y_pt = PAGE_TOP_PAD_PT;
         for i in 0..doc.pages.len() {
             let page_a = &doc.pages[i];
             let is_last = i + 1 >= doc.pages.len();
             let bot_y = (y_pt + page_a.total_height()) * s + self.pan_y;
             let next_top = bot_y + gap_px;
-            // Below the last page, there is no next page's top-margin handle to avoid!
             let bot_limit = if is_last {
                 next_top + edge_pad
             } else {
@@ -1136,13 +1563,35 @@ impl ViewportTransform {
         None
     }
 
-    /// Returns the index of the page containing or closest to the vertical center of the viewport.
+    /// Returns the index of the page containing or closest to the center of the viewport.
     pub fn closest_page_to_center(&self, doc: &Document) -> usize {
         if doc.pages.is_empty() {
             return 0;
         }
         let center_y = self.usable_height() * 0.5;
         let s = self.scale();
+        if self.smart_spread {
+            let center_x = self.width * 0.5;
+            let mut best_idx = 0usize;
+            let mut best_d2 = f32::INFINITY;
+            for lr in compute_smart_spread_layout(doc) {
+                let rx = self.width * 0.5 + lr.x * s + self.pan_x;
+                let ry = lr.y * s + self.pan_y;
+                let rw = lr.w * s;
+                let rh = lr.h * s;
+                let cy = ry + rh * 0.5;
+                let cx = rx + rw * 0.5;
+                let dy = cy - center_y;
+                let dx = (cx - center_x) * 0.25;
+                let d2 = dy * dy + dx * dx;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = lr.page_index;
+                }
+            }
+            return best_idx;
+        }
+
         let mut best_idx = 0usize;
         let mut best_dist = f32::INFINITY;
         let mut best_center_dist = f32::INFINITY;
@@ -1175,6 +1624,12 @@ impl ViewportTransform {
     /// viewport (with `PAGE_TOP_PAD_PT * zoom` padding; equals `0.0` for page 0).
     pub fn pan_y_for_page(&self, doc: &Document, page_index: usize) -> f32 {
         let clamped = page_index.min(doc.pages.len().saturating_sub(1));
+        if self.smart_spread {
+            let layout = compute_smart_spread_layout(doc);
+            if let Some(lr) = layout.get(clamped) {
+                return -(lr.y - PAGE_TOP_PAD_PT) * self.scale();
+            }
+        }
         -(Self::page_y_offset_pt(doc, clamped) - PAGE_TOP_PAD_PT) * self.scale()
     }
 
@@ -1182,6 +1637,16 @@ impl ViewportTransform {
     pub fn visible_pages(&self, doc: &Document) -> Vec<usize> {
         let usable_h = self.usable_height();
         let s = self.scale();
+        if self.smart_spread {
+            return compute_smart_spread_layout(doc)
+                .into_iter()
+                .filter_map(|lr| {
+                    let y = lr.y * s + self.pan_y;
+                    let bottom = y + lr.h * s;
+                    (bottom > 0.0 && y < usable_h).then_some(lr.page_index)
+                })
+                .collect();
+        }
         let mut out = Vec::new();
         let mut y_pt = PAGE_TOP_PAD_PT;
         for (i, page) in doc.pages.iter().enumerate() {
@@ -1199,9 +1664,25 @@ impl ViewportTransform {
     }
 
     /// Single-pass `O(P)` helper returning `(page_index, total_screen_rect)` for all visible pages.
-    fn visible_pages_with_rects(&self, doc: &Document) -> Vec<(usize, Rect)> {
+    pub fn visible_pages_with_rects(&self, doc: &Document) -> Vec<(usize, Rect)> {
         let usable_h = self.usable_height();
         let s = self.scale();
+        if self.smart_spread {
+            return compute_smart_spread_layout(doc)
+                .into_iter()
+                .filter_map(|lr| {
+                    let y = lr.y * s + self.pan_y;
+                    let total_h = lr.h * s;
+                    let bottom = y + total_h;
+                    if bottom > 0.0 && y < usable_h {
+                        let x = self.width * 0.5 + lr.x * s + self.pan_x;
+                        Some((lr.page_index, Rect::new(x, y, lr.w * s, total_h)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
         let mut out = Vec::new();
         let mut y_pt = PAGE_TOP_PAD_PT;
         for (i, page) in doc.pages.iter().enumerate() {
@@ -1248,10 +1729,11 @@ impl PageProjector {
             // `render_pan_fast_path` so pan frames and settled frames share identical sub-pixel phase
             // (eliminating 0.5–1px PDF shaking when zoomed in!).
             let ts = vp.page_total_screen_rect(doc, page_index);
+            let tp = page.total_rect();
             Self {
                 origin_px: Point::new(
-                    (ts.x * sf).round() + page.margins.left * s_px,
-                    (ts.y * sf).round() + page.margins.top * s_px,
+                    (ts.x * sf).round() - tp.x * s_px,
+                    (ts.y * sf).round() - tp.y * s_px,
                 ),
                 scale_px: s_px,
                 sf,
@@ -2698,6 +3180,8 @@ pub struct TinySkiaCanvas {
     decoded_placed_images: Vec<((usize, String), Pixmap)>,
     page_bgra_cache: Vec<CachedPageBgra>,
     page_tile_bgra_cache: Vec<CachedPageTileBgra>,
+    /// Bounded LRU cache (cap 16) for Right Inspector `PAGES` hover miniature thumbnails.
+    page_thumb_cache: Vec<((usize, u64), Pixmap)>,
     toolbar_bgra_cache: Option<CachedStripBgra>,
     right_bar_bgra_cache: Option<CachedStripBgra>,
     statusline_bgra_cache: Option<CachedStripBgra>,
@@ -2739,6 +3223,7 @@ impl TinySkiaCanvas {
         self.decoded_placed_images.clear();
         self.page_bgra_cache.clear();
         self.page_tile_bgra_cache.clear();
+        self.page_thumb_cache.clear();
         self.toolbar_bgra_cache = None;
         self.right_bar_bgra_cache = None;
         self.statusline_bgra_cache = None;
@@ -2762,6 +3247,7 @@ impl TinySkiaCanvas {
             decoded_placed_images: Vec::new(),
             page_bgra_cache: Vec::new(),
             page_tile_bgra_cache: Vec::new(),
+            page_thumb_cache: Vec::new(),
             toolbar_bgra_cache: None,
             right_bar_bgra_cache: None,
             statusline_bgra_cache: None,
@@ -2835,7 +3321,8 @@ impl Canvas for TinySkiaCanvas {
             state.zoom,
             state.pan_x,
             state.pan_y,
-        );
+        )
+        .with_smart_spread(state.extras.smart_spread);
 
         let scene_key = compute_scene_key(phys_w, phys_h, sf, state);
         let chrome_key = compute_chrome_key(phys_w, phys_h, sf, state);
@@ -2874,6 +3361,10 @@ impl Canvas for TinySkiaCanvas {
             && !state.extras.search_bar_open
             && !state.extras.close_confirm_open
             && !state.extras.bookmark_editor_open
+            && !state.extras.layers_panel_open
+            && state.extras.crop_choice_popover.is_none()
+            && state.extras.pending_crop_outward_preview.is_none()
+            && state.extras.hovered_inspector_page.is_none()
             && state.extras.pending_snip.is_none()
             && state.extras.snip_draft_rect.is_none()
             && state.extras.draft_field_rect.is_none()
@@ -2961,6 +3452,7 @@ impl Canvas for TinySkiaCanvas {
         let font_atlas = &self.font_atlas;
         let scaled_tiles = &mut self.scaled_tiles;
         let decoded_placed_images = &mut self.decoded_placed_images;
+        let page_thumb_cache = &mut self.page_thumb_cache;
         let usable_h_px = ((logical_h - STATUSLINE_HEIGHT).max(0.0) * sf)
             .ceil()
             .clamp(0.0, phys_h as f32) as u32;
@@ -2996,6 +3488,7 @@ impl Canvas for TinySkiaCanvas {
                 composited_pixmap,
                 base_pixmap,
                 font_atlas,
+                page_thumb_cache,
                 vp,
                 phys_w,
                 phys_h,
@@ -3352,6 +3845,7 @@ impl Canvas for TinySkiaCanvas {
                             composited_pixmap,
                             base_pixmap,
                             font_atlas,
+                            page_thumb_cache,
                             vp,
                             phys_w,
                             phys_h,
@@ -3399,12 +3893,8 @@ impl Canvas for TinySkiaCanvas {
                 };
                 let proj = PageProjector::for_page(vp, state.doc, page_idx, sf);
                 let total_screen = proj.rect(page.total_rect());
-                let pdf_screen = proj.rect(Rect::new(
-                    0.0,
-                    0.0,
-                    page.effective_base_width(),
-                    page.effective_base_height(),
-                ));
+                let pdf_rect = page.visible_pdf_rect();
+                let pdf_screen = proj.rect(pdf_rect);
 
                 // Drop shadow (skip heavy white-paper shadow on seamless GTK dynamic note pages)
                 if !page.is_dynamic_note {
@@ -3447,14 +3937,7 @@ impl Canvas for TinySkiaCanvas {
                                 .page_tiles
                                 .iter()
                                 .any(|(idx, _, tw, th)| *idx == page_idx && *tw > 0 && *th > 0)
-                                .then(|| {
-                                    Rect::new(
-                                        0.0,
-                                        0.0,
-                                        page.effective_base_width(),
-                                        page.effective_base_height(),
-                                    )
-                                });
+                                .then_some(pdf_rect);
                             draw_page_guides(
                                 page_scene_pixmap,
                                 page,
@@ -3469,12 +3952,13 @@ impl Canvas for TinySkiaCanvas {
                     }
                 }
 
-                // Cached PDF page bitmap (supports single-page rotation & Invert-Paper dark reading!)
+                // Cached PDF page bitmap (supports crop_uv, single-page rotation & Invert-Paper dark reading!)
                 draw_page_tile(
                     page_scene_pixmap,
                     scaled_tiles,
                     page_idx,
                     pdf_screen,
+                    page.crop_uv(),
                     page.rotation_deg,
                     state.extras.invert_paper,
                     theme,
@@ -3485,6 +3969,7 @@ impl Canvas for TinySkiaCanvas {
                 draw_placed_images(
                     page_scene_pixmap,
                     decoded_placed_images,
+                    state.doc,
                     page_idx,
                     page,
                     proj,
@@ -3742,6 +4227,11 @@ impl Canvas for TinySkiaCanvas {
             draw_close_confirm_modal(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
         }
 
+        // 6g. Floating Multi-Layer Annotations panel (anchored cleanly right of Left Rail)
+        if state.extras.layers_panel_open {
+            draw_layers_panel(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
+        }
+
         // 7. Centered scrollable `:help` modal overlay
         if state.help_open {
             draw_help_modal(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
@@ -3757,6 +4247,7 @@ impl Canvas for TinySkiaCanvas {
             composited_pixmap,
             base_pixmap,
             font_atlas,
+            page_thumb_cache,
             vp,
             phys_w,
             phys_h,
@@ -3805,12 +4296,7 @@ impl TinySkiaCanvas {
     ) {
         let total_page = page.total_rect();
         let total_screen = proj.rect(total_page);
-        let pdf_rect = Rect::new(
-            0.0,
-            0.0,
-            page.effective_base_width(),
-            page.effective_base_height(),
-        );
+        let pdf_rect = page.visible_pdf_rect();
         let pdf_screen = proj.rect(pdf_rect);
         let theme = state.theme;
         let pm_rect = Rect::new(0.0, 0.0, pm.width() as f32, pm.height() as f32);
@@ -3887,6 +4373,7 @@ impl TinySkiaCanvas {
             &mut self.scaled_tiles,
             page_idx,
             pdf_screen,
+            page.crop_uv(),
             page.rotation_deg,
             state.extras.invert_paper,
             theme,
@@ -3895,6 +4382,7 @@ impl TinySkiaCanvas {
         draw_placed_images(
             pm,
             &mut self.decoded_placed_images,
+            state.doc,
             page_idx,
             page,
             proj,
@@ -4128,10 +4616,11 @@ impl TinySkiaCanvas {
                 let ch = total_h_px + (pad_px as u32) * 2;
                 let mut pm = Pixmap::new(cw, ch)?;
                 pm.fill(to_color(state.theme.canvas_bg));
+                let tp = page.total_rect();
                 let proj = PageProjector {
                     origin_px: Point::new(
-                        pad_px as f32 + page.margins.left * preview_s_px,
-                        pad_px as f32 + page.margins.top * preview_s_px,
+                        pad_px as f32 - tp.x * preview_s_px,
+                        pad_px as f32 - tp.y * preview_s_px,
                     ),
                     scale_px: preview_s_px,
                     sf,
@@ -4248,10 +4737,11 @@ impl TinySkiaCanvas {
                 } else {
                     let mut pm = Pixmap::new(cw, ch)?;
                     pm.fill(to_color(state.theme.canvas_bg));
+                    let tp = page.total_rect();
                     let proj = PageProjector {
                         origin_px: Point::new(
-                            pad_px as f32 + page.margins.left * s_px,
-                            pad_px as f32 + page.margins.top * s_px,
+                            pad_px as f32 - tp.x * s_px,
+                            pad_px as f32 - tp.y * s_px,
                         ),
                         scale_px: s_px,
                         sf,
@@ -4334,17 +4824,18 @@ impl TinySkiaCanvas {
                             if !tile_inside_page {
                                 pm.fill(to_color(state.theme.canvas_bg));
                             }
+                            let tp = page.total_rect();
                             let proj = PageProjector {
                                 origin_px: Point::new(
-                                    pad_px as f32 + page.margins.left * s_px - tile_ox as f32,
-                                    pad_px as f32 + page.margins.top * s_px - tile_oy as f32,
+                                    pad_px as f32 - tp.x * s_px - tile_ox as f32,
+                                    pad_px as f32 - tp.y * s_px - tile_oy as f32,
                                 ),
                                 scale_px: s_px,
                                 sf,
                             };
                             let tile_page_rect = Rect::new(
-                                (tile_ox as f32 - pad_px as f32) * inv_s - page.margins.left - 8.0,
-                                (tile_oy as f32 - pad_px as f32) * inv_s - page.margins.top - 8.0,
+                                (tile_ox as f32 - pad_px as f32) * inv_s + tp.x - 8.0,
+                                (tile_oy as f32 - pad_px as f32) * inv_s + tp.y - 8.0,
                                 (tile_w as f32) * inv_s + 16.0,
                                 (tile_h as f32) * inv_s + 16.0,
                             );
@@ -5209,6 +5700,7 @@ fn compute_page_base_key(page_idx: usize, sf: f32, state: &RenderState<'_>) -> u
     sf.to_bits().hash(&mut h);
     state.doc.revision.hash(&mut h);
     state.doc.ink_revision.hash(&mut h);
+    state.doc.layer_visibility_hash().hash(&mut h);
     state.focused_field.hash(&mut h);
     state.insert_cursor_char.hash(&mut h);
     state.insert_selection.hash(&mut h);
@@ -5221,6 +5713,10 @@ fn compute_page_base_key(page_idx: usize, sf: f32, state: &RenderState<'_>) -> u
     if let Some(pg) = state.doc.pages.get(page_idx) {
         pg.rotation_deg.hash(&mut h);
         pg.placed_images.len().hash(&mut h);
+        pg.crop.left.to_bits().hash(&mut h);
+        pg.crop.right.to_bits().hash(&mut h);
+        pg.crop.top.to_bits().hash(&mut h);
+        pg.crop.bottom.to_bits().hash(&mut h);
     }
     state.selected_strokes.hash(&mut h);
     state.selected_shapes.hash(&mut h);
@@ -5294,6 +5790,7 @@ fn compute_toolbar_strip_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderSt
     state.extras.invert_paper.hash(&mut h);
     state.extras.split_active.hash(&mut h);
     state.extras.search_bar_open.hash(&mut h);
+    state.extras.layers_panel_open.hash(&mut h);
     hash_theme(&mut h, state.theme);
     h.finish()
 }
@@ -5386,6 +5883,9 @@ fn compute_statusline_strip_key(phys_w: u32, phys_h: u32, sf: f32, state: &Rende
     state.page_index.hash(&mut h);
     state.doc.page_count().hash(&mut h);
     state.doc.dirty.hash(&mut h);
+    state.doc.active_layer_id.hash(&mut h);
+    state.doc.layers.len().hash(&mut h);
+    state.doc.active_layer().name.hash(&mut h);
     state.doc.pending_proposal_count().hash(&mut h);
     state.zoom.to_bits().hash(&mut h);
     state.command_line.hash(&mut h);
@@ -5424,6 +5924,8 @@ fn compute_scene_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>)
     phys_h.hash(&mut h);
     sf.to_bits().hash(&mut h);
     state.doc.revision.hash(&mut h);
+    state.doc.layer_visibility_hash().hash(&mut h);
+    state.extras.smart_spread.hash(&mut h);
     state.page_index.hash(&mut h);
     state.zoom.to_bits().hash(&mut h);
     state.pan_x.to_bits().hash(&mut h);
@@ -5599,6 +6101,20 @@ fn compute_chrome_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>
         state.picker_hsv.2.to_bits().hash(&mut h);
     }
     state.active_margin_drag.hash(&mut h);
+    state.extras.layers_panel_open.hash(&mut h);
+    if state.extras.layers_panel_open {
+        state.doc.active_layer_id.hash(&mut h);
+        state.doc.layers.len().hash(&mut h);
+        for l in &state.doc.layers {
+            l.id.hash(&mut h);
+            l.name.hash(&mut h);
+            l.visible.hash(&mut h);
+            l.locked.hash(&mut h);
+            l.export.hash(&mut h);
+        }
+        state.extras.renaming_layer_id.hash(&mut h);
+        state.extras.renaming_layer_text.hash(&mut h);
+    }
 
     state.selected_strokes.hash(&mut h);
     if !state.selected_strokes.is_empty() {
@@ -5795,6 +6311,9 @@ fn draw_page_ink_filtered(
 
     // 1. Translucent completed highlighter strokes
     for stroke in &page.strokes {
+        if !state.doc.is_layer_visible(stroke.layer_id) {
+            continue;
+        }
         if stroke.tool == StrokeTool::Highlighter {
             let selected =
                 (is_active_page || is_hover_page) && state.selected_strokes.contains(&stroke.id);
@@ -5809,6 +6328,9 @@ fn draw_page_ink_filtered(
 
     // 2. Completed pen strokes (pressure-sensitive variable-width)
     for stroke in &page.strokes {
+        if !state.doc.is_layer_visible(stroke.layer_id) {
+            continue;
+        }
         if stroke.tool == StrokeTool::Pen {
             let selected =
                 (is_active_page || is_hover_page) && state.selected_strokes.contains(&stroke.id);
@@ -5823,6 +6345,9 @@ fn draw_page_ink_filtered(
 
     // 3. Completed shapes
     for shape in &page.shapes {
+        if !state.doc.is_layer_visible(shape.layer_id) {
+            continue;
+        }
         let selected = is_active_page && state.selected_shapes.contains(&shape.id);
         if let Some(fr) = filter_rect {
             if !shape_intersects_page_rect(shape, &fr, selected) {
@@ -5996,6 +6521,7 @@ fn draw_page_tile(
     scaled_tiles: &mut Vec<((usize, u32, u32, usize, u16, bool), Pixmap)>,
     page_idx: usize,
     pdf_screen: Rect,
+    crop_uv: Option<[f32; 4]>,
     rotation_deg: u16,
     invert_paper: bool,
     theme: &Theme,
@@ -6035,9 +6561,9 @@ fn draw_page_tile(
         return;
     };
 
-    // Cache pre-scaled full-page tiles only when <= 1800px; for zoomed-in views (> 1800px),
-    // sample ONLY the visible clipped viewport directly so we never allocate 32-64MB scaled tiles!
-    if target_w <= 1800 && target_h <= 1800 {
+    // Cache pre-scaled full-page tiles only when uncropped and <= 1800px; for cropped or
+    // zoomed-in views (> 1800px), sample ONLY the visible clipped viewport directly!
+    if crop_uv.is_none() && target_w <= 1800 && target_h <= 1800 {
         let key = (
             page_idx,
             target_w,
@@ -6121,13 +6647,14 @@ fn draw_page_tile(
         }
     }
 
-    // Fast zero-allocation viewport-clipped tile sampler for zoomed-in views (supports 0/90/180/270 + dark mode!)
+    // Fast zero-allocation viewport-clipped tile sampler for cropped or zoomed-in views (supports 0/90/180/270 + dark mode!)
     blit_pdf_tile_clipped_scaled(
         pixmap,
         &tile_bytes[..expected],
         tw,
         th,
         pdf_screen,
+        crop_uv,
         rot,
         invert_paper,
         theme,
@@ -6179,6 +6706,7 @@ fn blit_pdf_tile_clipped_scaled(
     src_w: u32,
     src_h: u32,
     pdf_screen: Rect,
+    crop_uv: Option<[f32; 4]>,
     rot: u16,
     invert_paper: bool,
     theme: &Theme,
@@ -6193,6 +6721,12 @@ fn blit_pdf_tile_clipped_scaled(
         return;
     }
 
+    let (cu0, cv0, cu1, cv1) = crop_uv.map_or((0.0_f64, 0.0_f64, 1.0_f64, 1.0_f64), |c| {
+        (c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64)
+    });
+    let cu_span = (cu1 - cu0).max(1e-5);
+    let cv_span = (cv1 - cv0).max(1e-5);
+
     let dark_bg = theme.paper_dark_bg();
     let dark_fg = theme.paper_dark_fg();
     let d_stride = dst.width() as usize * 4;
@@ -6204,9 +6738,11 @@ fn blit_pdf_tile_clipped_scaled(
 
     if rot == 0 && !invert_paper {
         // High-precision pixel-center-aligned 2x2 SWAR bilinear sampler (eliminates nearest-neighbor
-        // shimmer & 1px stem shaking when zoomed in 2x–5x!).
-        let scale_x = (src_w as f64) / (pdf_screen.w as f64).max(1.0);
-        let scale_y = (src_h as f64) / (pdf_screen.h as f64).max(1.0);
+        // shimmer & 1px stem shaking when zoomed in 2x–5x, strictly clipped to `crop_uv`!).
+        let scale_x = (src_w as f64 * cu_span) / (pdf_screen.w as f64).max(1.0);
+        let scale_y = (src_h as f64 * cv_span) / (pdf_screen.h as f64).max(1.0);
+        let base_u = cu0 * src_w as f64;
+        let base_v = cv0 * src_h as f64;
         let max_fx_f = max_sx as f64;
         let max_fy_f = max_sy as f64;
         let (dp, dst_u32, ds) = unsafe { dst_data.align_to_mut::<u32>() };
@@ -6216,7 +6752,7 @@ fn blit_pdf_tile_clipped_scaled(
             let s_w = src_w as usize;
             let mut x_coords: Vec<(usize, usize, u32)> = Vec::with_capacity(cw);
             for dx in dx0..dx1 {
-                let u = ((dx as f64 + 0.5 - pdf_screen.x as f64) * scale_x - 0.5)
+                let u = (base_u + (dx as f64 + 0.5 - pdf_screen.x as f64) * scale_x - 0.5)
                     .clamp(0.0, max_fx_f);
                 let fx = (u * 256.0 + 0.5) as usize;
                 let sx0 = (fx >> 8).min(max_sx);
@@ -6225,7 +6761,7 @@ fn blit_pdf_tile_clipped_scaled(
                 x_coords.push((sx0, sx1, wx));
             }
             for dy in dy0..dy1 {
-                let v = ((dy as f64 + 0.5 - pdf_screen.y as f64) * scale_y - 0.5)
+                let v = (base_v + (dy as f64 + 0.5 - pdf_screen.y as f64) * scale_y - 0.5)
                     .clamp(0.0, max_fy_f);
                 let fy = (v * 256.0 + 0.5) as usize;
                 let sy0 = (fy >> 8).min(max_sy);
@@ -6287,10 +6823,12 @@ fn blit_pdf_tile_clipped_scaled(
         }
     }
 
-    // Smooth 2x2 bilinear + LUT dark inversion for unrotated zoomed tiles
+    // Smooth 2x2 bilinear + LUT dark inversion for unrotated zoomed/cropped tiles
     if rot == 0 && invert_paper {
-        let scale_x = (src_w as f64) / (pdf_screen.w as f64).max(1.0);
-        let scale_y = (src_h as f64) / (pdf_screen.h as f64).max(1.0);
+        let scale_x = (src_w as f64 * cu_span) / (pdf_screen.w as f64).max(1.0);
+        let scale_y = (src_h as f64 * cv_span) / (pdf_screen.h as f64).max(1.0);
+        let base_u = cu0 * src_w as f64;
+        let base_v = cv0 * src_h as f64;
         let max_fx_f = max_sx as f64;
         let max_fy_f = max_sy as f64;
         let (sp, src_u32, ss) = unsafe { src_rgba.align_to::<u32>() };
@@ -6298,7 +6836,7 @@ fn blit_pdf_tile_clipped_scaled(
             let s_w = src_w as usize;
             let mut x_coords: Vec<(usize, usize, u32)> = Vec::with_capacity(cw);
             for dx in dx0..dx1 {
-                let u = ((dx as f64 + 0.5 - pdf_screen.x as f64) * scale_x - 0.5)
+                let u = (base_u + (dx as f64 + 0.5 - pdf_screen.x as f64) * scale_x - 0.5)
                     .clamp(0.0, max_fx_f);
                 let fx = (u * 256.0 + 0.5) as usize;
                 let sx0 = (fx >> 8).min(max_sx);
@@ -6307,7 +6845,7 @@ fn blit_pdf_tile_clipped_scaled(
                 x_coords.push((sx0, sx1, wx));
             }
             for dy in dy0..dy1 {
-                let v = ((dy as f64 + 0.5 - pdf_screen.y as f64) * scale_y - 0.5)
+                let v = (base_v + (dy as f64 + 0.5 - pdf_screen.y as f64) * scale_y - 0.5)
                     .clamp(0.0, max_fy_f);
                 let fy = (v * 256.0 + 0.5) as usize;
                 let sy0 = (fy >> 8).min(max_sy);
@@ -6357,11 +6895,17 @@ fn blit_pdf_tile_clipped_scaled(
     let inv_h = 1.0 / pdf_screen.h.max(1.0);
     let sw_f = src_w as f32;
     let sh_f = src_h as f32;
+    let cu0_f = cu0 as f32;
+    let cv0_f = cv0 as f32;
+    let cu_span_f = cu_span as f32;
+    let cv_span_f = cv_span as f32;
     for dy in dy0..dy1 {
-        let v = ((dy as f32 + 0.5 - pdf_screen.y) * inv_h).clamp(0.0, 0.999_99);
+        let nv = ((dy as f32 + 0.5 - pdf_screen.y) * inv_h).clamp(0.0, 0.999_99);
+        let v = (cv0_f + nv * cv_span_f).clamp(0.0, 0.999_99);
         let d_row = dy * d_stride;
         for dx in dx0..dx1 {
-            let u = ((dx as f32 + 0.5 - pdf_screen.x) * inv_w).clamp(0.0, 0.999_99);
+            let nu = ((dx as f32 + 0.5 - pdf_screen.x) * inv_w).clamp(0.0, 0.999_99);
+            let u = (cu0_f + nu * cu_span_f).clamp(0.0, 0.999_99);
             let (su, sv) = match rot {
                 90 => (v, 1.0 - u),
                 180 => (1.0 - u, 1.0 - v),
@@ -6429,6 +6973,7 @@ pub fn invert_pixmap_for_dark_theme(pm: &mut Pixmap, dark_bg: [u8; 4], dark_fg: 
 fn draw_placed_images(
     pixmap: &mut Pixmap,
     cache: &mut Vec<((usize, String), Pixmap)>,
+    doc: &Document,
     page_idx: usize,
     page: &PageState,
     proj: PageProjector,
@@ -6439,6 +6984,9 @@ fn draw_placed_images(
     }
     let pm_rect = Rect::new(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32);
     for img in &page.placed_images {
+        if !doc.is_layer_visible(img.layer_id) {
+            continue;
+        }
         if let Some(cr) = clip_page_rect {
             if !img.rect.intersects(&cr) {
                 continue;
@@ -6492,6 +7040,7 @@ fn draw_dynamic_overlays(
     pixmap: &mut Pixmap,
     base_pixmap: &Pixmap,
     font_atlas: &FontAtlas,
+    page_thumb_cache: &mut Vec<((usize, u64), Pixmap)>,
     vp: ViewportTransform,
     phys_w: u32,
     phys_h: u32,
@@ -6520,6 +7069,8 @@ fn draw_dynamic_overlays(
         || state.extras.close_confirm_open
         || state.extras.bookmark_editor_open
         || state.extras.font_dropdown_open
+        || state.extras.layers_panel_open
+        || state.extras.crop_choice_popover.is_some()
         || state.color_picker_open
         || state.copen_open;
 
@@ -7026,11 +7577,46 @@ fn draw_dynamic_overlays(
                 let total_screen = proj.rect(page.total_rect());
                 draw_margin_handle_tabs(pixmap, total_screen, theme, sf, Some(edge_code));
                 dmg = dmg.union(rect_to_damage(total_screen, 18.0 * sf, phys_w, phys_h));
-                if let Some(strip_dmg) = draw_margin_guide_strip(
+                if let Some((p_idx, p_edge, p_delta)) = state.extras.pending_crop_outward_preview {
+                    if p_idx == drag_page && p_edge == edge_code && p_delta > 0.5 {
+                        if let Some(prev_dmg) = draw_crop_outward_preview(
+                            pixmap, font_atlas, vp, state.doc, p_idx, p_edge, p_delta, theme, sf,
+                            phys_w, phys_h,
+                        ) {
+                            dmg = dmg.union(prev_dmg);
+                        }
+                    }
+                } else if let Some(strip_dmg) = draw_margin_guide_strip(
                     pixmap, font_atlas, vp, state.doc, drag_page, edge_code, theme, sf, phys_w, phys_h,
                 ) {
                     dmg = dmg.union(strip_dmg);
                 }
+            }
+        } else if let Some((c_page, c_edge, c_delta)) = state.extras.crop_choice_popover {
+            if let Some(cp_dmg) = draw_crop_choice_popover(
+                pixmap,
+                font_atlas,
+                vp,
+                state.doc,
+                c_page,
+                c_edge,
+                c_delta,
+                logical_w,
+                logical_h,
+                state.toolbar_folded,
+                state.extras.show_left_rail,
+                state.extras.show_right_bar,
+                state.extras.right_panel_folded,
+                state.extras.right_panel_width,
+                state.extras.right_panel_popped_out,
+                state.extras.right_panel_float_size,
+                cursor_screen_pos,
+                theme,
+                sf,
+                phys_w,
+                phys_h,
+            ) {
+                dmg = dmg.union(cp_dmg);
             }
         } else if !hovering_palette && !any_popup_open {
             if let Some(cp) = cursor_screen_pos {
@@ -7258,6 +7844,27 @@ fn draw_dynamic_overlays(
                 }
             }
         }
+        }
+
+        // d2c. Right Inspector `PAGES` hover live miniature page thumbnail preview card
+        if !modals_open && state.extras.show_right_bar && !state.extras.right_panel_folded {
+            if let Some((thumb_page_idx, row_rect)) = state.extras.hovered_inspector_page {
+                if let Some(th_dmg) = draw_hovered_inspector_page_thumbnail(
+                    pixmap,
+                    font_atlas,
+                    page_thumb_cache,
+                    state,
+                    thumb_page_idx,
+                    row_rect,
+                    logical_w,
+                    logical_h,
+                    sf,
+                    phys_w,
+                    phys_h,
+                ) {
+                    dmg = dmg.union(th_dmg);
+                }
+            }
         }
 
         // d2b. Native Installed Font Family Popdown Menu (from Right Inspector `TEXT` or Selection Popup)
@@ -7868,6 +8475,340 @@ fn draw_page_guides(
                 pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
             }
         }
+        PageGuide::Cornell => {
+            let line_col = if invert_paper {
+                [64, 72, 86, 255]
+            } else {
+                [202, 216, 232, 255]
+            };
+            let div_col = if invert_paper {
+                [108, 120, 144, 255]
+            } else {
+                [142, 162, 192, 255]
+            };
+            let header_h = (total.h * 0.095).clamp(48.0, 84.0);
+            let summary_h = (total.h * 0.16).clamp(64.0, 148.0);
+            let cue_x = total.x + (total.w * 0.28).clamp(80.0, 220.0);
+            let pad_x = 18.0_f32;
+            let header_y = total.y + header_h;
+            let summary_y = total.bottom() - summary_h;
+
+            // Ruled lines inside the right notes column
+            let mut pb_lines = PathBuilder::new();
+            let lx0 = (cue_x + 8.0).max(vis.x);
+            let lx1 = (total.right() - pad_x).min(vis.right());
+            if lx0 < lx1 {
+                let sx0 = proj.origin_px.x + lx0 * s;
+                let sx1 = proj.origin_px.x + lx1 * s;
+                let mut y = header_y + step;
+                while y < summary_y - 4.0 {
+                    if y >= vis.y - 2.0 && y <= vis.bottom() + 2.0 {
+                        let sy = proj.origin_px.y + y * s;
+                        pb_lines.move_to(sx0, sy);
+                        pb_lines.line_to(sx1, sy);
+                    }
+                    y += step;
+                }
+            }
+            if let Some(path) = pb_lines.finish() {
+                let paint = solid_paint(line_col);
+                let st = SkiaStroke {
+                    width: (0.75 * s).clamp(0.7 * sf, 1.4 * sf),
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+
+            // Crisp Cornell structural divider rules (header, cue column, summary)
+            let mut pb_div = PathBuilder::new();
+            let dx0 = (total.x + pad_x).max(vis.x);
+            let dx1 = (total.right() - pad_x).min(vis.right());
+            if dx0 < dx1 {
+                let sdx0 = proj.origin_px.x + dx0 * s;
+                let sdx1 = proj.origin_px.x + dx1 * s;
+                if header_y >= vis.y - 2.0 && header_y <= vis.bottom() + 2.0 {
+                    let sy = proj.origin_px.y + header_y * s;
+                    pb_div.move_to(sdx0, sy);
+                    pb_div.line_to(sdx1, sy);
+                }
+                if summary_y >= vis.y - 2.0 && summary_y <= vis.bottom() + 2.0 {
+                    let sy = proj.origin_px.y + summary_y * s;
+                    pb_div.move_to(sdx0, sy);
+                    pb_div.line_to(sdx1, sy);
+                }
+            }
+            if cue_x >= vis.x - 2.0 && cue_x <= vis.right() + 2.0 {
+                let cy0 = header_y.max(vis.y);
+                let cy1 = summary_y.min(vis.bottom());
+                if cy0 < cy1 {
+                    let scx = proj.origin_px.x + cue_x * s;
+                    pb_div.move_to(scx, proj.origin_px.y + cy0 * s);
+                    pb_div.line_to(scx, proj.origin_px.y + cy1 * s);
+                }
+            }
+            if let Some(path) = pb_div.finish() {
+                let paint = solid_paint(div_col);
+                let st = SkiaStroke {
+                    width: (1.15 * s).clamp(1.0 * sf, 2.0 * sf),
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+        }
+        PageGuide::HexGrid => {
+            let col = if invert_paper {
+                [74, 82, 98, 255]
+            } else {
+                [188, 200, 218, 255]
+            };
+            let r = (step * 0.78).clamp(8.0, 32.0);
+            let hex_w = r * 3.0_f32.sqrt();
+            let row_dy = r * 1.5;
+            let row_min = (((vis.y - total.y - r) / row_dy).floor() as i32).max(-1);
+            let row_max = (((vis.bottom() - total.y + r) / row_dy).ceil() as i32) + 1;
+            let col_min = (((vis.x - total.x - hex_w) / hex_w).floor() as i32) - 1;
+            let col_max = (((vis.right() - total.x + hex_w) / hex_w).ceil() as i32) + 1;
+            let mut pb = PathBuilder::new();
+            let half_w = hex_w * 0.5;
+            let half_r = r * 0.5;
+            let vx0 = vis.x.max(total.x);
+            let vx1 = vis.right().min(total.right());
+            let vy0 = vis.y.max(total.y);
+            let vy1 = vis.bottom().min(total.bottom());
+            if vx0 >= vx1 || vy0 >= vy1 {
+                return;
+            }
+            let push_clipped_seg = |pb: &mut PathBuilder, x0: f32, y0: f32, x1: f32, y1: f32| {
+                // Zero-alloc Liang-Barsky clip against [vx0..vx1] x [vy0..vy1]
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let mut t0 = 0.0_f32;
+                let mut t1 = 1.0_f32;
+                for (p, q) in [
+                    (-dx, x0 - vx0),
+                    (dx, vx1 - x0),
+                    (-dy, y0 - vy0),
+                    (dy, vy1 - y0),
+                ] {
+                    if p.abs() < 1e-6 {
+                        if q < 0.0 {
+                            return;
+                        }
+                    } else {
+                        let t = q / p;
+                        if p < 0.0 {
+                            if t > t1 {
+                                return;
+                            }
+                            if t > t0 {
+                                t0 = t;
+                            }
+                        } else {
+                            if t < t0 {
+                                return;
+                            }
+                            if t < t1 {
+                                t1 = t;
+                            }
+                        }
+                    }
+                }
+                if t1 > t0 + 1e-4 {
+                    let cx0 = x0 + dx * t0;
+                    let cy0 = y0 + dy * t0;
+                    let cx1 = x0 + dx * t1;
+                    let cy1 = y0 + dy * t1;
+                    pb.move_to(proj.origin_px.x + cx0 * s, proj.origin_px.y + cy0 * s);
+                    pb.line_to(proj.origin_px.x + cx1 * s, proj.origin_px.y + cy1 * s);
+                }
+            };
+            for row in row_min..=row_max {
+                let cy = total.y + row as f32 * row_dy;
+                let x_off = if row.rem_euclid(2) == 1 { half_w } else { 0.0 };
+                for c in col_min..=col_max {
+                    let cx = total.x + c as f32 * hex_w + x_off;
+                    if cx + hex_w < vx0 || cx - hex_w > vx1 || cy + r < vy0 || cy - r > vy1 {
+                        continue;
+                    }
+                    let x5 = cx - half_w;
+                    let y5 = cy - half_r;
+                    let x0 = cx;
+                    let y0 = cy - r;
+                    let x1 = cx + half_w;
+                    let y1 = y5;
+                    let y2 = cy + half_r;
+                    push_clipped_seg(&mut pb, x5, y5, x0, y0);
+                    push_clipped_seg(&mut pb, x0, y0, x1, y1);
+                    push_clipped_seg(&mut pb, x1, y1, x1, y2);
+                }
+            }
+            if let Some(path) = pb.finish() {
+                let paint = solid_paint(col);
+                let st = SkiaStroke {
+                    width: (0.75 * s).clamp(0.7 * sf, 1.4 * sf),
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+        }
+        PageGuide::Isometric => {
+            let col = if invert_paper {
+                [72, 80, 96, 255]
+            } else {
+                [192, 204, 222, 255]
+            };
+            let dx = (step * 0.866_025_4).clamp(7.0, 42.0);
+            let dy = (dx / 3.0_f32.sqrt()).max(4.0);
+            let slope = 1.0_f32 / 3.0_f32.sqrt(); // tan(30°)
+            let vx0 = vis.x.max(total.x);
+            let vx1 = vis.right().min(total.right());
+            let vy0 = vis.y.max(total.y);
+            let vy1 = vis.bottom().min(total.bottom());
+            if vx0 >= vx1 || vy0 >= vy1 {
+                return;
+            }
+            let mut pb = PathBuilder::new();
+            // Vertical lines
+            let min_ix = ((vx0 - total.x) / dx).ceil() as i32;
+            let max_ix = ((vx1 - total.x) / dx).floor() as i32;
+            let svy0 = proj.origin_px.y + vy0 * s;
+            let svy1 = proj.origin_px.y + vy1 * s;
+            for ix in min_ix..=max_ix {
+                let sx = proj.origin_px.x + (total.x + ix as f32 * dx) * s;
+                pb.move_to(sx, svy0);
+                pb.line_to(sx, svy1);
+            }
+            // Clip helper for sloped line y = c + m*(x - total.x) against [vx0..vx1] x [vy0..vy1]
+            let step_y = dy * 2.0;
+            let push_clipped_diag = |pb: &mut PathBuilder, m: f32| {
+                let c_vals = [
+                    vy0 - m * (vx0 - total.x),
+                    vy0 - m * (vx1 - total.x),
+                    vy1 - m * (vx0 - total.x),
+                    vy1 - m * (vx1 - total.x),
+                ];
+                let c_min = c_vals.into_iter().fold(f32::INFINITY, f32::min);
+                let c_max = c_vals.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                let k0 = ((c_min - total.y) / step_y).floor() as i32;
+                let k1 = ((c_max - total.y) / step_y).ceil() as i32;
+                for k in k0..=k1 {
+                    let c = total.y + k as f32 * step_y;
+                    // Intersect y = c + m*(x - total.x) with [vx0, vx1] x [vy0, vy1]
+                    let mut x_lo = vx0;
+                    let mut x_hi = vx1;
+                    let xa = total.x + (vy0 - c) / m;
+                    let xb = total.x + (vy1 - c) / m;
+                    let (ym_lo, ym_hi) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+                    x_lo = x_lo.max(ym_lo);
+                    x_hi = x_hi.min(ym_hi);
+                    if x_hi > x_lo + 0.1 {
+                        let y_lo = c + m * (x_lo - total.x);
+                        let y_hi = c + m * (x_hi - total.x);
+                        pb.move_to(proj.origin_px.x + x_lo * s, proj.origin_px.y + y_lo * s);
+                        pb.line_to(proj.origin_px.x + x_hi * s, proj.origin_px.y + y_hi * s);
+                    }
+                }
+            };
+            push_clipped_diag(&mut pb, slope);
+            push_clipped_diag(&mut pb, -slope);
+
+            if let Some(path) = pb.finish() {
+                let paint = solid_paint(col);
+                let st = SkiaStroke {
+                    width: (0.7 * s).clamp(0.65 * sf, 1.3 * sf),
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+        }
+        PageGuide::Millimeter => {
+            let mm = crate::model::PT_PER_MM;
+            let fine_col = if invert_paper {
+                [50, 58, 66, 255]
+            } else {
+                [224, 235, 229, 255]
+            };
+            let med_col = if invert_paper {
+                [68, 79, 88, 255]
+            } else {
+                [194, 215, 204, 255]
+            };
+            let maj_col = if invert_paper {
+                [92, 108, 118, 255]
+            } else {
+                [154, 188, 172, 255]
+            };
+            let vx0 = vis.x.max(total.x);
+            let vx1 = vis.right().min(total.right());
+            let vy0 = vis.y.max(total.y);
+            let vy1 = vis.bottom().min(total.bottom());
+            if vx0 >= vx1 || vy0 >= vy1 {
+                return;
+            }
+            let svx0 = proj.origin_px.x + vx0 * s;
+            let svx1 = proj.origin_px.x + vx1 * s;
+            let svy0 = proj.origin_px.y + vy0 * s;
+            let svy1 = proj.origin_px.y + vy1 * s;
+
+            let draw_fine = mm * s >= 2.2 * sf;
+            let mut pb_fine = PathBuilder::new();
+            let mut pb_med = PathBuilder::new();
+            let mut pb_maj = PathBuilder::new();
+
+            let min_ix = ((vx0 - total.x) / mm).ceil() as i32;
+            let max_ix = ((vx1 - total.x) / mm).floor() as i32;
+            for ix in min_ix..=max_ix {
+                let is_maj = ix % 10 == 0;
+                let is_med = ix % 5 == 0;
+                if !is_maj && !is_med && !draw_fine {
+                    continue;
+                }
+                let sx = proj.origin_px.x + (total.x + ix as f32 * mm) * s;
+                let pb = if is_maj {
+                    &mut pb_maj
+                } else if is_med {
+                    &mut pb_med
+                } else {
+                    &mut pb_fine
+                };
+                pb.move_to(sx, svy0);
+                pb.line_to(sx, svy1);
+            }
+            let min_iy = ((vy0 - total.y) / mm).ceil() as i32;
+            let max_iy = ((vy1 - total.y) / mm).floor() as i32;
+            for iy in min_iy..=max_iy {
+                let is_maj = iy % 10 == 0;
+                let is_med = iy % 5 == 0;
+                if !is_maj && !is_med && !draw_fine {
+                    continue;
+                }
+                let sy = proj.origin_px.y + (total.y + iy as f32 * mm) * s;
+                let pb = if is_maj {
+                    &mut pb_maj
+                } else if is_med {
+                    &mut pb_med
+                } else {
+                    &mut pb_fine
+                };
+                pb.move_to(svx0, sy);
+                pb.line_to(svx1, sy);
+            }
+            if let Some(path) = pb_fine.finish() {
+                let paint = solid_paint(fine_col);
+                let st = SkiaStroke { width: 0.55 * sf, ..Default::default() };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+            if let Some(path) = pb_med.finish() {
+                let paint = solid_paint(med_col);
+                let st = SkiaStroke { width: 0.78 * sf, ..Default::default() };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+            if let Some(path) = pb_maj.finish() {
+                let paint = solid_paint(maj_col);
+                let st = SkiaStroke { width: 1.15 * sf, ..Default::default() };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+        }
     }
 }
 
@@ -8371,7 +9312,7 @@ fn draw_fields(
     };
 
     for field in &page.fields {
-        if field.deleted {
+        if field.deleted || !state.doc.is_layer_visible(field.layer_id) {
             continue;
         }
         if let Some(cr) = clip_page_rect {
@@ -11319,6 +12260,7 @@ fn draw_margin_guide_strip(
             PageGuide::Graph => "2 Grid",
             PageGuide::Ruled => "3 Lines",
             PageGuide::DotGrid => "4 Dots",
+            other => other.short_label(),
         };
         let _ = i;
         let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, size_px);
@@ -13219,7 +14161,12 @@ fn draw_statusline_at(
         let total_pages = state.doc.page_count().max(1);
         let cur_page = (state.page_index + 1).min(total_pages);
         let zoom_pct = (state.zoom * 100.0).round() as i32;
-        let meta = format!("  {cur_page}/{total_pages}  {zoom_pct}%");
+        let layer_tag = if state.doc.layers.len() > 1 {
+            format!("  [L: {}]", state.doc.active_layer().name)
+        } else {
+            String::new()
+        };
+        let meta = format!("  {cur_page}/{total_pages}  {zoom_pct}%{layer_tag}");
         let mut pm = pixmap.as_mut();
         draw_text_rgba(
             &mut pm,
@@ -13243,7 +14190,13 @@ fn draw_statusline_at(
         let cur_page = (state.page_index + 1).min(total_pages);
         let zoom_pct = (state.zoom * 100.0).round() as i32;
         let dirty_tag = if state.doc.dirty { " [+]" } else { "" };
-        let left_info = format!("  {fname}{dirty_tag}  {cur_page}/{total_pages}  {zoom_pct}%");
+        let layer_tag = if state.doc.layers.len() > 1 {
+            format!("  [L: {}]", state.doc.active_layer().name)
+        } else {
+            String::new()
+        };
+        let left_info =
+            format!("  {fname}{dirty_tag}  {cur_page}/{total_pages}  {zoom_pct}%{layer_tag}");
         let mut pm = pixmap.as_mut();
         draw_text_rgba(
             &mut pm,
@@ -15311,7 +16264,7 @@ pub fn left_rail_hit_rects(
         LeftRailAction::Tool(PenToolKind::Geometry),
         LeftRailAction::Tool(PenToolKind::Laser),
     ];
-    const ACTIONS: [LeftRailAction; 10] = [
+    const ACTIONS: [LeftRailAction; 11] = [
         LeftRailAction::Save,
         LeftRailAction::Undo,
         LeftRailAction::Redo,
@@ -15319,6 +16272,7 @@ pub fn left_rail_hit_rects(
         LeftRailAction::Split,
         LeftRailAction::InvertPaper,
         LeftRailAction::Rotate,
+        LeftRailAction::Layers,
         LeftRailAction::Revert,
         LeftRailAction::Settings,
         LeftRailAction::Help,
@@ -16394,6 +17348,7 @@ fn draw_left_tool_rail_at(
             LeftRailAction::Find => state.extras.search_bar_open,
             LeftRailAction::Split => state.extras.split_active,
             LeftRailAction::InvertPaper => state.extras.invert_paper,
+            LeftRailAction::Layers => state.extras.layers_panel_open,
             LeftRailAction::Settings => state.settings_open,
             LeftRailAction::Help => state.help_open,
             _ => false,
@@ -16550,6 +17505,28 @@ fn draw_rail_action_icon(
                 col,
                 sw,
             );
+        }
+        LeftRailAction::Layers => {
+            // Crisp monochrome stacked isometric layers outline (3 stacked diamonds)
+            let top_poly = [
+                (cx, cy - 6.6 * u),
+                (cx + 6.8 * u, cy - 3.0 * u),
+                (cx, cy + 0.6 * u),
+                (cx - 6.8 * u, cy - 3.0 * u),
+            ];
+            stroke_sharp_poly(pixmap, &top_poly, true, col, sw);
+            let mid_poly = [
+                (cx - 6.4 * u, cy + 0.6 * u),
+                (cx, cy + 3.8 * u),
+                (cx + 6.4 * u, cy + 0.6 * u),
+            ];
+            stroke_sharp_poly(pixmap, &mid_poly, false, col, sw * 0.95);
+            let bot_poly = [
+                (cx - 6.4 * u, cy + 3.8 * u),
+                (cx, cy + 7.0 * u),
+                (cx + 6.4 * u, cy + 3.8 * u),
+            ];
+            stroke_sharp_poly(pixmap, &bot_poly, false, col, sw * 0.95);
         }
         LeftRailAction::Revert => {
             // Double-back rewind / revert outline
@@ -19107,6 +20084,1738 @@ fn draw_laser_trails(
     }
 }
 
+/// Computes logical `(panel_rect, hits)` for the inline choice popover shown after releasing an
+/// outward drag on a cropped PDF edge (`Restore PDF` vs. `Expand` with `Blank`/`Dots`/`Ruled`/`Graph`).
+#[allow(clippy::too_many_arguments)]
+pub fn crop_choice_popover_hit_rects(
+    vp: ViewportTransform,
+    doc: &Document,
+    page_index: usize,
+    edge_code: u8,
+    logical_w: f32,
+    logical_h: f32,
+    toolbar_folded: bool,
+    show_left_rail: bool,
+    show_right_bar: bool,
+    right_panel_folded: bool,
+    right_panel_width: f32,
+    right_panel_popped_out: bool,
+    right_panel_float_size: (f32, f32),
+) -> Option<(Rect, Vec<CropChoiceHitRect>)> {
+    if page_index >= doc.pages.len() {
+        return None;
+    }
+    let total = vp.page_total_screen_rect(doc, page_index);
+    let usable_h = (logical_h - STATUSLINE_HEIGHT).max(160.0);
+    let left_safe = if show_left_rail {
+        let (lp, lt) = left_rail_panel_and_tab_rects(logical_w, logical_h, toolbar_folded);
+        lp.union(&lt).right() + 8.0
+    } else {
+        8.0
+    };
+    let right_safe = if show_right_bar {
+        let (rp, rt) = right_inspector_panel_and_tab_rects(
+            logical_w,
+            logical_h,
+            right_panel_folded,
+            right_panel_width,
+            right_panel_popped_out,
+            right_panel_float_size,
+        );
+        let left_most = if rp.w > 0.0 { rp.x.min(rt.x) } else { rt.x };
+        (left_most - 8.0).max(left_safe + 120.0)
+    } else {
+        (logical_w - 8.0).max(left_safe + 120.0)
+    };
+
+    let pad = 6.0_f32;
+    let hdr_h = 18.0_f32;
+    let row_h = 22.0_f32;
+    let gap = 4.0_f32;
+    let panel_w = 252.0_f32.min((right_safe - left_safe).max(180.0));
+    let panel_h = pad * 2.0 + hdr_h + gap + row_h + gap + row_h + 14.0;
+
+    let (raw_x, raw_y) = match edge_code {
+        0 => (total.x + (total.w - panel_w) * 0.5, total.y - panel_h - 14.0),
+        1 => (total.right() + 14.0, total.y + (total.h - panel_h) * 0.5),
+        2 => (total.x + (total.w - panel_w) * 0.5, total.bottom() + 14.0),
+        _ => (total.x - panel_w - 14.0, total.y + (total.h - panel_h) * 0.5),
+    };
+    let px = raw_x.clamp(left_safe, (right_safe - panel_w).max(left_safe));
+    let py = raw_y.clamp(8.0, (usable_h - panel_h - 8.0).max(8.0));
+    let panel = Rect::new(px, py, panel_w, panel_h);
+
+    let inner_w = panel_w - pad * 2.0;
+    let mut hits = Vec::with_capacity(6);
+    hits.push(CropChoiceHitRect {
+        rect: Rect::new(panel.right() - pad - 16.0, py + pad, 16.0, 16.0),
+        action: CropChoiceHit::Cancel,
+    });
+    let r1_y = py + pad + hdr_h + gap;
+    hits.push(CropChoiceHitRect {
+        rect: Rect::new(px + pad, r1_y, inner_w, row_h),
+        action: CropChoiceHit::RestorePdf,
+    });
+    let r2_y = r1_y + row_h + gap + 14.0;
+    let guides = PageGuide::CLASSIC;
+    let gw = (inner_w - gap * 3.0) / 4.0;
+    for (i, g) in guides.into_iter().enumerate() {
+        hits.push(CropChoiceHitRect {
+            rect: Rect::new(px + pad + i as f32 * (gw + gap), r2_y, gw, row_h),
+            action: CropChoiceHit::ExpandGuide(g),
+        });
+    }
+    Some((panel, hits))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_crop_outward_preview(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    vp: ViewportTransform,
+    doc: &Document,
+    page_index: usize,
+    edge_code: u8,
+    delta_pt: f32,
+    theme: &Theme,
+    sf: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> Option<DamageRect> {
+    let total = vp.page_total_screen_rect(doc, page_index);
+    let d_px = delta_pt * vp.scale();
+    let band_l = match edge_code {
+        0 => Rect::new(total.x, total.y - d_px, total.w, d_px),
+        1 => Rect::new(total.right(), total.y, d_px, total.h),
+        2 => Rect::new(total.x, total.bottom(), total.w, d_px),
+        _ => Rect::new(total.x - d_px, total.y, d_px, total.h),
+    };
+    let band = scale_rect(band_l, sf);
+    fill_rect(pixmap, band, with_alpha(theme.accent, 32));
+    stroke_rect(
+        pixmap,
+        band,
+        theme.accent,
+        1.3 * sf,
+        StrokeDash::new(vec![5.0 * sf, 4.0 * sf], 0.0),
+    );
+
+    let label = format!("+{:.0} pt — release: Restore PDF or Expand", delta_pt.round());
+    let lpx = 9.5 * sf;
+    let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &label, lpx);
+    let (asc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, lpx);
+    let pw = tw + 14.0 * sf;
+    let ph = 18.0 * sf;
+    let px = (band.x + (band.w - pw) * 0.5).clamp(6.0 * sf, (phys_w as f32 - pw - 6.0 * sf).max(6.0 * sf));
+    let py = (band.y + (band.h - ph) * 0.5).clamp(6.0 * sf, (phys_h as f32 - ph - 32.0 * sf).max(6.0 * sf));
+    let pill = Rect::new(px, py, pw, ph);
+    fill_rect(pixmap, pill, with_alpha(theme.window_bg, 248));
+    stroke_rect(pixmap, pill, theme.accent, 1.1 * sf, None);
+    {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            &label,
+            pill.x + 7.0 * sf,
+            pill.y + (pill.h + asc) * 0.5 - sf,
+            lpx,
+            theme.accent,
+        );
+    }
+    Some(rect_to_damage(band.union(&pill), 6.0 * sf, phys_w, phys_h))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_crop_choice_popover(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    vp: ViewportTransform,
+    doc: &Document,
+    page_index: usize,
+    edge_code: u8,
+    delta_pt: f32,
+    logical_w: f32,
+    logical_h: f32,
+    toolbar_folded: bool,
+    show_left_rail: bool,
+    show_right_bar: bool,
+    right_panel_folded: bool,
+    right_panel_width: f32,
+    right_panel_popped_out: bool,
+    right_panel_float_size: (f32, f32),
+    cursor_screen_pos: Option<Point>,
+    theme: &Theme,
+    sf: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> Option<DamageRect> {
+    let (panel_l, hits) = crop_choice_popover_hit_rects(
+        vp,
+        doc,
+        page_index,
+        edge_code,
+        logical_w,
+        logical_h,
+        toolbar_folded,
+        show_left_rail,
+        show_right_bar,
+        right_panel_folded,
+        right_panel_width,
+        right_panel_popped_out,
+        right_panel_float_size,
+    )?;
+    let panel = scale_rect(panel_l, sf);
+    fill_rect(pixmap, panel, with_alpha(theme.window_bg, 250));
+    stroke_rect(pixmap, panel, theme.accent, 1.4 * sf, None);
+
+    let title = format!("CROPPED EDGE (+{:.0} pt)", delta_pt.round());
+    let tpx = 9.0 * sf;
+    let (tasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, tpx);
+    {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            &title,
+            panel.x + 6.0 * sf,
+            panel.y + 6.0 * sf + tasc,
+            tpx,
+            theme.accent,
+        );
+        let sub_y = panel.y + (6.0 + 18.0 + 4.0 + 22.0 + 4.0) * sf + tasc;
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            "OR EXPAND MARGIN WITH GUIDE:",
+            panel.x + 6.0 * sf,
+            sub_y,
+            8.2 * sf,
+            theme.fg_muted,
+        );
+    }
+
+    let bpx = 9.5 * sf;
+    let (basc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, bpx);
+    for hit in &hits {
+        let br = scale_rect(hit.rect, sf);
+        let hovered = cursor_screen_pos.is_some_and(|cp| hit.rect.contains_point(cp));
+        match hit.action {
+            CropChoiceHit::Cancel => {
+                if hovered {
+                    fill_rect(pixmap, br, theme.surface);
+                }
+                stroke_rect(pixmap, br, theme.border, 0.8 * sf, None);
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, "x", bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "x",
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    theme.fg_muted,
+                );
+            }
+            CropChoiceHit::RestorePdf => {
+                let bg = if hovered {
+                    theme.accent
+                } else {
+                    with_alpha(theme.accent, 215)
+                };
+                fill_rect(pixmap, br, bg);
+                stroke_rect(pixmap, br, theme.accent, 1.0 * sf, None);
+                let lbl = "Restore PDF (Uncrop)";
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    contrast_text(theme.accent),
+                );
+            }
+            CropChoiceHit::ExpandGuide(g) => {
+                let bg = if hovered { theme.accent } else { theme.surface };
+                fill_rect(pixmap, br, bg);
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if hovered { theme.accent } else { theme.border },
+                    0.9 * sf,
+                    None,
+                );
+                let lbl = g.short_label();
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, bpx);
+                let fg = if hovered {
+                    contrast_text(theme.accent)
+                } else {
+                    theme.fg
+                };
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    fg,
+                );
+            }
+        }
+    }
+    Some(rect_to_damage(panel, 4.0 * sf, phys_w, phys_h))
+}
+
+/// Computes logical `(panel_rect, hits)` for the floating `LAYERS` panel anchored beside the Left Rail.
+#[allow(clippy::too_many_arguments)]
+pub fn layers_panel_hit_rects(
+    logical_w: f32,
+    logical_h: f32,
+    toolbar_folded: bool,
+    show_left_rail: bool,
+    show_right_bar: bool,
+    right_panel_folded: bool,
+    right_panel_width: f32,
+    right_panel_popped_out: bool,
+    right_panel_float_size: (f32, f32),
+    doc: &Document,
+) -> (Rect, Vec<LayersPanelHitRect>) {
+    let usable_h = (logical_h - STATUSLINE_HEIGHT).max(160.0);
+    let left_x = if show_left_rail {
+        let (lp, lt) = left_rail_panel_and_tab_rects(logical_w, logical_h, toolbar_folded);
+        lp.union(&lt).right() + 8.0
+    } else {
+        10.0
+    };
+    let right_limit = if show_right_bar {
+        let (rp, rt) = right_inspector_panel_and_tab_rects(
+            logical_w,
+            logical_h,
+            right_panel_folded,
+            right_panel_width,
+            right_panel_popped_out,
+            right_panel_float_size,
+        );
+        let lm = if rp.w > 0.0 { rp.x.min(rt.x) } else { rt.x };
+        (lm - 8.0).max(left_x + 180.0)
+    } else {
+        (logical_w - 8.0).max(left_x + 180.0)
+    };
+
+    let pad = 8.0_f32;
+    let hdr_h = 22.0_f32;
+    let row_h = 24.0_f32;
+    let gap = 3.0_f32;
+    let footer_h = 16.0_f32;
+    let panel_w = 268.0_f32.min((right_limit - left_x).max(196.0));
+    let rows = doc.layers.len().max(1);
+    let max_rows = (((usable_h - 40.0 - hdr_h - footer_h - pad * 2.0) / (row_h + gap)).floor() as usize).max(1);
+    let shown_rows = rows.min(max_rows);
+    let panel_h = pad * 2.0
+        + hdr_h
+        + 6.0
+        + shown_rows as f32 * row_h
+        + shown_rows.saturating_sub(1) as f32 * gap
+        + 6.0
+        + footer_h;
+    let panel_y = 12.0_f32.min((usable_h - panel_h - 8.0).max(4.0));
+    let panel = Rect::new(left_x, panel_y, panel_w, panel_h);
+
+    let mut hits = Vec::with_capacity(shown_rows * 6 + 2);
+    let close_r = Rect::new(panel.right() - pad - 18.0, panel_y + pad + 1.0, 18.0, 18.0);
+    let add_r = Rect::new(close_r.x - 4.0 - 20.0, panel_y + pad + 1.0, 20.0, 18.0);
+    hits.push(LayersPanelHitRect {
+        rect: add_r,
+        action: LayersPanelHit::AddLayer,
+    });
+    hits.push(LayersPanelHitRect {
+        rect: close_r,
+        action: LayersPanelHit::Close,
+    });
+
+    let mut cy = panel_y + pad + hdr_h + 6.0;
+    let btn_w = 20.0_f32;
+    let bgap = 2.0_f32;
+    for layer in doc.layers.iter().take(shown_rows) {
+        let del_x = panel.right() - pad - 18.0;
+        let ren_x = del_x - bgap - btn_w;
+        let exp_x = ren_x - bgap - btn_w;
+        let lock_x = exp_x - bgap - btn_w;
+        let vis_x = lock_x - bgap - btn_w;
+        let name_w = (vis_x - 4.0 - (panel.x + pad)).max(40.0);
+        hits.push(LayersPanelHitRect {
+            rect: Rect::new(panel.x + pad, cy, name_w, row_h),
+            action: LayersPanelHit::SelectLayer(layer.id),
+        });
+        hits.push(LayersPanelHitRect {
+            rect: Rect::new(vis_x, cy + 2.0, btn_w, row_h - 4.0),
+            action: LayersPanelHit::ToggleVisible(layer.id),
+        });
+        hits.push(LayersPanelHitRect {
+            rect: Rect::new(lock_x, cy + 2.0, btn_w, row_h - 4.0),
+            action: LayersPanelHit::ToggleLocked(layer.id),
+        });
+        hits.push(LayersPanelHitRect {
+            rect: Rect::new(exp_x, cy + 2.0, btn_w, row_h - 4.0),
+            action: LayersPanelHit::ToggleExport(layer.id),
+        });
+        hits.push(LayersPanelHitRect {
+            rect: Rect::new(ren_x, cy + 2.0, btn_w, row_h - 4.0),
+            action: LayersPanelHit::RenameLayer(layer.id),
+        });
+        if layer.id != 0 {
+            hits.push(LayersPanelHitRect {
+                rect: Rect::new(del_x, cy + 2.0, 18.0, row_h - 4.0),
+                action: LayersPanelHit::DeleteLayer(layer.id),
+            });
+        }
+        cy += row_h + gap;
+    }
+
+    (panel, hits)
+}
+
+fn draw_layers_panel(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    logical_w: f32,
+    logical_h: f32,
+    sf: f32,
+    state: &RenderState<'_>,
+) {
+    let theme = state.theme;
+    let (panel_l, hits) = layers_panel_hit_rects(
+        logical_w,
+        logical_h,
+        state.toolbar_folded,
+        state.extras.show_left_rail,
+        state.extras.show_right_bar,
+        state.extras.right_panel_folded,
+        state.extras.right_panel_width,
+        state.extras.right_panel_popped_out,
+        state.extras.right_panel_float_size,
+        state.doc,
+    );
+    let panel = scale_rect(panel_l, sf);
+    fill_rect(pixmap, panel, with_alpha(theme.window_bg, 250));
+    stroke_rect(pixmap, panel, theme.border, 1.3 * sf, None);
+    // Crisp top accent rule
+    fill_rect(pixmap, Rect::new(panel.x, panel.y, panel.w, 2.0 * sf), theme.accent);
+
+    let hdr_px = 10.0 * sf;
+    let (hasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, hdr_px);
+    {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            "LAYERS",
+            panel.x + 8.0 * sf,
+            panel.y + 8.0 * sf + hasc + 2.0 * sf,
+            hdr_px,
+            theme.accent,
+        );
+    }
+
+    let bpx = 9.0 * sf;
+    let (basc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, bpx);
+    for hit in &hits {
+        let br = scale_rect(hit.rect, sf);
+        match hit.action {
+            LayersPanelHit::AddLayer => {
+                fill_rect(pixmap, br, theme.surface);
+                stroke_rect(pixmap, br, theme.accent, 0.9 * sf, None);
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, "+", bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "+",
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    theme.accent,
+                );
+            }
+            LayersPanelHit::Close => {
+                fill_rect(pixmap, br, theme.surface);
+                stroke_rect(pixmap, br, theme.border, 0.8 * sf, None);
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, "x", bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "x",
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    theme.fg_muted,
+                );
+            }
+            LayersPanelHit::SelectLayer(lid) => {
+                let Some(layer) = state.doc.layer_by_id(lid) else {
+                    continue;
+                };
+                let is_active = state.doc.active_layer_id == lid;
+                let bg = if is_active {
+                    with_alpha(theme.accent, 48)
+                } else {
+                    theme.surface
+                };
+                fill_rect(pixmap, br, bg);
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if is_active { theme.accent } else { theme.border },
+                    0.9 * sf,
+                    None,
+                );
+                if is_active {
+                    fill_rect(pixmap, Rect::new(br.x, br.y, 2.5 * sf, br.h), theme.accent);
+                }
+                let raw_name = if state.extras.renaming_layer_id == Some(lid) {
+                    format!("{}|", state.extras.renaming_layer_text)
+                } else {
+                    layer.name.clone()
+                };
+                let name = truncate_label_to_width(
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    &raw_name,
+                    bpx,
+                    (br.w - 10.0 * sf).max(16.0 * sf),
+                );
+                let fg = if !layer.visible {
+                    theme.fg_muted
+                } else if is_active {
+                    theme.accent
+                } else {
+                    theme.fg
+                };
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    &name,
+                    br.x + 6.0 * sf,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    fg,
+                );
+            }
+            LayersPanelHit::ToggleVisible(lid) => {
+                let vis = state.doc.is_layer_visible(lid);
+                fill_rect(pixmap, br, if vis { with_alpha(theme.accent, 42) } else { theme.surface });
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if vis { theme.accent } else { theme.border },
+                    0.8 * sf,
+                    None,
+                );
+                let lbl = if vis { "V" } else { "-" };
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    if vis { theme.accent } else { theme.fg_muted },
+                );
+            }
+            LayersPanelHit::ToggleLocked(lid) => {
+                let locked = state.doc.is_layer_locked(lid);
+                fill_rect(
+                    pixmap,
+                    br,
+                    if locked { with_alpha(theme.warning, 56) } else { theme.surface },
+                );
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if locked { theme.warning } else { theme.border },
+                    0.8 * sf,
+                    None,
+                );
+                let lbl = if locked { "L" } else { "u" };
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    if locked { theme.warning } else { theme.fg_muted },
+                );
+            }
+            LayersPanelHit::ToggleExport(lid) => {
+                let exp = state.doc.is_layer_exported(lid);
+                fill_rect(pixmap, br, if exp { with_alpha(theme.accent, 34) } else { theme.surface });
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if exp { theme.accent } else { theme.border },
+                    0.8 * sf,
+                    None,
+                );
+                let lbl = if exp { "E" } else { "-" };
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    if exp { theme.fg } else { theme.fg_muted },
+                );
+            }
+            LayersPanelHit::DeleteLayer(_) => {
+                fill_rect(pixmap, br, theme.surface);
+                stroke_rect(pixmap, br, theme.border, 0.8 * sf, None);
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, "x", bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "x",
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    theme.error,
+                );
+            }
+            LayersPanelHit::RenameLayer(lid) => {
+                let active_ren = state.extras.renaming_layer_id == Some(lid);
+                fill_rect(
+                    pixmap,
+                    br,
+                    if active_ren {
+                        with_alpha(theme.accent, 52)
+                    } else {
+                        theme.surface
+                    },
+                );
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if active_ren { theme.accent } else { theme.border },
+                    0.8 * sf,
+                    None,
+                );
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, "R", bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "R",
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    if active_ren { theme.accent } else { theme.fg_muted },
+                );
+            }
+        }
+    }
+
+    // Subtle legend footer (`V:Vis  L:Lock  E:Exp  R:Ren`)
+    let foot_px = 8.0 * sf;
+    let (fasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, foot_px);
+    let mut pm = pixmap.as_mut();
+    draw_text_rgba(
+        &mut pm,
+        font_atlas,
+        FontFamilyHint::Monospace,
+        "V:Vis  L:Lock  E:Exp  R:Ren",
+        panel.x + 8.0 * sf,
+        panel.bottom() - 6.0 * sf - (10.0 * sf - fasc).max(0.0) * 0.3,
+        foot_px,
+        theme.fg_muted,
+    );
+}
+
+fn truncate_label_to_width(
+    font_atlas: &FontAtlas,
+    family: FontFamilyHint,
+    text: &str,
+    size_px: f32,
+    max_w: f32,
+) -> String {
+    if measure_text_width(font_atlas, family, text, size_px) <= max_w {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if measure_text_width(font_atlas, family, &out, size_px) > max_w - size_px * 0.9 {
+            out.pop();
+            out.push('~');
+            break;
+        }
+    }
+    out
+}
+
+/// Computes the collision-free logical rectangle for the Right Inspector `PAGES` hover thumbnail card
+/// positioned immediately to the left of the Right Inspector panel.
+#[allow(clippy::too_many_arguments)]
+pub fn page_hover_thumbnail_rect(
+    doc: &Document,
+    page_index: usize,
+    row_rect: Rect,
+    logical_w: f32,
+    logical_h: f32,
+    toolbar_folded: bool,
+    show_left_rail: bool,
+    right_panel_folded: bool,
+    right_panel_width: f32,
+    right_panel_popped_out: bool,
+    right_panel_float_size: (f32, f32),
+) -> Option<Rect> {
+    let page = doc.pages.get(page_index)?;
+    let (rp_panel, rp_tab) = right_inspector_panel_and_tab_rects(
+        logical_w,
+        logical_h,
+        right_panel_folded,
+        right_panel_width,
+        right_panel_popped_out,
+        right_panel_float_size,
+    );
+    if rp_panel.w <= 0.0 {
+        return None;
+    }
+    let left_safe = if show_left_rail {
+        let (lp, lt) = left_rail_panel_and_tab_rects(logical_w, logical_h, toolbar_folded);
+        lp.union(&lt).right() + 8.0
+    } else {
+        8.0
+    };
+    let right_limit = rp_panel.x.min(rp_tab.x) - 8.0;
+    let usable_h = (logical_h - STATUSLINE_HEIGHT).max(120.0);
+
+    let pw = page.total_width().max(1.0);
+    let ph = page.total_height().max(1.0);
+    let pad = 6.0_f32;
+    let caption_h = 18.0_f32;
+    let max_img_w = 152.0_f32.min((right_limit - left_safe - pad * 2.0).max(64.0));
+    let max_img_h = 204.0_f32.min((usable_h - 48.0 - caption_h - pad * 2.0).max(64.0));
+    let scale = (max_img_w / pw).min(max_img_h / ph);
+    let img_w = (pw * scale).clamp(48.0, max_img_w);
+    let img_h = (ph * scale).clamp(28.0, max_img_h);
+
+    let card_w = img_w.max(128.0) + pad * 2.0;
+    let card_h = img_h + caption_h + pad * 2.0 + 4.0;
+    let card_x = (right_limit - card_w).max(left_safe);
+    let desired_y = row_rect.y + row_rect.h * 0.5 - card_h * 0.5;
+    let card_y = desired_y.clamp(8.0, (usable_h - card_h - 8.0).max(8.0));
+    Some(Rect::new(card_x, card_y, card_w, card_h))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hovered_inspector_page_thumbnail(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    thumb_cache: &mut Vec<((usize, u64), Pixmap)>,
+    state: &RenderState<'_>,
+    page_index: usize,
+    row_rect: Rect,
+    logical_w: f32,
+    logical_h: f32,
+    sf: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> Option<DamageRect> {
+    let page = state.doc.pages.get(page_index)?;
+    let card_l = page_hover_thumbnail_rect(
+        state.doc,
+        page_index,
+        row_rect,
+        logical_w,
+        logical_h,
+        state.toolbar_folded,
+        state.extras.show_left_rail,
+        state.extras.right_panel_folded,
+        state.extras.right_panel_width,
+        state.extras.right_panel_popped_out,
+        state.extras.right_panel_float_size,
+    )?;
+    let theme = state.theme;
+    let card = scale_rect(card_l, sf);
+    fill_rect(pixmap, card, with_alpha(theme.window_bg, 250));
+    stroke_rect(pixmap, card, theme.accent, 1.3 * sf, None);
+
+    let pad = 6.0 * sf;
+    let caption_h = 18.0 * sf;
+    let avail_w = (card.w - pad * 2.0).max(16.0);
+    let avail_h = (card.h - pad * 2.0 - caption_h - 4.0 * sf).max(16.0);
+    let pw = page.total_width().max(1.0);
+    let ph = page.total_height().max(1.0);
+    let thumb_scale = (avail_w / pw).min(avail_h / ph);
+    let tw = (pw * thumb_scale).round().max(1.0) as u32;
+    let th = (ph * thumb_scale).round().max(1.0) as u32;
+
+    // Cache key for bounded 16-entry thumbnail LRU
+    let mut kh = DefaultHasher::new();
+    page_index.hash(&mut kh);
+    tw.hash(&mut kh);
+    th.hash(&mut kh);
+    state.doc.revision.hash(&mut kh);
+    state.doc.ink_revision.hash(&mut kh);
+    state.doc.layer_visibility_hash().hash(&mut kh);
+    state.extras.invert_paper.hash(&mut kh);
+    if let Some((_, bytes, w, h)) = state.page_tiles.iter().find(|(i, _, _, _)| *i == page_index) {
+        w.hash(&mut kh);
+        h.hash(&mut kh);
+        (bytes.as_ptr() as usize).hash(&mut kh);
+    }
+    hash_theme(&mut kh, theme);
+    let tkey = (page_index, kh.finish());
+
+    let idx = if let Some(pos) = thumb_cache.iter().position(|(k, _)| *k == tkey) {
+        let last = thumb_cache.len() - 1;
+        if pos != last {
+            let e = thumb_cache.remove(pos);
+            thumb_cache.push(e);
+        }
+        thumb_cache.len() - 1
+    } else if let Some(mut pm) = Pixmap::new(tw, th) {
+        let tp = page.total_rect();
+        let proj = PageProjector {
+            origin_px: Point::new(-tp.x * thumb_scale, -tp.y * thumb_scale),
+            scale_px: thumb_scale,
+            sf: (sf * 0.5).max(1.0),
+        };
+        let total_px = Rect::new(0.0, 0.0, tw as f32, th as f32);
+        if page.is_dynamic_note {
+            fill_rect(&mut pm, total_px, theme.surface);
+            fill_rect(&mut pm, Rect::new(0.0, 0.0, 2.5 * sf, th as f32), theme.accent);
+        } else {
+            let bg = if state.extras.invert_paper {
+                theme.paper_dark_bg()
+            } else {
+                [255, 255, 255, 255]
+            };
+            pm.fill(to_color(bg));
+        }
+        let guide_dark = state.extras.invert_paper || (page.is_dynamic_note && theme.is_dark());
+        match page.kind {
+            PageKind::BlankInserted { guide } => draw_page_guides(
+                &mut pm,
+                page,
+                proj,
+                guide,
+                state.doc.guide_spacing_pt,
+                guide_dark,
+                None,
+                None,
+            ),
+            PageKind::Original { .. } => {
+                let pdf_rect = page.visible_pdf_rect();
+                if page.margin_guide != PageGuide::Blank
+                    && page.margins != crate::model::MarginExpansion::ZERO
+                {
+                    draw_page_guides(
+                        &mut pm,
+                        page,
+                        proj,
+                        page.margin_guide,
+                        state.doc.guide_spacing_pt,
+                        state.extras.invert_paper,
+                        None,
+                        Some(pdf_rect),
+                    );
+                }
+                let pdf_px = proj.rect(pdf_rect);
+                if let Some((_, bytes, bw, bh)) =
+                    state.page_tiles.iter().find(|(i, _, _, _)| *i == page_index)
+                {
+                    let expected = (*bw as usize).saturating_mul(*bh as usize).saturating_mul(4);
+                    if *bw > 0 && *bh > 0 && bytes.len() >= expected {
+                        blit_pdf_tile_clipped_scaled(
+                            &mut pm,
+                            &bytes[..expected],
+                            *bw,
+                            *bh,
+                            pdf_px,
+                            page.crop_uv(),
+                            (page.rotation_deg / 90 * 90) % 360,
+                            state.extras.invert_paper,
+                            theme,
+                        );
+                    }
+                } else {
+                    // Fallback subtle page placeholder lines if tile hasn't rendered yet
+                    let line_col = if state.extras.invert_paper {
+                        [72, 78, 90, 255]
+                    } else {
+                        [215, 220, 228, 255]
+                    };
+                    let mut ly = pdf_px.y + 8.0 * sf;
+                    while ly < pdf_px.bottom() - 6.0 * sf {
+                        fill_rect(
+                            &mut pm,
+                            Rect::new(pdf_px.x + 8.0 * sf, ly, (pdf_px.w - 16.0 * sf).max(4.0), 1.2 * sf),
+                            line_col,
+                        );
+                        ly += 9.0 * sf;
+                    }
+                }
+            }
+        }
+        let mut dummy_ov = Vec::new();
+        draw_fields(&mut pm, font_atlas, page_index, page, proj, state, &mut dummy_ov, None);
+        draw_page_ink_filtered(&mut pm, font_atlas, page, proj, false, false, state, None);
+
+        // Replace stale entry for same page_index and enforce cap 16
+        thumb_cache.retain(|(k, _)| k.0 != page_index);
+        while thumb_cache.len() >= 16 {
+            thumb_cache.remove(0);
+        }
+        thumb_cache.push((tkey, pm));
+        thumb_cache.len() - 1
+    } else {
+        return None;
+    };
+
+    let dst_x = (card.x + (card.w - tw as f32) * 0.5).round() as i32;
+    let dst_y = (card.y + pad + (avail_h - th as f32) * 0.5).round() as i32;
+    blit_opaque_pixmap_clipped(pixmap, &thumb_cache[idx].1, dst_x, dst_y);
+    stroke_rect(
+        pixmap,
+        Rect::new(dst_x as f32, dst_y as f32, tw as f32, th as f32),
+        theme.border,
+        0.9 * sf,
+        None,
+    );
+
+    let tag = if page.is_dynamic_note {
+        " [note]"
+    } else if !page.crop.is_zero() {
+        " [crop]"
+    } else {
+        ""
+    };
+    let cap = format!(
+        "Page {}  {:.0}x{:.0} pt{}",
+        page_index + 1,
+        page.total_width().round(),
+        page.total_height().round(),
+        tag
+    );
+    let cpx = 8.5 * sf;
+    let (casc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, cpx);
+    let cw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &cap, cpx);
+    let mut pm = pixmap.as_mut();
+    draw_text_rgba(
+        &mut pm,
+        font_atlas,
+        FontFamilyHint::Monospace,
+        &cap,
+        card.x + (card.w - cw) * 0.5,
+        card.bottom() - pad - (caption_h - casc).max(0.0) * 0.35,
+        cpx,
+        theme.fg,
+    );
+
+    Some(rect_to_damage(card, 4.0 * sf, phys_w, phys_h))
+}
+
+/// Computes logical hit-rects for the empty-launch Welcome Launcher screen (`Open PDF` / `Create Note`).
+pub fn welcome_launcher_hit_rects(
+    logical_w: f32,
+    logical_h: f32,
+    launcher: &crate::app::LauncherState,
+) -> (Rect, Vec<WelcomeHitRect>) {
+    use crate::app::LauncherView;
+    let panel_w = (logical_w - 64.0).clamp(440.0, 680.0);
+    let panel_h = (logical_h - 64.0).clamp(340.0, 520.0);
+    let panel = Rect::new(
+        (logical_w - panel_w) * 0.5,
+        (logical_h - panel_h) * 0.5,
+        panel_w,
+        panel_h,
+    );
+    let pad = 20.0_f32;
+    let mut hits = Vec::with_capacity(32);
+
+    // Top-right Quit button
+    hits.push(WelcomeHitRect {
+        rect: Rect::new(panel.right() - pad - 54.0, panel.y + pad, 54.0, 22.0),
+        action: WelcomeHit::Quit,
+    });
+
+    match launcher.view {
+        LauncherView::Home => {
+            let cards_y = panel.y + 92.0;
+            let gap = 16.0_f32;
+            let cw = (panel_w - pad * 2.0 - gap) * 0.5;
+            let ch = 158.0_f32;
+            hits.push(WelcomeHitRect {
+                rect: Rect::new(panel.x + pad, cards_y, cw, ch),
+                action: WelcomeHit::OpenPdfCard,
+            });
+            hits.push(WelcomeHitRect {
+                rect: Rect::new(panel.x + pad + cw + gap, cards_y, cw, ch),
+                action: WelcomeHit::CreateNoteCard,
+            });
+            // Recent PDFs (up to 4 compact rows below the 2 cards)
+            let mut ry = cards_y + ch + 34.0;
+            for idx in 0..launcher.recent_pdfs.len().min(4) {
+                if ry + 24.0 > panel.bottom() - 28.0 {
+                    break;
+                }
+                hits.push(WelcomeHitRect {
+                    rect: Rect::new(panel.x + pad, ry, panel_w - pad * 2.0, 24.0),
+                    action: WelcomeHit::RecentPdf(idx),
+                });
+                ry += 28.0;
+            }
+        }
+        LauncherView::OpenPdf => {
+            hits.push(WelcomeHitRect {
+                rect: Rect::new(panel.x + pad, panel.y + pad, 64.0, 22.0),
+                action: WelcomeHit::BackHome,
+            });
+            let path_y = panel.y + 58.0;
+            hits.push(WelcomeHitRect {
+                rect: Rect::new(panel.right() - pad - 54.0, path_y, 54.0, 24.0),
+                action: WelcomeHit::DirUp,
+            });
+            let list_y = path_y + 62.0;
+            let list_h = (panel.bottom() - pad - list_y).max(60.0);
+            let row_h = 25.0_f32;
+            let gap = 3.0_f32;
+            let max_rows = ((list_h / (row_h + gap)).floor() as usize).max(1);
+            let filtered = launcher.filtered_entries();
+            let mut cy = list_y;
+            for (vis_idx, _) in filtered.iter().skip(launcher.scroll).take(max_rows).enumerate() {
+                hits.push(WelcomeHitRect {
+                    rect: Rect::new(panel.x + pad, cy, panel_w - pad * 2.0, row_h),
+                    action: WelcomeHit::DirEntry(launcher.scroll + vis_idx),
+                });
+                cy += row_h + gap;
+            }
+        }
+        LauncherView::CreateNote => {
+            hits.push(WelcomeHitRect {
+                rect: Rect::new(panel.x + pad, panel.y + pad, 64.0, 22.0),
+                action: WelcomeHit::BackHome,
+            });
+            // 8 Paper Templates (4 cols x 2 rows)
+            let tpl_y = panel.y + 74.0;
+            let gap = 10.0_f32;
+            let inner_w = panel_w - pad * 2.0;
+            let tw = (inner_w - gap * 3.0) / 4.0;
+            let th = 86.0_f32;
+            for (idx, g) in PageGuide::ALL.into_iter().enumerate() {
+                let r = idx / 4;
+                let c = idx % 4;
+                hits.push(WelcomeHitRect {
+                    rect: Rect::new(
+                        panel.x + pad + c as f32 * (tw + gap),
+                        tpl_y + r as f32 * (th + gap),
+                        tw,
+                        th,
+                    ),
+                    action: WelcomeHit::NoteGuide(g),
+                });
+            }
+            // 4 Page Sizes
+            let sz_y = tpl_y + th * 2.0 + gap + 34.0;
+            let sw = (inner_w - gap * 3.0) / 4.0;
+            for (i, sz) in crate::storage::NotebookPageSize::ALL.into_iter().enumerate() {
+                hits.push(WelcomeHitRect {
+                    rect: Rect::new(panel.x + pad + i as f32 * (sw + gap), sz_y, sw, 26.0),
+                    action: WelcomeHit::NoteSize(sz),
+                });
+            }
+            // Bottom-right Create & Open button
+            hits.push(WelcomeHitRect {
+                rect: Rect::new(panel.right() - pad - 156.0, panel.bottom() - pad - 30.0, 156.0, 30.0),
+                action: WelcomeHit::NoteCreateConfirm,
+            });
+        }
+    }
+
+    (panel, hits)
+}
+
+/// Draws a miniature schematic wireframe preview of any of the 8 `PageGuide` templates inside a card.
+fn draw_guide_mini_preview(pixmap: &mut Pixmap, rect: Rect, guide: PageGuide, theme: &Theme, sf: f32) {
+    fill_rect(pixmap, rect, [252, 252, 253, 255]);
+    stroke_rect(pixmap, rect, theme.border, 0.9 * sf, None);
+    let line_col = [160, 178, 202, 255];
+    let accent_col = [110, 140, 180, 255];
+    let step = (8.0 * sf).max(5.0);
+    match guide {
+        PageGuide::Blank => {}
+        PageGuide::DotGrid => {
+            let mut y = rect.y + step;
+            while y < rect.bottom() - 2.0 * sf {
+                let mut x = rect.x + step;
+                while x < rect.right() - 2.0 * sf {
+                    fill_rect(pixmap, Rect::new(x, y, 1.5 * sf, 1.5 * sf), accent_col);
+                    x += step;
+                }
+                y += step;
+            }
+        }
+        PageGuide::Ruled => {
+            let mut y = rect.y + step;
+            while y < rect.bottom() - 2.0 * sf {
+                draw_sharp_line(
+                    pixmap,
+                    Point::new(rect.x + 3.0 * sf, y),
+                    Point::new(rect.right() - 3.0 * sf, y),
+                    line_col,
+                    0.8 * sf,
+                );
+                y += step;
+            }
+        }
+        PageGuide::Graph => {
+            let mut x = rect.x + step;
+            while x < rect.right() - 1.0 * sf {
+                draw_sharp_line(pixmap, Point::new(x, rect.y), Point::new(x, rect.bottom()), line_col, 0.7 * sf);
+                x += step;
+            }
+            let mut y = rect.y + step;
+            while y < rect.bottom() - 1.0 * sf {
+                draw_sharp_line(pixmap, Point::new(rect.x, y), Point::new(rect.right(), y), line_col, 0.7 * sf);
+                y += step;
+            }
+        }
+        PageGuide::Cornell => {
+            let hy = rect.y + rect.h * 0.22;
+            let sy = rect.bottom() - rect.h * 0.22;
+            let cx = rect.x + rect.w * 0.30;
+            draw_sharp_line(pixmap, Point::new(rect.x + 2.0 * sf, hy), Point::new(rect.right() - 2.0 * sf, hy), accent_col, 1.0 * sf);
+            draw_sharp_line(pixmap, Point::new(rect.x + 2.0 * sf, sy), Point::new(rect.right() - 2.0 * sf, sy), accent_col, 1.0 * sf);
+            draw_sharp_line(pixmap, Point::new(cx, hy), Point::new(cx, sy), accent_col, 1.0 * sf);
+            let mut y = hy + step * 0.8;
+            while y < sy - 2.0 * sf {
+                draw_sharp_line(pixmap, Point::new(cx + 2.0 * sf, y), Point::new(rect.right() - 2.0 * sf, y), line_col, 0.7 * sf);
+                y += step * 0.8;
+            }
+        }
+        PageGuide::HexGrid => {
+            let r = (5.5 * sf).max(4.0);
+            let hw = r * 1.732;
+            let dy = r * 1.5;
+            let mut row = 0i32;
+            let mut cy = rect.y + r;
+            while cy < rect.bottom() - 2.0 * sf {
+                let x_off = if row % 2 == 1 { hw * 0.5 } else { 0.0 };
+                let mut cx = rect.x + hw * 0.6 + x_off;
+                while cx < rect.right() - hw * 0.5 {
+                    let pts = [
+                        (cx, cy - r),
+                        (cx + hw * 0.5, cy - r * 0.5),
+                        (cx + hw * 0.5, cy + r * 0.5),
+                        (cx, cy + r),
+                        (cx - hw * 0.5, cy + r * 0.5),
+                        (cx - hw * 0.5, cy - r * 0.5),
+                    ];
+                    stroke_sharp_poly(pixmap, &pts, true, line_col, 0.75 * sf);
+                    cx += hw;
+                }
+                cy += dy;
+                row += 1;
+            }
+        }
+        PageGuide::Isometric => {
+            let dx = (9.0 * sf).max(6.0);
+            let mut x = rect.x + dx;
+            while x < rect.right() - 1.0 * sf {
+                draw_sharp_line(pixmap, Point::new(x, rect.y), Point::new(x, rect.bottom()), line_col, 0.65 * sf);
+                x += dx;
+            }
+            let slope = 0.577_35_f32;
+            let mut k = -3;
+            while k <= 8 {
+                let y0 = rect.y + k as f32 * dx * 0.8;
+                let y1 = y0 + rect.w * slope;
+                let x0 = rect.x;
+                let x1 = rect.right();
+                if y0.min(y1) < rect.bottom() && y0.max(y1) > rect.y {
+                    draw_sharp_line(
+                        pixmap,
+                        Point::new(x0, y0.clamp(rect.y, rect.bottom())),
+                        Point::new(x1, y1.clamp(rect.y, rect.bottom())),
+                        line_col,
+                        0.65 * sf,
+                    );
+                }
+                let y2 = y0 - rect.w * slope;
+                if y0.min(y2) < rect.bottom() && y0.max(y2) > rect.y {
+                    draw_sharp_line(
+                        pixmap,
+                        Point::new(x0, y0.clamp(rect.y, rect.bottom())),
+                        Point::new(x1, y2.clamp(rect.y, rect.bottom())),
+                        line_col,
+                        0.65 * sf,
+                    );
+                }
+                k += 1;
+            }
+        }
+        PageGuide::Millimeter => {
+            let fine = (3.5 * sf).max(2.5);
+            let mut ix = 1;
+            while rect.x + ix as f32 * fine < rect.right() - 1.0 * sf {
+                let x = rect.x + ix as f32 * fine;
+                let col = if ix % 5 == 0 { [130, 175, 152, 255] } else { [204, 224, 214, 255] };
+                draw_sharp_line(pixmap, Point::new(x, rect.y), Point::new(x, rect.bottom()), col, 0.7 * sf);
+                ix += 1;
+            }
+            let mut iy = 1;
+            while rect.y + iy as f32 * fine < rect.bottom() - 1.0 * sf {
+                let y = rect.y + iy as f32 * fine;
+                let col = if iy % 5 == 0 { [130, 175, 152, 255] } else { [204, 224, 214, 255] };
+                draw_sharp_line(pixmap, Point::new(rect.x, y), Point::new(rect.right(), y), col, 0.7 * sf);
+                iy += 1;
+            }
+        }
+    }
+}
+
+impl TinySkiaCanvas {
+    /// Renders the full-window GTK-themed empty-launch Welcome Launcher ("Open PDF" / "Create Note")
+    /// directly into the Wayland Argb8888 BGRA buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_welcome_frame(
+        &mut self,
+        buf: &mut [u8],
+        phys_w: u32,
+        phys_h: u32,
+        scale_factor: f32,
+        launcher: &crate::app::LauncherState,
+        hover_screen_pos: Option<Point>,
+        theme: &Theme,
+    ) -> DamageRect {
+        use crate::app::LauncherView;
+        let needed = (phys_w as usize).saturating_mul(phys_h as usize).saturating_mul(4);
+        if phys_w == 0 || phys_h == 0 || buf.len() < needed {
+            return DamageRect::empty();
+        }
+        let sf = scale_factor.max(1.0);
+        let logical_w = phys_w as f32 / sf;
+        let logical_h = phys_h as f32 / sf;
+        let Some(mut pm) = Pixmap::new(phys_w, phys_h) else {
+            return DamageRect::empty();
+        };
+        pm.fill(to_color(theme.canvas_bg));
+
+        let (panel_l, hits) = welcome_launcher_hit_rects(logical_w, logical_h, launcher);
+        let panel = scale_rect(panel_l, sf);
+        fill_rect(&mut pm, panel, with_alpha(theme.window_bg, 248));
+        stroke_rect(&mut pm, panel, theme.border, 1.3 * sf, None);
+        fill_rect(&mut pm, Rect::new(panel.x, panel.y, panel.w, 2.5 * sf), theme.accent);
+
+        let font_atlas = &self.font_atlas;
+        let pad = 20.0 * sf;
+        let title_px = 18.0 * sf;
+        let sub_px = 10.5 * sf;
+        let lbl_px = 10.5 * sf;
+        let (tasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, title_px);
+        let (sasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, sub_px);
+        let (lasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, lbl_px);
+
+        match launcher.view {
+            LauncherView::Home => {
+                {
+                    let mut pmut = pm.as_mut();
+                    draw_text_rgba(
+                        &mut pmut,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        "COVALENCE",
+                        panel.x + pad,
+                        panel.y + pad + tasc,
+                        title_px,
+                        theme.accent,
+                    );
+                    draw_text_rgba(
+                        &mut pmut,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        "Native Wayland PDF Editor & STEM Notebook",
+                        panel.x + pad,
+                        panel.y + pad + tasc + 18.0 * sf,
+                        sub_px,
+                        theme.fg_muted,
+                    );
+                }
+                if !launcher.recent_pdfs.is_empty() {
+                    let rec_y = panel.y + (92.0 + 158.0 + 22.0) * sf;
+                    let mut pmut = pm.as_mut();
+                    draw_text_rgba(
+                        &mut pmut,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        "RECENT DOCUMENTS",
+                        panel.x + pad,
+                        rec_y,
+                        9.0 * sf,
+                        theme.fg_muted,
+                    );
+                }
+            }
+            LauncherView::OpenPdf => {
+                let mut pmut = pm.as_mut();
+                draw_text_rgba(
+                    &mut pmut,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "OPEN PDF",
+                    panel.x + pad + 76.0 * sf,
+                    panel.y + pad + 4.0 * sf + lasc,
+                    13.0 * sf,
+                    theme.accent,
+                );
+                let dir_str = truncate_label_to_width(
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    &launcher.current_dir.to_string_lossy(),
+                    sub_px,
+                    panel.w - pad * 2.0 - 66.0 * sf,
+                );
+                let path_box = Rect::new(
+                    panel.x + pad,
+                    panel.y + 58.0 * sf,
+                    panel.w - pad * 2.0 - 60.0 * sf,
+                    24.0 * sf,
+                );
+                drop(pmut);
+                fill_rect(&mut pm, path_box, theme.surface);
+                stroke_rect(&mut pm, path_box, theme.border, 1.0 * sf, None);
+                let filter_box = Rect::new(
+                    panel.x + pad,
+                    panel.y + 88.0 * sf,
+                    panel.w - pad * 2.0,
+                    24.0 * sf,
+                );
+                fill_rect(&mut pm, filter_box, theme.surface);
+                stroke_rect(&mut pm, filter_box, theme.accent, 1.0 * sf, None);
+                let filter_txt = if launcher.search_query.is_empty() {
+                    "Filter PDFs / folders (type to search)...".to_string()
+                } else {
+                    format!("Filter: {}|", launcher.search_query)
+                };
+                let mut pmut = pm.as_mut();
+                draw_text_rgba(
+                    &mut pmut,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    &dir_str,
+                    path_box.x + 8.0 * sf,
+                    path_box.y + (path_box.h + sasc) * 0.5 - sf,
+                    sub_px,
+                    theme.fg,
+                );
+                draw_text_rgba(
+                    &mut pmut,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    &filter_txt,
+                    filter_box.x + 8.0 * sf,
+                    filter_box.y + (filter_box.h + sasc) * 0.5 - sf,
+                    sub_px,
+                    if launcher.search_query.is_empty() {
+                        theme.fg_muted
+                    } else {
+                        theme.fg
+                    },
+                );
+            }
+            LauncherView::CreateNote => {
+                let mut pmut = pm.as_mut();
+                draw_text_rgba(
+                    &mut pmut,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "CREATE NOTEBOOK",
+                    panel.x + pad + 76.0 * sf,
+                    panel.y + pad + 4.0 * sf + lasc,
+                    13.0 * sf,
+                    theme.accent,
+                );
+                draw_text_rgba(
+                    &mut pmut,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "PAPER TEMPLATE",
+                    panel.x + pad,
+                    panel.y + 64.0 * sf,
+                    9.0 * sf,
+                    theme.fg_muted,
+                );
+                draw_text_rgba(
+                    &mut pmut,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "PAGE SIZE",
+                    panel.x + pad,
+                    panel.y + (74.0 + 86.0 * 2.0 + 10.0 + 24.0) * sf,
+                    9.0 * sf,
+                    theme.fg_muted,
+                );
+                let name_y = panel.bottom() - pad - 30.0 * sf;
+                let name_box = Rect::new(
+                    panel.x + pad,
+                    name_y,
+                    (panel.w - pad * 2.0 - 168.0 * sf).max(120.0 * sf),
+                    30.0 * sf,
+                );
+                drop(pmut);
+                fill_rect(&mut pm, name_box, theme.surface);
+                stroke_rect(&mut pm, name_box, theme.border, 1.0 * sf, None);
+                let name_disp = if launcher.note_name.is_empty() {
+                    "Notebook title (auto-named if blank)...".to_string()
+                } else {
+                    format!("{}.pdf|", launcher.note_name)
+                };
+                let mut pmut = pm.as_mut();
+                draw_text_rgba(
+                    &mut pmut,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    &name_disp,
+                    name_box.x + 8.0 * sf,
+                    name_box.y + (name_box.h + sasc) * 0.5 - sf,
+                    sub_px,
+                    if launcher.note_name.is_empty() {
+                        theme.fg_muted
+                    } else {
+                        theme.fg
+                    },
+                );
+            }
+        }
+
+        // Render interactive buttons/cards
+        let filtered_entries = launcher.filtered_entries();
+        for hit in &hits {
+            let br = scale_rect(hit.rect, sf);
+            let hovered = hover_screen_pos.is_some_and(|cp| hit.rect.contains_point(cp));
+            match hit.action {
+                WelcomeHit::Quit | WelcomeHit::BackHome | WelcomeHit::DirUp => {
+                    fill_rect(&mut pm, br, if hovered { with_alpha(theme.accent, 52) } else { theme.surface });
+                    stroke_rect(&mut pm, br, if hovered { theme.accent } else { theme.border }, 1.0 * sf, None);
+                    let txt = match hit.action {
+                        WelcomeHit::Quit => "Quit",
+                        WelcomeHit::BackHome => "< Back",
+                        WelcomeHit::DirUp => ".. Up",
+                        _ => "",
+                    };
+                    let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, txt, sub_px);
+                    let mut pmut = pm.as_mut();
+                    draw_text_rgba(
+                        &mut pmut,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        txt,
+                        br.x + (br.w - tw) * 0.5,
+                        br.y + (br.h + sasc) * 0.5 - sf,
+                        sub_px,
+                        if hovered { theme.accent } else { theme.fg },
+                    );
+                }
+                WelcomeHit::OpenPdfCard | WelcomeHit::CreateNoteCard => {
+                    let is_open = hit.action == WelcomeHit::OpenPdfCard;
+                    fill_rect(
+                        &mut pm,
+                        br,
+                        if hovered { with_alpha(theme.accent, 38) } else { theme.surface },
+                    );
+                    stroke_rect(
+                        &mut pm,
+                        br,
+                        if hovered { theme.accent } else { theme.border },
+                        if hovered { 1.6 * sf } else { 1.1 * sf },
+                        None,
+                    );
+                    // Monochrome wireframe card icon
+                    let cx = br.x + br.w * 0.5;
+                    let cy = br.y + br.h * 0.36;
+                    let ic = if hovered { theme.accent } else { theme.fg };
+                    if is_open {
+                        let pts = [
+                            (cx - 20.0 * sf, cy - 14.0 * sf),
+                            (cx - 5.0 * sf, cy - 14.0 * sf),
+                            (cx, cy - 9.0 * sf),
+                            (cx + 20.0 * sf, cy - 9.0 * sf),
+                            (cx + 20.0 * sf, cy + 14.0 * sf),
+                            (cx - 20.0 * sf, cy + 14.0 * sf),
+                        ];
+                        stroke_sharp_poly(&mut pm, &pts, true, ic, 1.6 * sf);
+                    } else {
+                        stroke_rect(
+                            &mut pm,
+                            Rect::new(cx - 16.0 * sf, cy - 18.0 * sf, 32.0 * sf, 36.0 * sf),
+                            ic,
+                            1.6 * sf,
+                            None,
+                        );
+                        for k in 0..3 {
+                            let ly = cy - 8.0 * sf + k as f32 * 8.0 * sf;
+                            draw_sharp_line(
+                                &mut pm,
+                                Point::new(cx - 10.0 * sf, ly),
+                                Point::new(cx + 10.0 * sf, ly),
+                                ic,
+                                1.1 * sf,
+                            );
+                        }
+                    }
+                    let heading = if is_open { "Open PDF" } else { "Create Note" };
+                    let desc = if is_open {
+                        "Browse files & recent PDFs"
+                    } else {
+                        "Blank, Cornell, Hex, Iso, mm"
+                    };
+                    let hw = measure_text_width(font_atlas, FontFamilyHint::Monospace, heading, 13.0 * sf);
+                    let dw = measure_text_width(font_atlas, FontFamilyHint::Monospace, desc, 9.5 * sf);
+                    let mut pmut = pm.as_mut();
+                    draw_text_rgba(
+                        &mut pmut,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        heading,
+                        br.x + (br.w - hw) * 0.5,
+                        br.y + br.h * 0.68,
+                        13.0 * sf,
+                        if hovered { theme.accent } else { theme.fg },
+                    );
+                    draw_text_rgba(
+                        &mut pmut,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        desc,
+                        br.x + (br.w - dw) * 0.5,
+                        br.y + br.h * 0.83,
+                        9.5 * sf,
+                        theme.fg_muted,
+                    );
+                }
+                WelcomeHit::RecentPdf(idx) => {
+                    if let Some(path) = launcher.recent_pdfs.get(idx) {
+                        fill_rect(
+                            &mut pm,
+                            br,
+                            if hovered { with_alpha(theme.accent, 36) } else { theme.surface },
+                        );
+                        stroke_rect(&mut pm, br, if hovered { theme.accent } else { theme.border }, 0.8 * sf, None);
+                        let label = truncate_label_to_width(
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            &path.to_string_lossy(),
+                            sub_px,
+                            br.w - 16.0 * sf,
+                        );
+                        let mut pmut = pm.as_mut();
+                        draw_text_rgba(
+                            &mut pmut,
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            &label,
+                            br.x + 8.0 * sf,
+                            br.y + (br.h + sasc) * 0.5 - sf,
+                            sub_px,
+                            if hovered { theme.accent } else { theme.fg },
+                        );
+                    }
+                }
+                WelcomeHit::DirEntry(idx) => {
+                    if let Some(ent) = filtered_entries.get(idx) {
+                        let sel = idx == launcher.selected;
+                        fill_rect(
+                            &mut pm,
+                            br,
+                            if hovered || sel {
+                                with_alpha(theme.accent, 42)
+                            } else {
+                                theme.surface
+                            },
+                        );
+                        stroke_rect(
+                            &mut pm,
+                            br,
+                            if hovered || sel { theme.accent } else { theme.border },
+                            0.8 * sf,
+                            None,
+                        );
+                        let prefix = if ent.is_dir { "[DIR] " } else { "[PDF] " };
+                        let full = format!("{prefix}{}", ent.name);
+                        let label = truncate_label_to_width(
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            &full,
+                            sub_px,
+                            br.w - 16.0 * sf,
+                        );
+                        let mut pmut = pm.as_mut();
+                        draw_text_rgba(
+                            &mut pmut,
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            &label,
+                            br.x + 8.0 * sf,
+                            br.y + (br.h + sasc) * 0.5 - sf,
+                            sub_px,
+                            if ent.is_dir { theme.accent } else { theme.fg },
+                        );
+                    }
+                }
+                WelcomeHit::NoteGuide(g) => {
+                    let active = launcher.note_guide == g;
+                    fill_rect(
+                        &mut pm,
+                        br,
+                        if active {
+                            with_alpha(theme.accent, 52)
+                        } else if hovered {
+                            with_alpha(theme.accent, 24)
+                        } else {
+                            theme.surface
+                        },
+                    );
+                    stroke_rect(
+                        &mut pm,
+                        br,
+                        if active || hovered { theme.accent } else { theme.border },
+                        if active { 1.5 * sf } else { 0.9 * sf },
+                        None,
+                    );
+                    let prev_r = Rect::new(
+                        br.x + 8.0 * sf,
+                        br.y + 6.0 * sf,
+                        (br.w - 16.0 * sf).max(12.0),
+                        (br.h - 28.0 * sf).max(16.0),
+                    );
+                    draw_guide_mini_preview(&mut pm, prev_r, g, theme, sf);
+                    let lbl = g.label();
+                    let lw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, 9.5 * sf);
+                    let mut pmut = pm.as_mut();
+                    draw_text_rgba(
+                        &mut pmut,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        lbl,
+                        br.x + (br.w - lw) * 0.5,
+                        br.bottom() - 6.0 * sf,
+                        9.5 * sf,
+                        if active { theme.accent } else { theme.fg },
+                    );
+                }
+                WelcomeHit::NoteSize(sz) => {
+                    let active = launcher.note_size == sz;
+                    fill_rect(
+                        &mut pm,
+                        br,
+                        if active {
+                            theme.accent
+                        } else if hovered {
+                            with_alpha(theme.accent, 36)
+                        } else {
+                            theme.surface
+                        },
+                    );
+                    stroke_rect(
+                        &mut pm,
+                        br,
+                        if active || hovered { theme.accent } else { theme.border },
+                        1.0 * sf,
+                        None,
+                    );
+                    let lbl = sz.label();
+                    let lw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, sub_px);
+                    let mut pmut = pm.as_mut();
+                    draw_text_rgba(
+                        &mut pmut,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        lbl,
+                        br.x + (br.w - lw) * 0.5,
+                        br.y + (br.h + sasc) * 0.5 - sf,
+                        sub_px,
+                        if active {
+                            contrast_text(theme.accent)
+                        } else {
+                            theme.fg
+                        },
+                    );
+                }
+                WelcomeHit::NoteCreateConfirm => {
+                    fill_rect(
+                        &mut pm,
+                        br,
+                        if hovered { theme.accent } else { with_alpha(theme.accent, 225) },
+                    );
+                    stroke_rect(&mut pm, br, theme.accent, 1.2 * sf, None);
+                    let lbl = "Create & Open";
+                    let lw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, lbl_px);
+                    let mut pmut = pm.as_mut();
+                    draw_text_rgba(
+                        &mut pmut,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        lbl,
+                        br.x + (br.w - lw) * 0.5,
+                        br.y + (br.h + lasc) * 0.5 - sf,
+                        lbl_px,
+                        contrast_text(theme.accent),
+                    );
+                }
+            }
+        }
+
+        if let Some(err) = launcher.status_error.as_deref() {
+            let mut pmut = pm.as_mut();
+            draw_text_rgba(
+                &mut pmut,
+                font_atlas,
+                FontFamilyHint::Monospace,
+                err,
+                panel.x + pad,
+                panel.bottom() - 6.0 * sf,
+                9.0 * sf,
+                theme.error,
+            );
+        }
+
+        rgba_to_bgra_slice(&mut buf[..needed], pm.data());
+        DamageRect::full(phys_w, phys_h)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19163,6 +21872,7 @@ mod tests {
                 StrokePoint::new(30.0, 70.0, 0.5, 0.0, 0.0),
                 StrokePoint::new(210.0, 70.0, 0.5, 0.0, 0.0),
             ],
+            layer_id: 0,
         });
         page.strokes.push(Stroke {
             id: 2,
@@ -19176,6 +21886,7 @@ mod tests {
                 StrokePoint::new(310.0, 140.0, 0.9, 0.0, 0.0),
                 StrokePoint::new(360.0, 120.0, 0.4, 0.0, 0.0),
             ],
+            layer_id: 0,
         });
 
         page.shapes.push(Shape {
@@ -19192,6 +21903,7 @@ mod tests {
             stroke_style: StrokeStyle::Solid,
             proposed: false,
             rationale: None,
+            layer_id: 0,
         });
         page.shapes.push(Shape {
             id: "s2".to_string(),
@@ -19211,6 +21923,7 @@ mod tests {
             stroke_style: StrokeStyle::Solid,
             proposed: true,
             rationale: Some("Plot area".to_string()),
+            layer_id: 0,
         });
 
         let _ = field_id;
@@ -19597,6 +22310,7 @@ mod tests {
                 StrokePoint::new(80.0, 220.0, 0.7, 0.0, 0.0),
                 StrokePoint::new(110.0, 235.0, 0.8, 0.0, 0.0),
             ],
+            layer_id: 0,
         };
         state.active_stroke = Some(&active);
         state.hover_pos = Some(Point::new(110.0, 235.0));
@@ -19709,6 +22423,7 @@ mod tests {
             stroke_style: StrokeStyle::Solid,
             proposed: false,
             rationale: None,
+            layer_id: 0,
         });
         doc.pages[0].shapes.push(Shape {
             id: "poly_open".to_string(),
@@ -19727,6 +22442,7 @@ mod tests {
             stroke_style: StrokeStyle::Solid,
             proposed: true,
             rationale: Some("Open guide".to_string()),
+            layer_id: 0,
         });
         doc.bump_revision();
 

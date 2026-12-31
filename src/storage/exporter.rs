@@ -323,6 +323,8 @@ pub fn export_shareable_pdf_full(
 
     let mut new_kids: Vec<Object> = Vec::with_capacity(page_indices.len());
 
+    let has_non_export_layers = doc.layers.iter().any(|l| !l.export);
+
     for &pidx in &page_indices {
         let raw_page = &doc.pages[pidx];
         let clean_page_owned;
@@ -332,6 +334,15 @@ pub fn export_shareable_pdf_full(
             cp.strokes.clear();
             cp.shapes.clear();
             cp.placed_images.clear();
+            clean_page_owned = cp;
+            &clean_page_owned
+        } else if has_non_export_layers {
+            let mut cp = raw_page.clone();
+            cp.fields.retain(|f| doc.is_layer_exported(f.layer_id));
+            cp.strokes.retain(|s| doc.is_layer_exported(s.layer_id));
+            cp.shapes.retain(|sh| doc.is_layer_exported(sh.layer_id));
+            cp.placed_images
+                .retain(|im| doc.is_layer_exported(im.layer_id));
             clean_page_owned = cp;
             &clean_page_owned
         } else {
@@ -508,6 +519,9 @@ fn bake_original_page(
     let total_w = page.total_width();
     let total_h = page.total_height();
     let m = page.margins;
+    let c = page.crop;
+    let vis_w = page.visible_pdf_width();
+    let vis_h = page.visible_pdf_height();
 
     let existing_contents = collect_content_refs(pdf, page_id);
     let mut xobj_entries: Vec<(String, ObjectId)> = Vec::new();
@@ -535,18 +549,18 @@ fn bake_original_page(
             total_h,
             guide_spacing_pt,
             opts.invert_dark,
-            Some((m.left, m.bottom, m.left + page.base_width, m.bottom + page.base_height)),
+            Some((m.left, m.bottom, m.left + vis_w, m.bottom + vis_h)),
         );
-        // Mask the original PDF page area back to solid paper bg so the guide only shows in expanded margins
+        // Mask the visible cropped PDF page area back to solid paper bg so the guide only shows in expanded margins
         let _ = writeln!(
             pre,
             "q {:.3} {:.3} {:.3} rg {:.3} {:.3} {:.3} {:.3} re f Q",
-            bg_r, bg_g, bg_b, m.left, m.bottom, page.base_width, page.base_height
+            bg_r, bg_g, bg_b, m.left, m.bottom, vis_w, vis_h
         );
     }
 
     // If exporting with dark invert, render the original PDF page at 216 DPI and apply the exact
-    // on-screen dark inversion transform so the exported PDF matches the dark view 1:1.
+    // on-screen dark inversion transform (strictly cropped to `page.crop`) so export matches 1:1.
     let mut dark_orig_embedded = false;
     if opts.invert_dark {
         if let Some(engine) = dark_pdfium {
@@ -554,12 +568,39 @@ fn bake_original_page(
                 if let Some(size) = tiny_skia::IntSize::from_wh(img.width, img.height) {
                     if let Some(mut pm) = Pixmap::from_vec(img.rgba, size) {
                         invert_pixmap_for_dark_theme(&mut pm, opts.dark_paper_bg, opts.dark_paper_fg);
-                        let xobj_id = add_rgb_pixmap_xobject_owned(pdf, pm, opts.dark_paper_bg);
+                        let embed_pm = if let Some([u0, v0, u1, v1]) = page.crop_uv() {
+                            let iw = pm.width();
+                            let ih = pm.height();
+                            let px0 = ((u0 * iw as f32).floor() as u32).min(iw.saturating_sub(1));
+                            let py0 = ((v0 * ih as f32).floor() as u32).min(ih.saturating_sub(1));
+                            let px1 = ((u1 * iw as f32).ceil() as u32).clamp(px0 + 1, iw);
+                            let py1 = ((v1 * ih as f32).ceil() as u32).clamp(py0 + 1, ih);
+                            let cw = px1 - px0;
+                            let ch = py1 - py0;
+                            if let Some(mut cropped) = Pixmap::new(cw, ch) {
+                                let src_data = pm.data();
+                                let dst_data = cropped.data_mut();
+                                let src_stride = iw as usize * 4;
+                                let dst_stride = cw as usize * 4;
+                                for row in 0..ch as usize {
+                                    let s_off = (py0 as usize + row) * src_stride + px0 as usize * 4;
+                                    let d_off = row * dst_stride;
+                                    dst_data[d_off..d_off + dst_stride]
+                                        .copy_from_slice(&src_data[s_off..s_off + dst_stride]);
+                                }
+                                cropped
+                            } else {
+                                pm
+                            }
+                        } else {
+                            pm
+                        };
+                        let xobj_id = add_rgb_pixmap_xobject_owned(pdf, embed_pm, opts.dark_paper_bg);
                         let name = "CovDarkOrig".to_string();
                         let _ = writeln!(
                             pre,
                             "q {:.3} 0 0 {:.3} {:.3} {:.3} cm /{} Do Q",
-                            page.base_width, page.base_height, m.left, m.bottom, name
+                            vis_w, vis_h, m.left, m.bottom, name
                         );
                         xobj_entries.push((name, xobj_id));
                         dark_orig_embedded = true;
@@ -572,8 +613,22 @@ fn bake_original_page(
     if !dark_orig_embedded {
         // Highlighters drawn BEFORE original content (under text) using translucent multiply
         write_highlighters(&mut pre, page, opts, dark_theme);
-        // Shift original content stream by (m.left, m.bottom) so expanded margins surround it cleanly
-        let _ = writeln!(pre, "q 1 0 0 1 {:.3} {:.3} cm", m.left, m.bottom);
+        // Clip strictly to the visible cropped PDF rect (`W n`) and shift original content stream
+        // by `(m.left - c.left, m.bottom - c.bottom)` so cropped pixels NEVER bleed into margins!
+        if !c.is_zero() {
+            let _ = writeln!(
+                pre,
+                "q {:.3} {:.3} {:.3} {:.3} re W n 1 0 0 1 {:.3} {:.3} cm",
+                m.left,
+                m.bottom,
+                vis_w,
+                vis_h,
+                m.left - c.left,
+                m.bottom - c.bottom
+            );
+        } else {
+            let _ = writeln!(pre, "q 1 0 0 1 {:.3} {:.3} cm", m.left, m.bottom);
+        }
     }
 
     // 2. Post-stream: close transform + placed snip images + highlighters (dark) + fields + strokes + shapes
@@ -919,15 +974,15 @@ fn ensure_page_resources(
 }
 
 /// Converts top-down page coordinates `(x, y)` (relative to original page top-left)
-/// to bottom-up PDF coordinates inside the expanded MediaBox `[0, 0, total_w, total_h]`.
+/// to bottom-up PDF coordinates inside the cropped + expanded MediaBox `[0, 0, total_w, total_h]`.
 #[inline]
 fn to_pdf_xy(page: &PageState, x: f32, y: f32) -> (f32, f32) {
-    let px = x + page.margins.left;
-    let py = page.total_height() - (y + page.margins.top);
+    let px = (x - page.crop.left) + page.margins.left;
+    let py = page.total_height() - ((y - page.crop.top) + page.margins.top);
     (px, py)
 }
 
-fn write_page_guide(
+pub(crate) fn write_page_guide(
     out: &mut String,
     guide: PageGuide,
     total_w: f32,
@@ -1052,6 +1107,242 @@ fn write_page_guide(
                 out.push_str("S\n");
             }
 
+            out.push_str("Q\n");
+        }
+        PageGuide::Cornell => {
+            let header_h = (total_h * 0.095).clamp(48.0, 84.0);
+            let summary_h = (total_h * 0.16).clamp(64.0, 148.0);
+            let cue_x = (total_w * 0.28).clamp(80.0, 220.0);
+            let pad_x = 18.0_f32;
+            let header_py = total_h - header_h;
+            let summary_py = summary_h;
+
+            out.push_str("q\n");
+            // Horizontal ruled lines in notes area (right of cue column, between header & summary)
+            let (rl_r, rl_g, rl_b) = if invert_dark {
+                (0.28, 0.31, 0.37)
+            } else {
+                (0.80, 0.85, 0.91)
+            };
+            let _ = writeln!(out, "{rl_r:.3} {rl_g:.3} {rl_b:.3} RG 0.55 w");
+            let mut y_td = header_h + step;
+            let mut has_lines = false;
+            while y_td < total_h - summary_h - 4.0 {
+                let py = total_h - y_td;
+                let _ = writeln!(
+                    out,
+                    "{:.2} {:.2} m {:.2} {:.2} l",
+                    cue_x + 8.0,
+                    py,
+                    (total_w - pad_x).max(cue_x + 12.0),
+                    py
+                );
+                has_lines = true;
+                y_td += step;
+            }
+            if has_lines {
+                out.push_str("S\n");
+            }
+
+            // Crisp Cornell structural dividers: header bar, cue column rule, bottom summary bar
+            let (div_r, div_g, div_b) = if invert_dark {
+                (0.45, 0.50, 0.60)
+            } else {
+                (0.56, 0.64, 0.76)
+            };
+            let _ = writeln!(out, "{div_r:.3} {div_g:.3} {div_b:.3} RG 1.0 w");
+            let _ = writeln!(
+                out,
+                "{pad_x:.2} {header_py:.2} m {:.2} {header_py:.2} l",
+                (total_w - pad_x).max(pad_x + 10.0)
+            );
+            let _ = writeln!(
+                out,
+                "{pad_x:.2} {summary_py:.2} m {:.2} {summary_py:.2} l",
+                (total_w - pad_x).max(pad_x + 10.0)
+            );
+            let _ = writeln!(out, "{cue_x:.2} {summary_py:.2} m {cue_x:.2} {header_py:.2} l S");
+            out.push_str("Q\n");
+        }
+        PageGuide::HexGrid => {
+            // Organic-chemistry pointy-top hexagonal lattice
+            let r = (step * 0.78).clamp(8.0, 32.0);
+            let hex_w = r * 3.0_f32.sqrt();
+            let row_dy = r * 1.5;
+            let (hr, hg, hb) = if invert_dark {
+                (0.32, 0.35, 0.42)
+            } else {
+                (0.75, 0.80, 0.87)
+            };
+            out.push_str("q\n");
+            let _ = writeln!(out, "{hr:.3} {hg:.3} {hb:.3} RG 0.5 w");
+            let rows = ((total_h / row_dy).ceil() as isize) + 2;
+            let cols = ((total_w / hex_w).ceil() as isize) + 2;
+            let mut any = false;
+            for row in -1..=rows {
+                let cy_td = row as f32 * row_dy;
+                let x_off = if row.rem_euclid(2) == 1 {
+                    hex_w * 0.5
+                } else {
+                    0.0
+                };
+                for col in -1..=cols {
+                    let cx = col as f32 * hex_w + x_off;
+                    // Draw 3 unique edges per cell (top-left, top-right, right) to avoid double-stroking!
+                    let v0 = (cx, total_h - (cy_td - r)); // top
+                    let v1 = (cx + hex_w * 0.5, total_h - (cy_td - r * 0.5)); // upper-right
+                    let v2 = (cx + hex_w * 0.5, total_h - (cy_td + r * 0.5)); // lower-right
+                    let v5 = (cx - hex_w * 0.5, total_h - (cy_td - r * 0.5)); // upper-left
+                    if cx + hex_w < 0.0 || cx - hex_w > total_w || cy_td + r < 0.0 || cy_td - r > total_h
+                    {
+                        continue;
+                    }
+                    let _ = writeln!(
+                        out,
+                        "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l",
+                        v5.0, v5.1, v0.0, v0.1, v1.0, v1.1, v2.0, v2.1
+                    );
+                    any = true;
+                }
+            }
+            if any {
+                out.push_str("S\n");
+            }
+            out.push_str("Q\n");
+        }
+        PageGuide::Isometric => {
+            // Crisp 30° / 150° / 90° isometric drafting grid clipped cleanly to page rect
+            let dx = (step * 0.866_025_4).clamp(7.0, 42.0);
+            let dy = (dx / 3.0_f32.sqrt()).max(4.0);
+            let slope = 1.0_f32 / 3.0_f32.sqrt(); // tan(30°)
+            let (ir, ig, ib) = if invert_dark {
+                (0.30, 0.33, 0.40)
+            } else {
+                (0.77, 0.82, 0.89)
+            };
+            out.push_str("q\n");
+            let _ = writeln!(out, "0 0 {:.2} {:.2} re W n", total_w, total_h);
+            let _ = writeln!(out, "{ir:.3} {ig:.3} {ib:.3} RG 0.45 w");
+            let mut any = false;
+            // Vertical lines
+            let mut x = dx;
+            while x < total_w {
+                let _ = writeln!(out, "{x:.2} 0 m {x:.2} {total_h:.2} l");
+                any = true;
+                x += dx;
+            }
+            // +30° lines (y = c + slope * x)
+            let span_y = total_w * slope;
+            let mut c = -span_y;
+            let step_y = dy * 2.0;
+            while c < total_h + span_y {
+                let y0 = c;
+                let y1 = c + span_y;
+                let _ = writeln!(out, "0 {y0:.2} m {total_w:.2} {y1:.2} l");
+                any = true;
+                c += step_y;
+            }
+            // -30° lines (y = c - slope * x)
+            let mut c2 = 0.0_f32;
+            while c2 < total_h + span_y {
+                let y0 = c2;
+                let y1 = c2 - span_y;
+                let _ = writeln!(out, "0 {y0:.2} m {total_w:.2} {y1:.2} l");
+                any = true;
+                c2 += step_y;
+            }
+            if any {
+                out.push_str("S\n");
+            }
+            out.push_str("Q\n");
+        }
+        PageGuide::Millimeter => {
+            // Engineering millimeter paper: 1mm fine, 5mm medium, 10mm major
+            let mm = crate::model::PT_PER_MM;
+            let (f_r, f_g, f_b) = if invert_dark {
+                (0.20, 0.23, 0.26)
+            } else {
+                (0.88, 0.92, 0.90)
+            };
+            let (m_r, m_g, m_b) = if invert_dark {
+                (0.27, 0.31, 0.34)
+            } else {
+                (0.77, 0.85, 0.81)
+            };
+            let (b_r, b_g, b_b) = if invert_dark {
+                (0.36, 0.42, 0.45)
+            } else {
+                (0.62, 0.74, 0.68)
+            };
+            out.push_str("q\n");
+            // 1mm fine lines
+            let _ = writeln!(out, "{f_r:.3} {f_g:.3} {f_b:.3} RG 0.22 w");
+            let mut any = false;
+            let mut xi = 1usize;
+            while (xi as f32) * mm < total_w {
+                if xi % 5 != 0 {
+                    let x = xi as f32 * mm;
+                    let _ = writeln!(out, "{x:.2} 0 m {x:.2} {total_h:.2} l");
+                    any = true;
+                }
+                xi += 1;
+            }
+            let mut yi = 1usize;
+            while (yi as f32) * mm < total_h {
+                if yi % 5 != 0 {
+                    let py = total_h - yi as f32 * mm;
+                    let _ = writeln!(out, "0 {py:.2} m {total_w:.2} {py:.2} l");
+                    any = true;
+                }
+                yi += 1;
+            }
+            if any {
+                out.push_str("S\n");
+            }
+            // 5mm medium lines
+            let _ = writeln!(out, "{m_r:.3} {m_g:.3} {m_b:.3} RG 0.42 w");
+            let mut any5 = false;
+            let mut xi = 5usize;
+            while (xi as f32) * mm < total_w {
+                if xi % 10 != 0 {
+                    let x = xi as f32 * mm;
+                    let _ = writeln!(out, "{x:.2} 0 m {x:.2} {total_h:.2} l");
+                    any5 = true;
+                }
+                xi += 5;
+            }
+            let mut yi = 5usize;
+            while (yi as f32) * mm < total_h {
+                if yi % 10 != 0 {
+                    let py = total_h - yi as f32 * mm;
+                    let _ = writeln!(out, "0 {py:.2} m {total_w:.2} {py:.2} l");
+                    any5 = true;
+                }
+                yi += 5;
+            }
+            if any5 {
+                out.push_str("S\n");
+            }
+            // 10mm major lines
+            let _ = writeln!(out, "{b_r:.3} {b_g:.3} {b_b:.3} RG 0.72 w");
+            let mut any10 = false;
+            let mut xi = 10usize;
+            while (xi as f32) * mm < total_w {
+                let x = xi as f32 * mm;
+                let _ = writeln!(out, "{x:.2} 0 m {x:.2} {total_h:.2} l");
+                any10 = true;
+                xi += 10;
+            }
+            let mut yi = 10usize;
+            while (yi as f32) * mm < total_h {
+                let py = total_h - yi as f32 * mm;
+                let _ = writeln!(out, "0 {py:.2} m {total_w:.2} {py:.2} l");
+                any10 = true;
+                yi += 10;
+            }
+            if any10 {
+                out.push_str("S\n");
+            }
             out.push_str("Q\n");
         }
     }

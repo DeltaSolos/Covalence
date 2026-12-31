@@ -90,6 +90,28 @@ pub struct Bookmark {
     pub label: String,
 }
 
+/// Logical annotation layer controlling visibility, lock protection, and selective PDF export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationLayer {
+    pub id: u32,
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+    pub export: bool,
+}
+
+impl AnnotationLayer {
+    pub fn default_main() -> Self {
+        Self {
+            id: 0,
+            name: "Main".to_string(),
+            visible: true,
+            locked: false,
+            export: true,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Document {
     pub pdf_path: PathBuf,
@@ -98,6 +120,8 @@ pub struct Document {
     pub pages: Vec<PageState>,
     pub proposals: Vec<ProposedFill>,
     pub bookmarks: Vec<Bookmark>,
+    pub layers: Vec<AnnotationLayer>,
+    pub active_layer_id: u32,
     pub orig_sha256: [u8; 32],
     pub last_export_sha256: Option<[u8; 32]>,
     pub external_edit_warning: bool,
@@ -132,6 +156,8 @@ impl Document {
             pages: self.pages.clone(),
             proposals: self.proposals.clone(),
             bookmarks: self.bookmarks.clone(),
+            layers: self.layers.clone(),
+            active_layer_id: self.active_layer_id,
             orig_sha256: self.orig_sha256,
             last_export_sha256: self.last_export_sha256,
             external_edit_warning: self.external_edit_warning,
@@ -164,6 +190,8 @@ impl Document {
             pages,
             proposals: Vec::new(),
             bookmarks: Vec::new(),
+            layers: vec![AnnotationLayer::default_main()],
+            active_layer_id: 0,
             orig_sha256,
             last_export_sha256: None,
             external_edit_warning: false,
@@ -248,6 +276,208 @@ impl Document {
 
     pub fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    pub fn ensure_default_layer(&mut self) {
+        if self.layers.is_empty() {
+            self.layers.push(AnnotationLayer::default_main());
+        }
+        if !self.layers.iter().any(|l| l.id == self.active_layer_id) {
+            self.active_layer_id = self.layers[0].id;
+        }
+    }
+
+    #[inline]
+    pub fn layer_by_id(&self, id: u32) -> Option<&AnnotationLayer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+
+    #[inline]
+    pub fn active_layer(&self) -> &AnnotationLayer {
+        self.layer_by_id(self.active_layer_id)
+            .or_else(|| self.layers.first())
+            .expect("document always has at least one layer")
+    }
+
+    #[inline]
+    pub fn is_layer_visible(&self, id: u32) -> bool {
+        self.layer_by_id(id).map_or(true, |l| l.visible)
+    }
+
+    #[inline]
+    pub fn is_layer_locked(&self, id: u32) -> bool {
+        self.layer_by_id(id).map_or(false, |l| l.locked)
+    }
+
+    #[inline]
+    pub fn is_layer_editable(&self, id: u32) -> bool {
+        self.layer_by_id(id)
+            .map_or(true, |l| l.visible && !l.locked)
+    }
+
+    #[inline]
+    pub fn is_layer_exported(&self, id: u32) -> bool {
+        self.layer_by_id(id).map_or(true, |l| l.export)
+    }
+
+    /// Compact hash of all layer visibility flags for page-scene / tile cache invalidation.
+    #[inline]
+    pub fn layer_visibility_hash(&self) -> u64 {
+        let mut h = 0x9e37_79b9_7f4a_7c15_u64 ^ (self.layers.len() as u64);
+        for l in &self.layers {
+            let bits = ((l.id as u64) << 3)
+                | ((l.visible as u64) << 0)
+                | ((l.locked as u64) << 1)
+                | ((l.export as u64) << 2);
+            h = h.rotate_left(7) ^ bits.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        h
+    }
+
+    pub fn next_layer_id(&self) -> u32 {
+        self.layers
+            .iter()
+            .map(|l| l.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    pub fn add_layer(&mut self, name: String) -> u32 {
+        let id = self.next_layer_id();
+        let clean = if name.trim().is_empty() {
+            format!("Layer {}", self.layers.len() + 1)
+        } else {
+            name.trim().to_string()
+        };
+        let layer = AnnotationLayer {
+            id,
+            name: clean,
+            visible: true,
+            locked: false,
+            export: true,
+        };
+        let prev_active_id = self.active_layer_id;
+        self.execute(UndoAction::AddLayer {
+            layer,
+            prev_active_id,
+        });
+        id
+    }
+
+    pub fn set_active_layer(&mut self, id: u32) -> bool {
+        if self.layers.iter().any(|l| l.id == id) {
+            self.active_layer_id = id;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_layer_visible(&mut self, id: u32) -> bool {
+        let Some(old_layer) = self.layer_by_id(id).cloned() else {
+            return false;
+        };
+        let mut new_layer = old_layer.clone();
+        new_layer.visible = !new_layer.visible;
+        self.execute(UndoAction::UpdateLayer {
+            old_layer,
+            new_layer,
+        });
+        true
+    }
+
+    pub fn toggle_layer_locked(&mut self, id: u32) -> bool {
+        let Some(old_layer) = self.layer_by_id(id).cloned() else {
+            return false;
+        };
+        let mut new_layer = old_layer.clone();
+        new_layer.locked = !new_layer.locked;
+        self.execute(UndoAction::UpdateLayer {
+            old_layer,
+            new_layer,
+        });
+        true
+    }
+
+    pub fn toggle_layer_export(&mut self, id: u32) -> bool {
+        let Some(old_layer) = self.layer_by_id(id).cloned() else {
+            return false;
+        };
+        let mut new_layer = old_layer.clone();
+        new_layer.export = !new_layer.export;
+        self.execute(UndoAction::UpdateLayer {
+            old_layer,
+            new_layer,
+        });
+        true
+    }
+
+    pub fn rename_layer(&mut self, id: u32, new_name: String) -> bool {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let Some(old_layer) = self.layer_by_id(id).cloned() else {
+            return false;
+        };
+        if old_layer.name == clean {
+            return false;
+        }
+        let mut new_layer = old_layer.clone();
+        new_layer.name = clean.to_string();
+        self.execute(UndoAction::UpdateLayer {
+            old_layer,
+            new_layer,
+        });
+        true
+    }
+
+    pub fn delete_layer(&mut self, id: u32) -> Result<(), String> {
+        if id == 0 {
+            return Err("cannot delete the default Main layer".to_string());
+        }
+        let Some(index) = self.layers.iter().position(|l| l.id == id) else {
+            return Err("layer not found".to_string());
+        };
+        let layer = self.layers[index].clone();
+        let prev_active_id = self.active_layer_id;
+        let mut removed_strokes = Vec::new();
+        let mut removed_shapes = Vec::new();
+        let mut removed_fields = Vec::new();
+        let mut removed_images = Vec::new();
+        for (pidx, pg) in self.pages.iter().enumerate() {
+            for s in &pg.strokes {
+                if s.layer_id == id {
+                    removed_strokes.push((pidx, s.clone()));
+                }
+            }
+            for sh in &pg.shapes {
+                if sh.layer_id == id {
+                    removed_shapes.push((pidx, sh.clone()));
+                }
+            }
+            for f in &pg.fields {
+                if f.layer_id == id {
+                    removed_fields.push((pidx, f.clone()));
+                }
+            }
+            for im in &pg.placed_images {
+                if im.layer_id == id {
+                    removed_images.push((pidx, im.clone()));
+                }
+            }
+        }
+        self.execute(UndoAction::DeleteLayer {
+            index,
+            layer,
+            prev_active_id,
+            removed_strokes,
+            removed_shapes,
+            removed_fields,
+            removed_images,
+        });
+        Ok(())
     }
 
     /// Adds a user bookmark (works without Vim mode) sorted by page index and marks doc dirty.
@@ -581,6 +811,14 @@ impl Document {
             return self.erase_at(page_index, center, radius);
         }
 
+        let editable_layers: Vec<u32> = self
+            .layers
+            .iter()
+            .filter(|l| l.visible && !l.locked)
+            .map(|l| l.id)
+            .collect();
+        let is_editable = |lid: u32| -> bool { editable_layers.contains(&lid) };
+
         let Some(page) = self.pages.get_mut(page_index) else {
             return false;
         };
@@ -626,7 +864,9 @@ impl Document {
 
         while i < page.strokes.len() {
             let b = sess.stroke_bboxes[i];
-            if !(b[0] < ex1 && b[2] > ex0 && b[1] < ey1 && b[3] > ey0) {
+            if !is_editable(page.strokes[i].layer_id)
+                || !(b[0] < ex1 && b[2] > ex0 && b[1] < ey1 && b[3] > ey0)
+            {
                 i += 1;
                 continue;
             }
@@ -720,7 +960,9 @@ impl Document {
             }
 
             for (stroke, b) in s_iter.zip(b_iter) {
-                if !(b[0] < ex1 && b[2] > ex0 && b[1] < ey1 && b[3] > ey0) {
+                if !is_editable(stroke.layer_id)
+                    || !(b[0] < ex1 && b[2] > ex0 && b[1] < ey1 && b[3] > ey0)
+                {
                     new_strokes.push(stroke);
                     new_bboxes.push(b);
                     continue;
@@ -763,7 +1005,9 @@ impl Document {
         let mut si = 0;
         while si < page.shapes.len() {
             let sb = sess.shape_bboxes[si];
-            if !(sb[0] < ex1 && sb[2] > ex0 && sb[1] < ey1 && sb[3] > ey0) {
+            if !is_editable(page.shapes[si].layer_id)
+                || !(sb[0] < ex1 && sb[2] > ex0 && sb[1] < ey1 && sb[3] > ey0)
+            {
                 si += 1;
                 continue;
             }
@@ -812,6 +1056,9 @@ impl Document {
         let mut max_stroke_pad = 4.0_f32;
 
         for stroke in &page.strokes {
+            if !self.is_layer_editable(stroke.layer_id) {
+                continue;
+            }
             if let Some(fragments) = stroke.erase_circle(center, radius, &mut id_gen) {
                 max_stroke_pad = max_stroke_pad.max(stroke.base_width * 1.5 + 4.0);
                 removed_strokes.push(stroke.clone());
@@ -822,7 +1069,7 @@ impl Document {
         let removed_shapes: Vec<Shape> = page
             .shapes
             .iter()
-            .filter(|sh| sh.intersects_circle(center, radius))
+            .filter(|sh| self.is_layer_editable(sh.layer_id) && sh.intersects_circle(center, radius))
             .cloned()
             .collect();
 
@@ -1016,13 +1263,13 @@ impl Document {
         let stroke_ids = page
             .strokes
             .iter()
-            .filter(|s| s.containment_in(&sel) >= THRESHOLD)
+            .filter(|s| self.is_layer_editable(s.layer_id) && s.containment_in(&sel) >= THRESHOLD)
             .map(|s| s.id)
             .collect();
         let shape_ids = page
             .shapes
             .iter()
-            .filter(|s| s.containment_in(&sel) >= THRESHOLD)
+            .filter(|s| self.is_layer_editable(s.layer_id) && s.containment_in(&sel) >= THRESHOLD)
             .map(|s| s.id.clone())
             .collect();
         (stroke_ids, shape_ids)
@@ -1048,20 +1295,24 @@ impl Document {
         let stroke_ids = page
             .strokes
             .iter()
-            .filter(|s| s.containment_in_polygon(poly) >= STROKE_THRESHOLD)
+            .filter(|s| {
+                self.is_layer_editable(s.layer_id)
+                    && s.containment_in_polygon(poly) >= STROKE_THRESHOLD
+            })
             .map(|s| s.id)
             .collect();
         let shape_ids = page
             .shapes
             .iter()
-            .filter(|sh| sh.matches_lasso(poly))
+            .filter(|sh| self.is_layer_editable(sh.layer_id) && sh.matches_lasso(poly))
             .map(|sh| sh.id.clone())
             .collect();
         let field_ids = page
             .active_fields()
             .into_iter()
             .filter(|f| {
-                f.rect.intersects(&poly_bb)
+                self.is_layer_editable(f.layer_id)
+                    && f.rect.intersects(&poly_bb)
                     && (point_in_polygon(f.rect.center(), poly)
                         || f.rect.containment_in(&poly_bb) >= 0.90)
             })
@@ -1071,7 +1322,9 @@ impl Document {
             .placed_images
             .iter()
             .filter(|im| {
-                im.rect.intersects(&poly_bb) && point_in_polygon(im.rect.center(), poly)
+                self.is_layer_editable(im.layer_id)
+                    && im.rect.intersects(&poly_bb)
+                    && point_in_polygon(im.rect.center(), poly)
             })
             .map(|im| im.id.clone())
             .collect();
@@ -1092,6 +1345,9 @@ impl Document {
         // Check actual proximity between scratch points and existing strokes/shapes
         let mut hit_strokes: Vec<Stroke> = Vec::new();
         for s in &page.strokes {
+            if !self.is_layer_editable(s.layer_id) {
+                continue;
+            }
             if let Some(sb) = s.bounding_box() {
                 if !sb.intersects(&pad_bb) {
                     continue;
@@ -1113,6 +1369,9 @@ impl Document {
 
         let mut hit_shapes: Vec<Shape> = Vec::new();
         for sh in &page.shapes {
+            if !self.is_layer_editable(sh.layer_id) {
+                continue;
+            }
             if !sh.bounding_box().intersects(&pad_bb) {
                 continue;
             }
@@ -1434,6 +1693,44 @@ impl Document {
                             p.sync_dynamic_note_layout();
                         }
                     }
+                }
+            }
+            UndoAction::SetPageMarginsAndCrop {
+                page_index,
+                new_margins,
+                new_crop,
+                new_guide,
+                ..
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    p.margins = *new_margins;
+                    p.crop = *new_crop;
+                    p.margin_guide = *new_guide;
+                    if p.is_dynamic_note {
+                        p.sync_dynamic_note_layout();
+                    }
+                }
+            }
+            UndoAction::AddLayer { layer, .. } => {
+                if !self.layers.iter().any(|l| l.id == layer.id) {
+                    self.layers.push(layer.clone());
+                }
+                self.active_layer_id = layer.id;
+            }
+            UndoAction::DeleteLayer { layer, .. } => {
+                let lid = layer.id;
+                self.layers.retain(|l| l.id != lid);
+                for p in &mut self.pages {
+                    p.strokes.retain(|s| s.layer_id != lid);
+                    p.shapes.retain(|sh| sh.layer_id != lid);
+                    p.fields.retain(|f| f.layer_id != lid);
+                    p.placed_images.retain(|im| im.layer_id != lid);
+                }
+                self.ensure_default_layer();
+            }
+            UndoAction::UpdateLayer { new_layer, .. } => {
+                if let Some(slot) = self.layers.iter_mut().find(|l| l.id == new_layer.id) {
+                    *slot = new_layer.clone();
                 }
             }
             UndoAction::InsertBlankPage { page_index, page } => {
@@ -1814,6 +2111,72 @@ impl Document {
                             p.sync_dynamic_note_layout();
                         }
                     }
+                }
+            }
+            UndoAction::SetPageMarginsAndCrop {
+                page_index,
+                old_margins,
+                old_crop,
+                old_guide,
+                ..
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    p.margins = *old_margins;
+                    p.crop = *old_crop;
+                    p.margin_guide = *old_guide;
+                    if p.is_dynamic_note {
+                        p.sync_dynamic_note_layout();
+                    }
+                }
+            }
+            UndoAction::AddLayer {
+                layer,
+                prev_active_id,
+            } => {
+                self.layers.retain(|l| l.id != layer.id);
+                self.active_layer_id = *prev_active_id;
+                self.ensure_default_layer();
+            }
+            UndoAction::DeleteLayer {
+                index,
+                layer,
+                prev_active_id,
+                removed_strokes,
+                removed_shapes,
+                removed_fields,
+                removed_images,
+            } => {
+                let idx = (*index).min(self.layers.len());
+                if !self.layers.iter().any(|l| l.id == layer.id) {
+                    self.layers.insert(idx, layer.clone());
+                }
+                for (pidx, s) in removed_strokes {
+                    if let Some(p) = self.pages.get_mut(*pidx) {
+                        p.strokes.push(s.clone());
+                    }
+                }
+                for (pidx, sh) in removed_shapes {
+                    if let Some(p) = self.pages.get_mut(*pidx) {
+                        p.shapes.push(sh.clone());
+                    }
+                }
+                for (pidx, f) in removed_fields {
+                    if let Some(p) = self.pages.get_mut(*pidx) {
+                        p.fields.push(f.clone());
+                        p.fields.sort_by(cmp_reading_order);
+                    }
+                }
+                for (pidx, im) in removed_images {
+                    if let Some(p) = self.pages.get_mut(*pidx) {
+                        p.placed_images.push(im.clone());
+                    }
+                }
+                self.active_layer_id = *prev_active_id;
+                self.ensure_default_layer();
+            }
+            UndoAction::UpdateLayer { old_layer, .. } => {
+                if let Some(slot) = self.layers.iter_mut().find(|l| l.id == old_layer.id) {
+                    *slot = old_layer.clone();
                 }
             }
             UndoAction::InsertBlankPage { page_index, .. } => {

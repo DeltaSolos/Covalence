@@ -95,10 +95,34 @@
       "id": "16_extended_cas_solve_matrix_units",
       "passed": true,
       "screenshot": "16_extended_cas_solve_matrix_units.png"
+    },
+    {
+      "detail": "hits=6, pop∩lr=0.0, pop∩ri=0.0, pop∩st=0.0, leaked_red=0",
+      "id": "17_margin_crop_restore_expand_popover",
+      "passed": true,
+      "screenshot": "17_margin_crop_restore_expand_popover.png"
+    },
+    {
+      "detail": "side_by_side=true, th∩lr=0.0, th∩ri=0.0, th∩st=0.0",
+      "id": "18_smart_spread_and_pages_hover_thumb",
+      "passed": true,
+      "screenshot": "18_smart_spread_and_pages_hover_thumb.png"
+    },
+    {
+      "detail": "launcher_hits=6, launcher_overlap=0.0",
+      "id": "19_welcome_launcher_and_stem_grids",
+      "passed": true,
+      "screenshot": "19_welcome_launcher_and_stem_grids.png"
+    },
+    {
+      "detail": "hits=19, lp∩lr=0.0, lp∩ri=0.0, lp∩st=0.0, leaked_green=0",
+      "id": "20_layers_panel_selective_visibility",
+      "passed": true,
+      "screenshot": "20_layers_panel_selective_visibility.png"
     }
   ],
-  "elapsed_ms": 1019,
+  "elapsed_ms": 861,
   "failures": 0,
   "screenshots_dir": ".agents/visual_qa/screenshots",
-  "total_checks": 16
+  "total_checks": 20
 }

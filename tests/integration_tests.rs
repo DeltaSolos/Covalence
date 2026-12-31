@@ -182,6 +182,7 @@ fn sidecar_binary_delta_packing_and_zstd_roundtrip() {
         color: [28, 92, 212, 255],
         base_width: 2.5,
         points: pts,
+        layer_id: 0,
     });
     doc.pages[0].margins = MarginExpansion {
         top: 10.0,
@@ -287,6 +288,7 @@ fn shareable_pdf_export_resizes_pages_embeds_invisible_ocr_and_excludes_proposal
         stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
+        layer_id: 0,
     });
     doc.add_proposed_shape(Shape {
         id: "sh_prop".into(),
@@ -302,6 +304,7 @@ fn shareable_pdf_export_resizes_pages_embeds_invisible_ocr_and_excludes_proposal
         stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: true,
         rationale: None,
+        layer_id: 0,
     })
     .unwrap();
 
@@ -327,6 +330,7 @@ fn shareable_pdf_export_resizes_pages_embeds_invisible_ocr_and_excludes_proposal
             StrokePoint::new(50.0, 62.0, 1.0, 0.0, 0.0),
             StrokePoint::new(240.0, 62.0, 1.0, 0.0, 0.0),
         ],
+        layer_id: 0,
     });
     doc.pages[0].strokes.push(Stroke {
         id: 2,
@@ -339,6 +343,7 @@ fn shareable_pdf_export_resizes_pages_embeds_invisible_ocr_and_excludes_proposal
             StrokePoint::new(620.0, 280.0, 0.4, 0.0, 0.0),
             StrokePoint::new(720.0, 340.0, 0.9, 0.0, 0.0),
         ],
+        layer_id: 0,
     });
 
     // Insert a blank page with custom dimensions
@@ -473,6 +478,7 @@ fn partial_segment_eraser_selection_threshold_and_wacom_pad_keys() {
         stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
+        layer_id: 0,
     });
     let (_, sh80) = doc.select_objects_in_rect(0, Rect::new(100.0, 300.0, 80.0, 100.0));
     assert!(sh80.is_empty(), "80% containment must NOT select shape");
@@ -970,6 +976,7 @@ fn ctrl_z_undo_full_shape_eraser_noisy_triangle_and_command_ux() {
         points: (0..20)
             .map(|i| StrokePoint::new(100.0 + i as f32 * 10.0, 400.0, 0.7, 0.0, 0.0))
             .collect(),
+        layer_id: 0,
     });
 
     // 2. Eraser passing over ONE edge of the triangle MUST erase the ENTIRE shape!
@@ -1129,6 +1136,7 @@ fn normal_mode_text_select_copy_ctrl_backspace_ime_chinese_and_batched_eraser() 
         points: (0..40)
             .map(|i| StrokePoint::new(80.0 + i as f32 * 8.0, 320.0, 0.7, 0.0, 0.0))
             .collect(),
+        layer_id: 0,
     });
     let orig_count = doc.pages[0].strokes.len();
     doc.begin_erase_session(0);
@@ -1265,6 +1273,7 @@ fn ctrl_pen_recognizes_shapes_and_60fps_canvas_fast_path() {
         color: [28, 92, 212, 255],
         base_width: 2.5,
         points: vec![StrokePoint::new(100.0, 100.0, 0.7, 0.0, 0.0)],
+        layer_id: 0,
     };
 
     // Prime static base layer cache (frame 0) + measure 60 interactive pen+cursor frames at 1920x1080!
@@ -1468,6 +1477,7 @@ fn ctrl_pen_recognizes_shapes_and_60fps_canvas_fast_path() {
             points: (0..50)
                 .map(|k| StrokePoint::new(80.0 + k as f32 * 8.0, 140.0 + s as f32 * 14.0, 0.7, 0.0, 0.0))
                 .collect(),
+            layer_id: 0,
         });
     }
     doc.bump_revision();
@@ -1972,6 +1982,7 @@ fn render_visual_inspection_screenshots() {
         stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
+        layer_id: 0,
     });
     doc.pages[0].shapes.push(Shape {
         id: "circ1".into(),
@@ -1986,6 +1997,7 @@ fn render_visual_inspection_screenshots() {
         stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
+        layer_id: 0,
     });
     doc.pages[0].strokes.push(Stroke {
         id: 1,
@@ -1999,6 +2011,7 @@ fn render_visual_inspection_screenshots() {
             StrokePoint::new(470.0, 420.0, 0.9, 0.0, 0.0),
             StrokePoint::new(520.0, 385.0, 0.6, 0.0, 0.0),
         ],
+        layer_id: 0,
     });
     doc.bump_revision();
     let pal_hits = covalence::render::palette_hit_rects(w, h);
@@ -2981,6 +2994,7 @@ fn request4_all_features_and_ux_fixes() {
             StrokePoint::new(140.0, 420.0, 0.8, 0.0, 0.0),
             StrokePoint::new(180.0, 395.0, 0.7, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
     let custom_tpl = covalence::app::stamps::StampTemplate::from_selection(
         "My Signature",
@@ -3228,6 +3242,7 @@ fn request5_photoshop_ui_find_stamps_offline_ink_and_split() {
             .iter()
             .map(|&(x, y)| StrokePoint::new(x, y, 0.8, 0.0, 0.0))
             .collect(),
+        layer_id: 0,
     };
     let text_strokes = vec![
         // Handwritten 'A'
@@ -3492,6 +3507,7 @@ fn request5_photoshop_ui_find_stamps_offline_ink_and_split() {
         png_bytes: snip_png,
         width_px: 160,
         height_px: 80,
+        layer_id: 0,
     });
     doc.bump_revision();
     assert!((doc.pages[0].total_width() - (doc.pages[0].base_width + 200.0)).abs() < 1.0);
@@ -4391,6 +4407,7 @@ fn request7_hints_full_colors_math_ocr_vsplit_fuzzy_spacing_visual_nav_ink_inver
             StrokePoint::new(220.0, 240.0, 0.8, 0.0, 0.0),
             StrokePoint::new(310.0, 290.0, 0.8, 0.0, 0.0),
         ],
+        layer_id: 0,
     });
     doc.pages[0].strokes.push(Stroke {
         id: 502,
@@ -4403,6 +4420,7 @@ fn request7_hints_full_colors_math_ocr_vsplit_fuzzy_spacing_visual_nav_ink_inver
             StrokePoint::new(100.0, 310.0, 0.8, 0.0, 0.0),
             StrokePoint::new(260.0, 330.0, 0.8, 0.0, 0.0),
         ],
+        layer_id: 0,
     });
     doc.pages[0].shapes.push(Shape {
         id: "sh_inv_1".into(),
@@ -4418,6 +4436,7 @@ fn request7_hints_full_colors_math_ocr_vsplit_fuzzy_spacing_visual_nav_ink_inver
         stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
+        layer_id: 0,
     });
     doc.bump_revision();
 
@@ -4632,6 +4651,7 @@ fn request8_inverted_inspector_colors_native_fonts_rich_selection_and_wysiwyg_ex
             StrokePoint::new(630.0, 440.0, 0.9, 0.0, 0.0),
             StrokePoint::new(790.0, 440.0, 0.9, 0.0, 0.0),
         ],
+        layer_id: 0,
     });
     doc.bump_revision();
 
@@ -5118,6 +5138,7 @@ fn request9_system_transparent_bars_no_holes_f_textbox_ctrl_d_and_50_colors() {
             StrokePoint::new(p_mid.x, p_mid.y, 0.8, 0.0, 0.0),
             StrokePoint::new(p_right.x, p_right.y, 0.8, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
 
     // Active stroke live frame
@@ -5241,6 +5262,7 @@ fn request9_system_transparent_bars_no_holes_f_textbox_ctrl_d_and_50_colors() {
             StrokePoint::new(320.0, 320.0, 0.7, 0.0, 0.0),
             StrokePoint::new(360.0, 350.0, 0.7, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
     let sel_sid = sel_stroke.id;
     doc.execute(UndoAction::AddStroke {
@@ -5858,6 +5880,7 @@ fn request11_textbox_vim_grammar_margins_snip_gap_revert_tabs_bg_save() {
             StrokePoint::new(100.0, 200.0, 0.5, 0.0, 0.0),
             StrokePoint::new(150.0, 200.0, 0.5, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
     let mut conv_field = FillableField::new(
         0,
@@ -6437,6 +6460,7 @@ fn request13_collision_direct_calc_excalifont_post_page_gtk_and_export_inversion
         style: covalence::model::StrokeStyle::Solid,
         color: [24, 24, 28, 255],
         base_width: 2.0,
+        layer_id: 0,
         points: pts
             .iter()
             .map(|&(x, y)| StrokePoint {
@@ -6523,6 +6547,7 @@ fn request13_collision_direct_calc_excalifont_post_page_gtk_and_export_inversion
             StrokePoint { x: 60.0, y: 80.0, pressure: 0.7, tilt_x: 0.0, tilt_y: 0.0 },
             StrokePoint { x: 240.0, y: 80.0, pressure: 0.7, tilt_x: 0.0, tilt_y: 0.0 },
         ],
+        layer_id: 0,
     });
     let out_pdf = tmp.path().join("exported.pdf");
     covalence::storage::export_shareable_pdf_full(
@@ -6671,6 +6696,7 @@ fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
             StrokePoint::new(120.0, 120.0, 0.6, 0.0, 0.0),
             StrokePoint::new(170.0, 130.0, 0.6, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
     let s_out = Stroke {
         id: doc.alloc_id(),
@@ -6683,6 +6709,7 @@ fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
             StrokePoint::new(400.0, 400.0, 0.6, 0.0, 0.0),
             StrokePoint::new(450.0, 420.0, 0.6, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
     let sh_in = Shape {
         id: "sh_lasso_in".into(),
@@ -6698,6 +6725,7 @@ fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
         stroke_style: StrokeStyle::Solid,
         proposed: false,
         rationale: None,
+        layer_id: 0,
     };
     let mut f_in = FillableField::new(
         0,
@@ -6717,6 +6745,7 @@ fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
         width_px: 10,
         height_px: 10,
         png_bytes: Vec::new(),
+        layer_id: 0,
     });
     doc.bump_revision();
 
@@ -6955,6 +6984,7 @@ fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
                     StrokePoint::new(60.0, y, 0.7, 0.0, 0.0),
                     StrokePoint::new(220.0, y + 6.0, 0.85, 0.0, 0.0),
                 ],
+                layer_id: 0,
             },
         });
     }
@@ -7225,6 +7255,7 @@ fn phase2_unified_plot_and_extended_cas() {
                 StrokePoint::new(130.0, 135.0, 0.65, 0.0, 0.0),
                 StrokePoint::new(180.0, 118.0, 0.65, 0.0, 0.0),
             ],
+            layer_id: 0,
         },
         Stroke {
             id: doc.alloc_id(),
@@ -7237,6 +7268,7 @@ fn phase2_unified_plot_and_extended_cas() {
                 StrokePoint::new(190.0, 128.0, 0.65, 0.0, 0.0),
                 StrokePoint::new(240.0, 128.0, 0.65, 0.0, 0.0),
             ],
+            layer_id: 0,
         },
     ];
     doc.pages[0].strokes = hw_strokes.clone();
@@ -7510,4 +7542,880 @@ fn phase2_unified_plot_and_extended_cas() {
     assert!(evaluate_math_expression("5 m + 3 s").is_err());
 
     let _ = AppMode::Insert;
+}
+
+#[test]
+fn phase3_manual_margin_crop_restore_expand_sidecar_and_export() {
+    use covalence::app::{AppConfig, AppController, MarginEdge};
+    use covalence::model::{MarginExpansion, PageCrop, PageGuide, Point};
+    use covalence::render::{
+        Canvas, CropChoiceHit, RenderExtras, RenderMode, RenderState, Theme, TinySkiaCanvas,
+    };
+    use covalence::storage::{
+        export_shareable_pdf_full, load_sidecar, save_sidecar, ExportOptions,
+    };
+    use covalence::wayland::open_document;
+
+    let tmp = TempDir::new().unwrap();
+    let pdf_path = copy_worksheet(&tmp);
+    let cfg = AppConfig::default();
+    let (mut doc, _eng) = open_document(&pdf_path, &cfg).unwrap();
+    let mut ctrl = AppController::new(&cfg);
+    ctrl.zoom = 1.0;
+
+    // 1. Outward drag on UNCROPPED right edge expands immediately with ZERO choice popup
+    assert!(ctrl.begin_margin_drag_screen(
+        &mut doc,
+        &cfg,
+        0,
+        MarginEdge::Right,
+        Point::new(700.0, 300.0),
+    ));
+    assert!(ctrl.update_margin_drag_screen(&mut doc, Point::new(800.0, 300.0)));
+    ctrl.handle_pointer_up(&mut doc);
+    assert!(
+        ctrl.pending_crop_choice.is_none(),
+        "uncropped outward drag must expand immediately without popup"
+    );
+    assert!(
+        doc.pages[0].margins.right > 60.0 && doc.pages[0].crop.is_zero(),
+        "expected margin expansion with zero crop, got {:?} {:?}",
+        doc.pages[0].margins,
+        doc.pages[0].crop
+    );
+
+    // 2. Dragging inward shrinks margins.right to 0 FIRST, then increases crop.right!
+    assert!(ctrl.begin_margin_drag_screen(
+        &mut doc,
+        &cfg,
+        0,
+        MarginEdge::Right,
+        Point::new(800.0, 300.0),
+    ));
+    // Drag left by 320px (> expanded margin) -> margin hits 0, crop increases smoothly
+    assert!(ctrl.update_margin_drag_screen(&mut doc, Point::new(480.0, 300.0)));
+    ctrl.handle_pointer_up(&mut doc);
+    assert_eq!(doc.pages[0].margins.right, 0.0);
+    assert!(
+        doc.pages[0].crop.right > 100.0,
+        "inward drag past 0 margin must increase crop.right, got {}",
+        doc.pages[0].crop.right
+    );
+    assert!(doc.pages[0].visible_pdf_width() >= PageCrop::MIN_VISIBLE_PT);
+
+    // Verify extreme inward crop clamps cleanly at >= 72pt min visible PDF width/height
+    let mut extreme = PageCrop {
+        top: 2000.0,
+        right: 2000.0,
+        bottom: 2000.0,
+        left: 2000.0,
+    };
+    extreme.clamp_for_base(doc.pages[0].base_width, doc.pages[0].base_height);
+    let mut probe = doc.pages[0].clone();
+    probe.crop = extreme;
+    assert!(probe.visible_pdf_width() >= PageCrop::MIN_VISIBLE_PT - 0.1);
+    assert!(probe.visible_pdf_height() >= PageCrop::MIN_VISIBLE_PT - 0.1);
+
+    // 3. Outward drag on ALREADY-CROPPED right edge opens Restore-vs-Expand choice popover on release!
+    let cropped_before = doc.pages[0].crop.right;
+    assert!(ctrl.begin_margin_drag_screen(
+        &mut doc,
+        &cfg,
+        0,
+        MarginEdge::Right,
+        Point::new(500.0, 300.0),
+    ));
+    assert!(ctrl.update_margin_drag_screen(&mut doc, Point::new(620.0, 300.0)));
+    assert!(ctrl.pending_crop_outward_preview().is_some());
+    ctrl.handle_pointer_up(&mut doc);
+    assert!(
+        ctrl.pending_crop_choice.is_some(),
+        "outward drag on cropped edge must open Restore-vs-Expand popover"
+    );
+
+    // Choose `ExpandGuide(PageGuide::Graph)`: keeps crop intact and expands right margin with Graph guide
+    assert!(ctrl.apply_crop_choice(&mut doc, CropChoiceHit::ExpandGuide(PageGuide::Graph)));
+    assert!(ctrl.pending_crop_choice.is_none());
+    assert!((doc.pages[0].crop.right - cropped_before).abs() < 0.1);
+    assert!(doc.pages[0].margins.right > 50.0);
+    assert_eq!(doc.pages[0].margin_guide, PageGuide::Graph);
+
+    // 1-step undo reverses ExpandGuide cleanly!
+    assert!(doc.undo());
+    assert_eq!(doc.pages[0].margins.right, 0.0);
+    assert!((doc.pages[0].crop.right - cropped_before).abs() < 0.1);
+
+    // Outward drag again and choose `RestorePdf`: reduces crop.right cleanly (1-step undoable!)
+    assert!(ctrl.begin_margin_drag_screen(
+        &mut doc,
+        &cfg,
+        0,
+        MarginEdge::Right,
+        Point::new(500.0, 300.0),
+    ));
+    assert!(ctrl.update_margin_drag_screen(&mut doc, Point::new(580.0, 300.0)));
+    ctrl.handle_pointer_up(&mut doc);
+    assert!(ctrl.apply_crop_choice(&mut doc, CropChoiceHit::RestorePdf));
+    assert!(doc.pages[0].crop.right < cropped_before - 30.0);
+    assert_eq!(doc.pages[0].margins.right, 0.0);
+    assert!(doc.undo());
+    assert!((doc.pages[0].crop.right - cropped_before).abs() < 0.1);
+
+    // 4. Live canvas strictly clips underlying PDF pixels (red stripe in cropped zone must NOT bleed!)
+    doc.pages[0].margins = MarginExpansion {
+        top: 0.0,
+        right: 90.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
+    doc.bump_revision();
+    let tw = 595u32;
+    let th = 842u32;
+    let mut tile_rgba = vec![255u8; (tw * th * 4) as usize];
+    for y in 0..th {
+        for x in 460..tw {
+            let off = ((y * tw + x) * 4) as usize;
+            tile_rgba[off] = 240;
+            tile_rgba[off + 1] = 20;
+            tile_rgba[off + 2] = 20;
+            tile_rgba[off + 3] = 255;
+        }
+    }
+    let tiles = [(0usize, tile_rgba.as_slice(), tw, th)];
+    let theme = Theme::dark_default();
+    let mut canvas = TinySkiaCanvas::new();
+    let mut buf = vec![0u8; (900 * 700 * 4) as usize];
+    let st = RenderState {
+        doc: &doc,
+        page_index: 0,
+        hover_page_index: 0,
+        zoom: 0.85,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        scale_factor: 1.0,
+        page_tiles: &tiles,
+        mode: RenderMode::Normal,
+        focused_field: None,
+        insert_cursor_char: 0,
+        insert_selection: None,
+        pen_tool: covalence::render::PenToolKind::Cursor,
+        pen_color: [0, 0, 0, 255],
+        pen_width: 2.0,
+        highlighter_color: [255, 240, 0, 100],
+        highlighter_width: 14.0,
+        eraser_radius: 12.0,
+        pressure_gamma: 0.85,
+        active_stroke: None,
+        draft_shape: None,
+        selection_rect: None,
+        selected_strokes: &[],
+        selected_shapes: &[],
+        hover_pos: None,
+        hover_screen_pos: None,
+        min_font_size_pt: 7.0,
+        hint_labels: &[],
+        search_matches: &[],
+        text_selection_page: None,
+        text_selection_rects: &[],
+        ime_preedit: None,
+        pan_grab_active: false,
+        palette_colors: &cfg.pen_colors,
+        active_color_idx: 0,
+        toolbar_folded: true,
+        toolbar_cols: 3,
+        toolbar_color_rows: 4,
+        toolbar_y_offset: 0.0,
+        color_picker_open: false,
+        picker_hsv: (0.0, 0.0, 0.0),
+        active_margin_drag: None,
+        quick_actions_anchor: None,
+        quick_actions: &[],
+        command_line: None,
+        command_suggestions: &[],
+        command_suggest_selected: 0,
+        command_autofill: None,
+        status_toast: None,
+        scan_status: "",
+        copen_open: false,
+        copen_selected: 0,
+        settings_open: false,
+        settings_selected: 0,
+        settings_rows: &[],
+        help_open: false,
+        help_scroll: 0,
+        help_lines: &[],
+        pinned_popover_field: None,
+        force_default_font: false,
+        theme: &theme,
+        extras: RenderExtras {
+            use_docked_chrome: true,
+            show_left_rail: false,
+            show_right_bar: false,
+            ..RenderExtras::default()
+        },
+    };
+    canvas.render_frame(&mut buf, 900, 700, &st);
+    let leaked_red = buf
+        .chunks_exact(4)
+        .filter(|px| px[2] > 210 && px[1] < 50 && px[0] < 50)
+        .count();
+    assert_eq!(leaked_red, 0, "cropped-away red band must NEVER bleed onto canvas!");
+
+    // 5. Sidecar v5 round-trip preserves PageCrop cleanly
+    save_sidecar(&doc, true).unwrap();
+    let loaded = load_sidecar(&doc.sidecar_path).unwrap();
+    assert!((loaded.pages[0].crop.right - doc.pages[0].crop.right).abs() < 0.01);
+    assert!((loaded.pages[0].margins.right - 90.0).abs() < 0.01);
+
+    // 6. Export bakes exact cropped MediaBox/CropBox + `W n` clip stream cleanly
+    let out_pdf = tmp.path().join("cropped_out.pdf");
+    export_shareable_pdf_full(&mut doc, &out_pdf, &ExportOptions::default(), None).unwrap();
+    let exported_eng = PdfiumEngine::open(&out_pdf).unwrap();
+    let (ew, eh) = exported_eng.page_size(0).unwrap();
+    assert!(
+        (ew - doc.pages[0].total_width()).abs() < 1.5,
+        "exported width {ew} != expected {}",
+        doc.pages[0].total_width()
+    );
+    assert!(
+        (eh - doc.pages[0].total_height()).abs() < 1.5,
+        "exported height {eh} != expected {}",
+        doc.pages[0].total_height()
+    );
+    let lo = lopdf::Document::load(&out_pdf).unwrap();
+    let p0_id = *lo.get_pages().get(&1).unwrap();
+    let stream_bytes = lo.get_page_content(p0_id).unwrap();
+    let stream_str = String::from_utf8_lossy(&stream_bytes);
+    assert!(
+        stream_str.contains("re W n"),
+        "cropped PDF export must emit strict `re W n` clipping path"
+    );
+}
+
+#[test]
+fn phase3_smart_spread_layout_settings_and_hover_thumbnail() {
+    use covalence::app::{AppCommand, AppConfig, AppController};
+    use covalence::model::{Document, PageGuide, PageState, Point, Rect};
+    use covalence::render::{
+        compute_smart_spread_layout, page_hover_thumbnail_rect, Canvas, RenderExtras, RenderMode,
+        RenderState, Theme, TinySkiaCanvas, ViewportTransform, STATUSLINE_HEIGHT,
+    };
+
+    // 1. AppConfig::smart_spread defaults to false and round-trips via TOML
+    let mut cfg = AppConfig::default();
+    assert!(!cfg.smart_spread);
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    cfg.smart_spread = true;
+    cfg.save_to(&cfg_path).unwrap();
+    let reloaded = AppConfig::load_from(&cfg_path).unwrap();
+    assert!(reloaded.smart_spread);
+
+    // 2. `:spread` command triggers `AppCommand::ToggleSmartSpread`
+    let mut doc = Document::new(
+        tmp.path().join("spread.pdf"),
+        tmp.path().join("orig.pdf"),
+        tmp.path().join("sidecar.covalence"),
+        vec![
+            PageState::new_blank(595.0, 842.0, PageGuide::Blank), // 0: Normal A4
+            PageState::new_blank(595.0, 842.0, PageGuide::Ruled), // 1: Normal A4 (side-by-side with 0!)
+            PageState::new_blank(595.0, 260.0, PageGuide::DotGrid), // 2: Compact note A
+            PageState::new_blank(595.0, 260.0, PageGuide::DotGrid), // 3: Compact note B (stacked below 2!)
+            PageState::new_blank(595.0, 842.0, PageGuide::Graph), // 4: Normal A4 (beside stacked 2+3!)
+            PageState::new_blank(900.0, 520.0, PageGuide::Isometric), // 5: Wide landscape (own centered row!)
+        ],
+        [0u8; 32],
+    );
+    let mut ctrl = AppController::new(&cfg);
+    let cmd = ctrl.execute_command_line_with_config(&mut doc, &mut cfg, "spread");
+    assert!(matches!(cmd, AppCommand::ToggleSmartSpread));
+
+    // 3. Smart spread 2D layout invariants
+    let layout = compute_smart_spread_layout(&doc);
+    assert_eq!(layout.len(), 6);
+    // Pages 0 & 1 sit side-by-side on the same row
+    assert!((layout[0].y - layout[1].y).abs() < 1.0);
+    assert!(layout[1].x > layout[0].x + layout[0].w);
+    // Compact pages 2 & 3 stack vertically in left half-column beside normal page 4
+    assert!((layout[2].x - layout[3].x).abs() < 1.0);
+    assert!(layout[3].y > layout[2].y + layout[2].h);
+    assert!(layout[4].x > layout[2].x + layout[2].w);
+    // Wide landscape page 5 gets its own centered row
+    assert!((layout[5].x + layout[5].w * 0.5).abs() < 1.0);
+    assert!(layout[5].y > layout[4].y + layout[4].h);
+
+    // 4. ViewportTransform helpers work identically in single-column (false) & smart_spread (true)
+    let vp_single = ViewportTransform::new(1280, 800, 0.5, 0.0, 0.0).with_smart_spread(false);
+    let vp_spread = ViewportTransform::new(1280, 800, 0.5, 0.0, 0.0).with_smart_spread(true);
+    assert!(
+        ViewportTransform::total_doc_height_pt_for(&doc, true)
+            < ViewportTransform::total_doc_height_pt_for(&doc, false),
+        "smart spread must pack multi-page documents much more compactly vertically"
+    );
+    let p1_center_scr = vp_spread.page_to_screen_in_doc(&doc, 1, Point::new(297.5, 421.0));
+    let (hit_idx, hit_pt) = vp_spread
+        .screen_to_page_hit(&doc, p1_center_scr)
+        .expect("hit page 1");
+    assert_eq!(hit_idx, 1, "smart spread hit-test must resolve page 1 accurately");
+    assert!((hit_pt.x - 297.5).abs() < 1.5 && (hit_pt.y - 421.0).abs() < 1.5);
+    assert!(vp_spread.visible_pages(&doc).contains(&0));
+    assert!(vp_spread.visible_pages(&doc).contains(&1));
+    let _ = vp_single.closest_page_to_center(&doc);
+
+    // 5. Right Inspector PAGES hover thumbnail card placement + rendering (zero overlap)
+    let row_r = Rect::new(1040.0, 520.0, 220.0, 22.0);
+    let thumb_r = page_hover_thumbnail_rect(
+        &doc,
+        1,
+        row_r,
+        1280.0,
+        800.0,
+        false,
+        true,
+        false,
+        248.0,
+        false,
+        (280.0, 480.0),
+    )
+    .expect("hover thumbnail rect");
+    assert!(thumb_r.right() <= 1280.0 - 248.0 + 1.0, "thumb must sit left of Right Inspector");
+    assert!(thumb_r.bottom() <= 800.0 - STATUSLINE_HEIGHT + 1.0, "thumb must clear statusline");
+
+    let theme = Theme::dark_default();
+    let mut canvas = TinySkiaCanvas::new();
+    let mut buf_no = vec![0u8; (1280 * 800 * 4) as usize];
+    let mut buf_th = vec![0u8; (1280 * 800 * 4) as usize];
+    let mut st = RenderState {
+        doc: &doc,
+        page_index: 0,
+        hover_page_index: 0,
+        zoom: 0.45,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        scale_factor: 1.0,
+        page_tiles: &[],
+        mode: RenderMode::Normal,
+        focused_field: None,
+        insert_cursor_char: 0,
+        insert_selection: None,
+        pen_tool: covalence::render::PenToolKind::Cursor,
+        pen_color: [0, 0, 0, 255],
+        pen_width: 2.0,
+        highlighter_color: [255, 240, 0, 100],
+        highlighter_width: 14.0,
+        eraser_radius: 12.0,
+        pressure_gamma: 0.85,
+        active_stroke: None,
+        draft_shape: None,
+        selection_rect: None,
+        selected_strokes: &[],
+        selected_shapes: &[],
+        hover_pos: None,
+        hover_screen_pos: None,
+        min_font_size_pt: 7.0,
+        hint_labels: &[],
+        search_matches: &[],
+        text_selection_page: None,
+        text_selection_rects: &[],
+        ime_preedit: None,
+        pan_grab_active: false,
+        palette_colors: &cfg.pen_colors,
+        active_color_idx: 0,
+        toolbar_folded: false,
+        toolbar_cols: 3,
+        toolbar_color_rows: 4,
+        toolbar_y_offset: 0.0,
+        color_picker_open: false,
+        picker_hsv: (0.0, 0.0, 0.0),
+        active_margin_drag: None,
+        quick_actions_anchor: None,
+        quick_actions: &[],
+        command_line: None,
+        command_suggestions: &[],
+        command_suggest_selected: 0,
+        command_autofill: None,
+        status_toast: None,
+        scan_status: "",
+        copen_open: false,
+        copen_selected: 0,
+        settings_open: false,
+        settings_selected: 0,
+        settings_rows: &[],
+        help_open: false,
+        help_scroll: 0,
+        help_lines: &[],
+        pinned_popover_field: None,
+        force_default_font: false,
+        theme: &theme,
+        extras: RenderExtras {
+            use_docked_chrome: true,
+            show_left_rail: true,
+            show_right_bar: true,
+            right_panel_width: 248.0,
+            smart_spread: true,
+            ..RenderExtras::default()
+        },
+    };
+    canvas.render_frame(&mut buf_no, 1280, 800, &st);
+    st.extras.hovered_inspector_page = Some((1, row_r));
+    canvas.render_frame(&mut buf_th, 1280, 800, &st);
+    assert_ne!(buf_no, buf_th, "hovering PAGES row must render floating thumbnail preview card");
+}
+
+#[test]
+fn phase3_standalone_notebooks_stem_grids_and_welcome_launcher() {
+    use covalence::app::{AppConfig, LauncherState, LauncherView};
+    use covalence::model::{PageGuide, PageState};
+    use covalence::render::{
+        welcome_launcher_hit_rects, Canvas, RenderExtras, RenderMode, RenderState, Theme,
+        TinySkiaCanvas,
+    };
+    use covalence::storage::{
+        create_blank_notebook_pdf, load_sidecar, save_sidecar, NotebookPageSize,
+    };
+    use covalence::wayland::open_document;
+
+    // 1. All 8 PageGuide variants round-trip through u8, string parser, cycle, and TOML config
+    let tmp = TempDir::new().unwrap();
+    for g in PageGuide::ALL {
+        assert_eq!(PageGuide::from_u8(g.to_u8()), g);
+        assert_eq!(PageGuide::from_str_opt(g.short_label()), Some(g));
+        assert_eq!(g.next_cycle().prev_cycle(), g);
+    }
+    let cfg_path = tmp.path().join("stem_cfg.toml");
+    let mut cfg = AppConfig::default();
+    cfg.default_margin_guide = PageGuide::HexGrid;
+    cfg.save_to(&cfg_path).unwrap();
+    assert_eq!(
+        AppConfig::load_from(&cfg_path).unwrap().default_margin_guide,
+        PageGuide::HexGrid
+    );
+
+    // 2. Pure-Rust standalone notebook creation for all 4 STEM grids & page sizes + PDFium readability
+    for (g, sz) in [
+        (PageGuide::Cornell, NotebookPageSize::A4),
+        (PageGuide::HexGrid, NotebookPageSize::Letter),
+        (PageGuide::Isometric, NotebookPageSize::A5),
+        (PageGuide::Millimeter, NotebookPageSize::LandscapeA4),
+    ] {
+        let dest = tmp.path().join(format!("nb_{}.pdf", g.short_label().to_lowercase()));
+        let (ew, eh) = sz.dimensions_pt();
+        let created = create_blank_notebook_pdf(&dest, ew, eh, g).unwrap();
+        assert!(created.is_file());
+        let (doc, eng) = open_document(&created, &cfg).unwrap();
+        assert_eq!(eng.page_count(), 1);
+        let (pw, ph) = eng.page_size(0).unwrap();
+        assert!((pw - ew).abs() < 1.0 && (ph - eh).abs() < 1.0);
+        assert_eq!(doc.pages[0].margin_guide, g);
+        // Sidecar v5 round-trips all STEM PageGuide variants cleanly
+        save_sidecar(&doc, true).unwrap();
+        let sc = load_sidecar(&doc.sidecar_path).unwrap();
+        assert_eq!(sc.pages[0].margin_guide, g);
+
+        // Verify live canvas renders non-blank guide geometry in BOTH Light and Dark Invert modes!
+        let blank_doc = covalence::model::Document::new(
+            doc.pdf_path.clone(),
+            doc.orig_backup_path.clone(),
+            doc.sidecar_path.clone(),
+            vec![PageState::new_blank(ew, eh, PageGuide::Blank)],
+            doc.orig_sha256,
+        );
+        let stem_doc = covalence::model::Document::new(
+            doc.pdf_path.clone(),
+            doc.orig_backup_path.clone(),
+            doc.sidecar_path.clone(),
+            vec![PageState::new_blank(ew, eh, g)],
+            doc.orig_sha256,
+        );
+        let theme = Theme::dark_default();
+        let mut canvas = TinySkiaCanvas::new();
+        for invert in [false, true] {
+            let mut b_blank = vec![0u8; (640 * 480 * 4) as usize];
+            let mut b_stem = vec![0u8; (640 * 480 * 4) as usize];
+            let mut st_blank = RenderState {
+                doc: &blank_doc,
+                page_index: 0,
+                hover_page_index: 0,
+                zoom: 0.7,
+                pan_x: 0.0,
+                pan_y: 0.0,
+                scale_factor: 1.0,
+                page_tiles: &[],
+                mode: RenderMode::Normal,
+                focused_field: None,
+                insert_cursor_char: 0,
+                insert_selection: None,
+                pen_tool: covalence::render::PenToolKind::Cursor,
+                pen_color: [0, 0, 0, 255],
+                pen_width: 2.0,
+                highlighter_color: [255, 240, 0, 100],
+                highlighter_width: 14.0,
+                eraser_radius: 12.0,
+                pressure_gamma: 0.85,
+                active_stroke: None,
+                draft_shape: None,
+                selection_rect: None,
+                selected_strokes: &[],
+                selected_shapes: &[],
+                hover_pos: None,
+                hover_screen_pos: None,
+                min_font_size_pt: 7.0,
+                hint_labels: &[],
+                search_matches: &[],
+                text_selection_page: None,
+                text_selection_rects: &[],
+                ime_preedit: None,
+                pan_grab_active: false,
+                palette_colors: &cfg.pen_colors,
+                active_color_idx: 0,
+                toolbar_folded: true,
+                toolbar_cols: 3,
+                toolbar_color_rows: 4,
+                toolbar_y_offset: 0.0,
+                color_picker_open: false,
+                picker_hsv: (0.0, 0.0, 0.0),
+                active_margin_drag: None,
+                quick_actions_anchor: None,
+                quick_actions: &[],
+                command_line: None,
+                command_suggestions: &[],
+                command_suggest_selected: 0,
+                command_autofill: None,
+                status_toast: None,
+                scan_status: "",
+                copen_open: false,
+                copen_selected: 0,
+                settings_open: false,
+                settings_selected: 0,
+                settings_rows: &[],
+                help_open: false,
+                help_scroll: 0,
+                help_lines: &[],
+                pinned_popover_field: None,
+                force_default_font: false,
+                theme: &theme,
+                extras: RenderExtras {
+                    invert_paper: invert,
+                    use_docked_chrome: true,
+                    show_left_rail: false,
+                    show_right_bar: false,
+                    ..RenderExtras::default()
+                },
+            };
+            canvas.clear_document_caches();
+            canvas.render_frame(&mut b_blank, 640, 480, &st_blank);
+            st_blank.doc = &stem_doc;
+            canvas.clear_document_caches();
+            canvas.render_frame(&mut b_stem, 640, 480, &st_blank);
+            assert_ne!(
+                b_blank, b_stem,
+                "STEM grid {:?} (invert={invert}) must render visible guide geometry",
+                g
+            );
+        }
+    }
+
+    // 3. Empty-launch Welcome Launcher state transitions, filtering, rendering & notebook creation
+    let mut launcher = LauncherState::new_in_dir(tmp.path().to_path_buf());
+    assert_eq!(launcher.view, LauncherView::Home);
+    launcher.open_pdf_browser();
+    assert_eq!(launcher.view, LauncherView::OpenPdf);
+    assert!(launcher.entries.len() >= 4, "should list created PDFs in dir");
+    launcher.search_query = "hex".to_string();
+    assert_eq!(launcher.filtered_entries().len(), 1);
+    launcher.back_home();
+    assert_eq!(launcher.view, LauncherView::Home);
+    launcher.open_create_note();
+    assert_eq!(launcher.view, LauncherView::CreateNote);
+    launcher.note_guide = PageGuide::Cornell;
+    launcher.note_size = NotebookPageSize::A4;
+    launcher.note_name = "Physics_Lecture_01".to_string();
+    let created_nb = launcher.create_notebook().unwrap();
+    assert!(created_nb.is_file());
+    assert!(created_nb.file_name().unwrap().to_str().unwrap().contains("Physics_Lecture_01"));
+
+    // Render all 3 launcher views cleanly into BGRA buffer
+    let theme = Theme::dark_default();
+    let mut canvas = TinySkiaCanvas::new();
+    let mut buf = vec![0u8; (800 * 600 * 4) as usize];
+    for v in [LauncherView::Home, LauncherView::OpenPdf, LauncherView::CreateNote] {
+        launcher.view = v;
+        let (_, hits) = welcome_launcher_hit_rects(800.0, 600.0, &launcher);
+        assert!(!hits.is_empty());
+        let dmg = canvas.render_welcome_frame(&mut buf, 800, 600, 1.0, &launcher, None, &theme);
+        assert!(!dmg.is_empty());
+    }
+}
+
+#[test]
+fn phase3_multi_layer_annotations_visibility_lock_export_and_sidecar_compat() {
+    use covalence::app::{
+        AppConfig, AppController, AppMode, KeyInput, Modifiers, PenToolKind as AppTool,
+        PointerButton,
+    };
+    use covalence::model::{
+        FieldSource, FieldType, FillableField, Point, Rect, Shape, ShapeKind, Stroke, StrokePoint,
+        StrokeStyle, StrokeTool,
+    };
+    use covalence::render::{
+        Canvas, LayersPanelHit, RenderExtras, RenderMode, RenderState, Theme, TinySkiaCanvas,
+    };
+    use covalence::storage::{
+        export_shareable_pdf_full, load_sidecar, save_sidecar, ExportOptions,
+    };
+    use covalence::wayland::open_document;
+
+    let tmp = TempDir::new().unwrap();
+    let pdf_path = copy_worksheet(&tmp);
+    let cfg = AppConfig::default();
+    let (mut doc, _eng) = open_document(&pdf_path, &cfg).unwrap();
+    assert_eq!(doc.layers.len(), 1);
+    assert_eq!(doc.active_layer_id, 0);
+
+    // 1. Add Layer 1 ("Solutions") + Layer 2 ("Hidden Draft"), rename via panel + keyboard
+    let sol_id = doc.add_layer("Solutions".to_string());
+    let draft_id = doc.add_layer("Draft".to_string());
+    let mut ctrl = AppController::new(&cfg);
+    ctrl.layers_panel_open = true;
+    ctrl.handle_layers_panel_hit(&mut doc, LayersPanelHit::RenameLayer(draft_id));
+    assert_eq!(ctrl.renaming_layer_id, Some(draft_id));
+    ctrl.renaming_layer_text = "Hidden Draft".to_string();
+    ctrl.handle_key(&mut doc, &mut cfg.clone(), KeyInput::Enter, Modifiers::default());
+    assert_eq!(doc.layer_by_id(draft_id).unwrap().name, "Hidden Draft");
+
+    // 2. Add distinct annotations to each layer
+    doc.set_active_layer(0);
+    let mut f_base = FillableField::new(
+        0,
+        Rect::new(60.0, 90.0, 220.0, 28.0),
+        FieldType::SingleLineText,
+        FieldSource::Manual,
+    );
+    f_base.value = "BASE_EXPORTED_TOKEN".to_string();
+    f_base.layer_id = 0;
+    doc.pages[0].fields.push(f_base);
+    let base_sid = doc.alloc_id();
+    doc.pages[0].strokes.push(Stroke {
+        id: base_sid,
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        style: StrokeStyle::Solid,
+        color: [28, 113, 216, 255],
+        base_width: 4.0,
+        points: vec![
+            StrokePoint::new(80.0, 160.0, 0.7, 0.0, 0.0),
+            StrokePoint::new(260.0, 160.0, 0.7, 0.0, 0.0),
+        ],
+        layer_id: 0,
+    });
+
+    // Layer 1 (Solutions): Locked + Export=false
+    let mut f_sol = FillableField::new(
+        0,
+        Rect::new(60.0, 220.0, 240.0, 28.0),
+        FieldType::SingleLineText,
+        FieldSource::Manual,
+    );
+    f_sol.value = "SECRET_SOLUTION_NO_EXPORT".to_string();
+    f_sol.layer_id = sol_id;
+    doc.pages[0].fields.push(f_sol);
+    let sol_stroke_id = doc.alloc_id();
+    doc.pages[0].strokes.push(Stroke {
+        id: sol_stroke_id,
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        style: StrokeStyle::Solid,
+        color: [214, 42, 52, 255],
+        base_width: 4.0,
+        points: vec![
+            StrokePoint::new(80.0, 280.0, 0.7, 0.0, 0.0),
+            StrokePoint::new(260.0, 280.0, 0.7, 0.0, 0.0),
+        ],
+        layer_id: sol_id,
+    });
+    doc.pages[0].shapes.push(Shape {
+        id: "sh_sol".to_string(),
+        page_index: 0,
+        kind: ShapeKind::Rectangle {
+            rect: Rect::new(300.0, 260.0, 80.0, 50.0),
+            label: Some("LOCKED_SHAPE".to_string()),
+            fill: None,
+            rounded: false,
+        },
+        stroke_color: [214, 42, 52, 255],
+        stroke_width: 2.0,
+        stroke_style: StrokeStyle::Solid,
+        proposed: false,
+        rationale: None,
+        layer_id: sol_id,
+    });
+
+    // Layer 2 (Hidden Draft): Visible=false + Export=false (bright green stroke)
+    let draft_sid = doc.alloc_id();
+    doc.pages[0].strokes.push(Stroke {
+        id: draft_sid,
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        style: StrokeStyle::Solid,
+        color: [20, 235, 60, 255],
+        base_width: 14.0,
+        points: vec![
+            StrokePoint::new(80.0, 380.0, 0.8, 0.0, 0.0),
+            StrokePoint::new(420.0, 380.0, 0.8, 0.0, 0.0),
+        ],
+        layer_id: draft_id,
+    });
+
+    doc.toggle_layer_locked(sol_id);
+    doc.toggle_layer_export(sol_id);
+    doc.toggle_layer_visible(draft_id);
+    doc.toggle_layer_export(draft_id);
+    doc.set_active_layer(sol_id);
+    doc.bump_revision();
+
+    // 3. Drawing on locked active layer is blocked with clear toast
+    ctrl.mode = AppMode::Pen;
+    ctrl.set_pen_tool(AppTool::Pen);
+    ctrl.handle_pointer_down(
+        &mut doc,
+        &cfg,
+        Point::new(150.0, 440.0),
+        PointerButton::Left,
+        Modifiers::default(),
+    );
+    assert!(
+        ctrl.active_stroke.is_none(),
+        "must not start stroke on locked active layer"
+    );
+    assert!(
+        ctrl.status_toast
+            .as_deref()
+            .is_some_and(|t| t.to_ascii_lowercase().contains("locked")),
+        "expected locked-layer status toast, got {:?}",
+        ctrl.status_toast
+    );
+
+    // 4. Eraser & Select ignore locked and hidden layers!
+    assert!(
+        !doc.erase_at(0, Point::new(160.0, 280.0), 16.0),
+        "eraser must ignore locked layer strokes"
+    );
+    assert!(
+        !doc.erase_at(0, Point::new(160.0, 380.0), 16.0),
+        "eraser must ignore hidden layer strokes"
+    );
+    let (sel_s, sel_sh) = doc.select_objects_in_rect(0, Rect::new(40.0, 240.0, 420.0, 200.0));
+    assert!(sel_s.is_empty() && sel_sh.is_empty(), "select must ignore locked & hidden layers");
+
+    // 5. Live canvas skips hidden green layer!
+    let theme = Theme::dark_default();
+    let mut canvas = TinySkiaCanvas::new();
+    let mut buf = vec![0u8; (800 * 640 * 4) as usize];
+    let st = RenderState {
+        doc: &doc,
+        page_index: 0,
+        hover_page_index: 0,
+        zoom: 0.9,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        scale_factor: 1.0,
+        page_tiles: &[],
+        mode: RenderMode::Normal,
+        focused_field: None,
+        insert_cursor_char: 0,
+        insert_selection: None,
+        pen_tool: covalence::render::PenToolKind::Cursor,
+        pen_color: [0, 0, 0, 255],
+        pen_width: 2.0,
+        highlighter_color: [255, 240, 0, 100],
+        highlighter_width: 14.0,
+        eraser_radius: 12.0,
+        pressure_gamma: 0.85,
+        active_stroke: None,
+        draft_shape: None,
+        selection_rect: None,
+        selected_strokes: &[],
+        selected_shapes: &[],
+        hover_pos: None,
+        hover_screen_pos: None,
+        min_font_size_pt: 7.0,
+        hint_labels: &[],
+        search_matches: &[],
+        text_selection_page: None,
+        text_selection_rects: &[],
+        ime_preedit: None,
+        pan_grab_active: false,
+        palette_colors: &cfg.pen_colors,
+        active_color_idx: 0,
+        toolbar_folded: true,
+        toolbar_cols: 3,
+        toolbar_color_rows: 4,
+        toolbar_y_offset: 0.0,
+        color_picker_open: false,
+        picker_hsv: (0.0, 0.0, 0.0),
+        active_margin_drag: None,
+        quick_actions_anchor: None,
+        quick_actions: &[],
+        command_line: None,
+        command_suggestions: &[],
+        command_suggest_selected: 0,
+        command_autofill: None,
+        status_toast: None,
+        scan_status: "",
+        copen_open: false,
+        copen_selected: 0,
+        settings_open: false,
+        settings_selected: 0,
+        settings_rows: &[],
+        help_open: false,
+        help_scroll: 0,
+        help_lines: &[],
+        pinned_popover_field: None,
+        force_default_font: false,
+        theme: &theme,
+        extras: RenderExtras {
+            use_docked_chrome: true,
+            show_left_rail: false,
+            show_right_bar: false,
+            ..RenderExtras::default()
+        },
+    };
+    canvas.render_frame(&mut buf, 800, 640, &st);
+    let leaked_green = buf
+        .chunks_exact(4)
+        .filter(|px| px[1] > 195 && px[2] < 60 && px[0] < 90)
+        .count();
+    assert_eq!(leaked_green, 0, "hidden layer green stroke must NOT render on canvas");
+
+    // 6. Selective PDF export omits export==false layers and includes export==true layers
+    let out_pdf = tmp.path().join("selective_layers_out.pdf");
+    export_shareable_pdf_full(&mut doc, &out_pdf, &ExportOptions::default(), None).unwrap();
+    let lo = lopdf::Document::load(&out_pdf).unwrap();
+    let p0_id = *lo.get_pages().get(&1).unwrap();
+    let content = String::from_utf8_lossy(&lo.get_page_content(p0_id).unwrap()).to_string();
+    assert!(
+        content.contains("BASE_EXPORTED_TOKEN"),
+        "export=true layer content must be baked into PDF"
+    );
+    assert!(
+        !content.contains("SECRET_SOLUTION_NO_EXPORT") && !content.contains("LOCKED_SHAPE"),
+        "export=false layer content must be excluded from PDF export"
+    );
+
+    // 7. Sidecar v5 round-trip preserves all layers, flags, active_layer_id, and object layer_ids
+    save_sidecar(&doc, true).unwrap();
+    let sc = load_sidecar(&doc.sidecar_path).unwrap();
+    assert_eq!(sc.layers.len(), 3);
+    assert_eq!(sc.active_layer_id, sol_id);
+    assert!(sc.layers.iter().any(|l| l.id == sol_id && l.locked && !l.export));
+    assert!(sc.layers.iter().any(|l| l.id == draft_id && !l.visible && !l.export));
+    assert!(sc.pages[0].strokes.iter().any(|s| s.id == sol_stroke_id && s.layer_id == sol_id));
+
+    // 8. Deleting a layer removes its objects AND 1-step Undo restores BOTH the layer and its objects!
+    assert!(doc.delete_layer(sol_id).is_ok());
+    assert_eq!(doc.layers.len(), 2);
+    assert!(doc.pages[0].strokes.iter().all(|s| s.layer_id != sol_id));
+    assert!(doc.undo());
+    assert_eq!(doc.layers.len(), 3);
+    assert!(doc.pages[0].strokes.iter().any(|s| s.id == sol_stroke_id && s.layer_id == sol_id));
 }

@@ -6,10 +6,10 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::model::{
-    Bookmark, DetectedImage, Document, FieldId, FieldSource, FieldType, FillableField,
-    FontFamilyHint, FontHint, MarginExpansion, MathPlotSpec, McpPolicy, OcrWord, PageGuide,
-    PageKind, PageState, PlacedImage, ProposedFill, Rect, Shape, SideCanvasConfig, SideCanvasSide,
-    Stroke, StrokePoint, StrokeStyle, StrokeTool, TextStyleSpan,
+    AnnotationLayer, Bookmark, DetectedImage, Document, FieldId, FieldSource, FieldType,
+    FillableField, FontFamilyHint, FontHint, MarginExpansion, MathPlotSpec, McpPolicy, OcrWord,
+    PageCrop, PageGuide, PageKind, PageState, PlacedImage, ProposedFill, Rect, Shape,
+    SideCanvasConfig, SideCanvasSide, Stroke, StrokePoint, StrokeStyle, StrokeTool, TextStyleSpan,
 };
 
 const MAGIC: &[u8; 4] = b"COVL";
@@ -47,6 +47,8 @@ pub struct SidecarData {
     pub pages: Vec<PageState>,
     pub proposals: Vec<ProposedFill>,
     pub bookmarks: Vec<Bookmark>,
+    pub layers: Vec<AnnotationLayer>,
+    pub active_layer_id: u32,
 }
 
 fn estimate_payload_size(doc: &Document) -> usize {
@@ -249,6 +251,95 @@ fn encode_payload(doc: &Document, w: &mut Vec<u8>) -> Result<(), SidecarError> {
         write_str(w, &bm.label);
     }
 
+    // Backwards-compatible Format v5 trailing extension block (`EXT3`):
+    // Persists non-zero per-page `PageCrop`, `Document::layers` + `active_layer_id`, and non-zero
+    // per-object `layer_id` assignments without breaking existing v5 sidecars.
+    let has_any_crop = doc.pages.iter().any(|p| !p.crop.is_zero());
+    let has_non_default_layers = doc.active_layer_id != 0
+        || doc.layers.len() != 1
+        || doc
+            .layers
+            .first()
+            .is_none_or(|l| *l != AnnotationLayer::default_main());
+    let has_any_layer_assignment = doc.pages.iter().any(|p| {
+        p.strokes.iter().any(|s| s.layer_id != 0)
+            || p.shapes.iter().any(|sh| sh.layer_id != 0)
+            || p.fields.iter().any(|f| f.layer_id != 0)
+            || p.placed_images.iter().any(|im| im.layer_id != 0)
+    });
+    if has_any_crop || has_non_default_layers || has_any_layer_assignment {
+        w.extend_from_slice(b"EXT3");
+        // 1. Non-zero page crops
+        let cropped_pages: Vec<(usize, PageCrop)> = doc
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.crop.is_zero())
+            .map(|(i, p)| (i, p.crop))
+            .collect();
+        write_varu32(w, cropped_pages.len() as u32);
+        for (pidx, c) in cropped_pages {
+            write_varu32(w, pidx as u32);
+            write_f32(w, c.top);
+            write_f32(w, c.right);
+            write_f32(w, c.bottom);
+            write_f32(w, c.left);
+        }
+        // 2. Document layers & active_layer_id
+        write_varu32(w, doc.active_layer_id);
+        write_varu32(w, doc.layers.len() as u32);
+        for l in &doc.layers {
+            write_varu32(w, l.id);
+            write_str(w, &l.name);
+            let mut lflags = 0u8;
+            if l.visible {
+                lflags |= 1 << 0;
+            }
+            if l.locked {
+                lflags |= 1 << 1;
+            }
+            if l.export {
+                lflags |= 1 << 2;
+            }
+            w.push(lflags);
+        }
+        // 3. Per-page non-zero layer_id assignments (sparse)
+        let mut stroke_assigns = Vec::new();
+        let mut shape_assigns = Vec::new();
+        let mut field_assigns = Vec::new();
+        let mut img_assigns = Vec::new();
+        for (pidx, p) in doc.pages.iter().enumerate() {
+            for (i, s) in p.strokes.iter().enumerate() {
+                if s.layer_id != 0 {
+                    stroke_assigns.push((pidx as u32, i as u32, s.layer_id));
+                }
+            }
+            for (i, sh) in p.shapes.iter().enumerate() {
+                if sh.layer_id != 0 {
+                    shape_assigns.push((pidx as u32, i as u32, sh.layer_id));
+                }
+            }
+            for (i, f) in p.fields.iter().enumerate() {
+                if f.layer_id != 0 {
+                    field_assigns.push((pidx as u32, i as u32, f.layer_id));
+                }
+            }
+            for (i, im) in p.placed_images.iter().enumerate() {
+                if im.layer_id != 0 {
+                    img_assigns.push((pidx as u32, i as u32, im.layer_id));
+                }
+            }
+        }
+        for list in [&stroke_assigns, &shape_assigns, &field_assigns, &img_assigns] {
+            write_varu32(w, list.len() as u32);
+            for &(pidx, obj_idx, lid) in list {
+                write_varu32(w, pidx);
+                write_varu32(w, obj_idx);
+                write_varu32(w, lid);
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -327,6 +418,87 @@ fn decode_payload(r: &mut ByteReader<'_>, version: u16) -> Result<SidecarData, S
         Vec::new()
     };
 
+    let mut layers = vec![AnnotationLayer::default_main()];
+    let mut active_layer_id = 0u32;
+
+    if version >= 5 && r.remaining() >= 4 && r.peek_bytes(4) == Some(b"EXT3") {
+        let _ = r.read_bytes(4)?;
+        let crop_count = r.read_varu32()? as usize;
+        for _ in 0..crop_count {
+            let pidx = r.read_varu32()? as usize;
+            let mut crop = PageCrop {
+                top: r.read_f32()?,
+                right: r.read_f32()?,
+                bottom: r.read_f32()?,
+                left: r.read_f32()?,
+            };
+            if let Some(pg) = pages.get_mut(pidx) {
+                crop.clamp_for_base(pg.effective_base_width(), pg.effective_base_height());
+                pg.crop = crop;
+            }
+        }
+        active_layer_id = r.read_varu32()?;
+        let layer_count = r.read_varu32()? as usize;
+        if layer_count > 0 {
+            layers.clear();
+            layers.reserve(layer_count.min(256));
+            for _ in 0..layer_count {
+                let id = r.read_varu32()?;
+                let name = r.read_str()?;
+                let lflags = r.read_u8()?;
+                layers.push(AnnotationLayer {
+                    id,
+                    name,
+                    visible: (lflags & (1 << 0)) != 0,
+                    locked: (lflags & (1 << 1)) != 0,
+                    export: (lflags & (1 << 2)) != 0,
+                });
+            }
+        }
+        if !layers.iter().any(|l| l.id == active_layer_id) {
+            active_layer_id = layers.first().map_or(0, |l| l.id);
+        }
+        let s_assigns = r.read_varu32()? as usize;
+        for _ in 0..s_assigns {
+            let pidx = r.read_varu32()? as usize;
+            let idx = r.read_varu32()? as usize;
+            let lid = r.read_varu32()?;
+            if let Some(s) = pages.get_mut(pidx).and_then(|p| p.strokes.get_mut(idx)) {
+                s.layer_id = lid;
+            }
+        }
+        let sh_assigns = r.read_varu32()? as usize;
+        for _ in 0..sh_assigns {
+            let pidx = r.read_varu32()? as usize;
+            let idx = r.read_varu32()? as usize;
+            let lid = r.read_varu32()?;
+            if let Some(sh) = pages.get_mut(pidx).and_then(|p| p.shapes.get_mut(idx)) {
+                sh.layer_id = lid;
+            }
+        }
+        let f_assigns = r.read_varu32()? as usize;
+        for _ in 0..f_assigns {
+            let pidx = r.read_varu32()? as usize;
+            let idx = r.read_varu32()? as usize;
+            let lid = r.read_varu32()?;
+            if let Some(f) = pages.get_mut(pidx).and_then(|p| p.fields.get_mut(idx)) {
+                f.layer_id = lid;
+            }
+        }
+        let im_assigns = r.read_varu32()? as usize;
+        for _ in 0..im_assigns {
+            let pidx = r.read_varu32()? as usize;
+            let idx = r.read_varu32()? as usize;
+            let lid = r.read_varu32()?;
+            if let Some(im) = pages
+                .get_mut(pidx)
+                .and_then(|p| p.placed_images.get_mut(idx))
+            {
+                im.layer_id = lid;
+            }
+        }
+    }
+
     Ok(SidecarData {
         orig_sha256,
         last_export_sha256,
@@ -342,6 +514,8 @@ fn decode_payload(r: &mut ByteReader<'_>, version: u16) -> Result<SidecarData, S
         pages,
         proposals,
         bookmarks,
+        layers,
+        active_layer_id,
     })
 }
 
@@ -606,6 +780,7 @@ fn decode_page(r: &mut ByteReader<'_>, version: u16) -> Result<PageState, Sideca
             handwritten_source: None,
             style_spans: Vec::new(),
             plot: None,
+            layer_id: 0,
         });
     }
 
@@ -669,6 +844,7 @@ fn decode_page(r: &mut ByteReader<'_>, version: u16) -> Result<PageState, Sideca
                 width_px,
                 height_px,
                 png_bytes,
+                layer_id: 0,
             });
         }
         let hw_count = r.read_varu32()? as usize;
@@ -725,6 +901,7 @@ fn decode_page(r: &mut ByteReader<'_>, version: u16) -> Result<PageState, Sideca
         base_width,
         base_height,
         margins,
+        crop: PageCrop::ZERO,
         margin_guide,
         rotation_deg,
         is_dynamic_note,
@@ -833,6 +1010,7 @@ fn decode_stroke(r: &mut ByteReader<'_>) -> Result<Stroke, SidecarError> {
         color,
         base_width,
         points,
+        layer_id: 0,
     })
 }
 
@@ -845,6 +1023,16 @@ impl<'a> ByteReader<'a> {
     #[inline]
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    #[inline(always)]
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline(always)]
+    fn peek_bytes(&self, n: usize) -> Option<&'a [u8]> {
+        self.buf.get(self.pos..self.pos.checked_add(n)?)
     }
 
     #[inline(always)]
@@ -992,5 +1180,56 @@ fn write_opt_str(w: &mut Vec<u8>, s: Option<&str>) {
             write_str(w, v);
         }
         None => w.push(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn sidecar_v5_loads_legacy_pre_ext3_payload_and_roundtrips_ext3() {
+        let mut doc = Document::new(
+            PathBuf::from("legacy.pdf"),
+            PathBuf::from(".covalence/legacy.orig.pdf"),
+            PathBuf::from(".covalence/legacy.covalence"),
+            vec![PageState::new_original(0, 595.0, 842.0)],
+            [7u8; 32],
+        );
+        doc.pages[0].crop = PageCrop {
+            top: 12.0,
+            right: 45.0,
+            bottom: 18.0,
+            left: 22.0,
+        };
+        let lid = doc.add_layer("Notes".to_string());
+        doc.toggle_layer_locked(lid);
+
+        let mut payload = Vec::new();
+        encode_payload(&doc, &mut payload).unwrap();
+
+        // Full EXT3 v5 round-trip
+        let mut r_full = ByteReader::new(&payload);
+        let decoded_full = decode_payload(&mut r_full, FORMAT_VERSION).unwrap();
+        assert!((decoded_full.pages[0].crop.right - 45.0).abs() < 0.01);
+        assert_eq!(decoded_full.layers.len(), 2);
+        assert_eq!(decoded_full.active_layer_id, lid);
+
+        // Simulate an older v5 sidecar written BEFORE Phase 3 (no `EXT3` tail block!)
+        let ext3_pos = payload
+            .windows(4)
+            .rposition(|w| w == b"EXT3")
+            .expect("EXT3 trailer present");
+        let legacy_payload = &payload[..ext3_pos];
+        let mut r_legacy = ByteReader::new(legacy_payload);
+        let decoded_legacy = decode_payload(&mut r_legacy, FORMAT_VERSION).unwrap();
+        assert_eq!(decoded_legacy.pages[0].crop, PageCrop::ZERO);
+        assert_eq!(decoded_legacy.layers.len(), 1);
+        assert_eq!(decoded_legacy.layers[0].id, 0);
+        assert!(decoded_legacy.layers[0].visible);
+        assert!(!decoded_legacy.layers[0].locked);
+        assert!(decoded_legacy.layers[0].export);
+        assert_eq!(decoded_legacy.active_layer_id, 0);
     }
 }

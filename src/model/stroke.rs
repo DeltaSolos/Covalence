@@ -200,6 +200,9 @@ pub struct Stroke {
     /// Base stroke width in PDF points.
     pub base_width: f32,
     pub points: Vec<StrokePoint>,
+    /// Multi-layer annotation owner (`0` = default `"Main"` layer).
+    #[serde(default)]
+    pub layer_id: u32,
 }
 
 impl Stroke {
@@ -522,6 +525,7 @@ impl Stroke {
                         color: self.color,
                         base_width: self.base_width,
                         points: std::mem::take(&mut current),
+                        layer_id: self.layer_id,
                     });
                 } else {
                     current.clear();
@@ -569,6 +573,7 @@ impl Stroke {
                             color: self.color,
                             base_width: self.base_width,
                             points: std::mem::take(&mut current),
+                            layer_id: self.layer_id,
                         });
                     } else {
                         current.clear();
@@ -608,6 +613,7 @@ impl Stroke {
                         color: self.color,
                         base_width: self.base_width,
                         points: std::mem::take(&mut current),
+                        layer_id: self.layer_id,
                     });
                 } else {
                     current.clear();
@@ -646,6 +652,7 @@ impl Stroke {
                 color: self.color,
                 base_width: self.base_width,
                 points: current,
+                layer_id: self.layer_id,
             });
         }
 

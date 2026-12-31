@@ -442,6 +442,9 @@ pub struct FillableField {
     /// unified object.
     #[serde(default)]
     pub plot: Option<MathPlotSpec>,
+    /// Multi-layer annotation owner (`0` = default `"Main"` layer).
+    #[serde(default)]
+    pub layer_id: u32,
 }
 
 impl FillableField {
@@ -468,6 +471,7 @@ impl FillableField {
             handwritten_source: None,
             style_spans: Vec::new(),
             plot: None,
+            layer_id: 0,
         }
     }
 

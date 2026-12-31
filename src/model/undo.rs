@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 
+use crate::model::document::AnnotationLayer;
 use crate::model::field::{FieldId, FieldType, FillableField, FontHint, MathPlotSpec, TextStyleSpan};
-use crate::model::geometry::{MarginExpansion, Rect};
-use crate::model::page::{PageState, PlacedImage};
+use crate::model::geometry::{MarginExpansion, PageCrop, Rect};
+use crate::model::page::{PageGuide, PageState, PlacedImage};
 use crate::model::proposal::ProposedFill;
 use crate::model::shape::Shape;
 use crate::model::stroke::Stroke;
@@ -116,6 +117,32 @@ pub enum UndoAction {
     },
     SetMargins {
         changes: Vec<(usize, MarginExpansion, MarginExpansion)>,
+    },
+    SetPageMarginsAndCrop {
+        page_index: usize,
+        old_margins: MarginExpansion,
+        new_margins: MarginExpansion,
+        old_crop: PageCrop,
+        new_crop: PageCrop,
+        old_guide: PageGuide,
+        new_guide: PageGuide,
+    },
+    AddLayer {
+        layer: AnnotationLayer,
+        prev_active_id: u32,
+    },
+    DeleteLayer {
+        index: usize,
+        layer: AnnotationLayer,
+        prev_active_id: u32,
+        removed_strokes: Vec<(usize, Stroke)>,
+        removed_shapes: Vec<(usize, Shape)>,
+        removed_fields: Vec<(usize, FillableField)>,
+        removed_images: Vec<(usize, PlacedImage)>,
+    },
+    UpdateLayer {
+        old_layer: AnnotationLayer,
+        new_layer: AnnotationLayer,
     },
     InsertBlankPage {
         page_index: usize,

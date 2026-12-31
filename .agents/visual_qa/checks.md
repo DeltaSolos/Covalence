@@ -70,3 +70,19 @@ Mark items as `[INTENDED]`, `[BUG]`, or `[NEEDS HUMAN REVIEW]` whenever the user
 - **`16_extended_cas_solve_matrix_units.png`** `[INTENDED]`
   - Focused equation `$x^2 - 5x + 6 = 0$` displays `[= Solve]` cleanly above its Move/Delete handles with zero overlap.
   - `\begin{cases}` renders with a crisp tall left curly brace (`{`), `\begin{pmatrix}` and `\begin{vmatrix}` render with sharp aligned columns and delimiters, and physical units (`98.1 N`, `10 V`, `27.777778 m/s`) render legibly in LaTeX typography.
+
+## Phase 3: Manual Margin Crop, Smart Spread + Hover Thumbnails, Standalone Notebooks & STEM Grids, Multi-Layer Annotations
+
+- **`17_margin_crop_restore_expand_popover.png`** `[INTENDED]`
+  - Cropped PDF page strictly clips underlying PDF content at the cropped edge (zero red bleed from the cropped-away right zone!).
+  - Dragging a cropped edge outward shows the crisp `0px` inline choice popover (`CROPPED EDGE (+110 pt)`, `Restore PDF (Uncrop)`, and `Blank` / `Dots` / `Ruled` / `Graph` guide buttons) cleanly clear of the Left Rail, Right Inspector, and Bottom Statusline with zero overlap or text clipping.
+- **`18_smart_spread_and_pages_hover_thumb.png`** `[INTENDED]`
+  - Smart size-aware multi-page spread packs Page 1 and Page 2 (standard A4) side-by-side, stacks compact Pages 3 & 4 vertically beside Page 5 (Cornell A4), and gives wide landscape Page 6 its own centered row.
+  - Hovering Page 2 in the Right Inspector `PAGES` list displays the crisp `0px` floating thumbnail preview card (`Page 2  595x842 pt`) immediately left of the Right Inspector with zero overlap against Left Rail, Right Inspector, or Bottom Statusline.
+- **`19_welcome_launcher_and_stem_grids.png`** `[INTENDED]`
+  - Left side: Empty-launch GTK-themed `0px` Welcome Launcher displays crisp `Open PDF` and `Create Note` cards with monochrome wireframe icons, `Quit` button, and `RECENT DOCUMENTS` list with zero overlap or clipping.
+  - Right side: All 4 specialty STEM grids (`Cornell`, `HexGrid`, `Isometric`, `Millimeter`) render cleanly with sharp vector geometry and legible headings.
+- **`20_layers_panel_selective_visibility.png`** `[INTENDED]`
+  - Floating `0px` `LAYERS` panel sits cleanly to the right of the Left Tool Rail (which highlights the `Layers` wireframe button) with `Base Notes`, `Solutions` (`L` locked, `E` off), and `Hidden Draft` (`V` off), `[+]`, `[V]`, `[L]`, `[E]`, `[R]`, `[x]` controls, and footer legend — zero overlap with Left Rail, Right Inspector, or Statusline.
+  - Bottom statusline displays `[L: Solutions]` when > 1 layer exists.
+  - Visible layers (blue Base Notes + red Solutions) render crisply while the hidden green draft layer produces zero pixels on the canvas.

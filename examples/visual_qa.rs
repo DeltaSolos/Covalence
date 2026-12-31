@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use covalence::app::config::AppConfig;
+use covalence::app::launcher::{LauncherState, LauncherView};
 use covalence::app::vim::{selection_handle_rects, AppController, LaserTrail, SelectMode};
 use covalence::engine::ink_convert::{
     calculate_handwritten_ink_answer, convert_strokes_to_field, ink_ends_with_equals,
@@ -26,15 +27,18 @@ use covalence::model::field::{
     field_control_rects_full, FieldSource, FieldType, FillableField, FontFamilyHint, FontHint,
     MathPlotSpec,
 };
-use covalence::model::geometry::{GeometryToolKind, GeometryToolState, Point, Rect};
+use covalence::model::geometry::{
+    GeometryToolKind, GeometryToolState, MarginExpansion, PageCrop, Point, Rect,
+};
 use covalence::model::page::{PageGuide, PageState};
 use covalence::model::shape::{QuickShapeTool, Shape};
 use covalence::model::stroke::{Stroke, StrokePoint, StrokeStyle, StrokeTool, PRESSURE_CURVE_SOFT};
 use covalence::model::undo::UndoAction;
 use covalence::render::canvas::{
-    handwritten_source_preview_rect, left_rail_panel_and_tab_rects,
-    pressure_curve_modal_hit_rects, quick_action_bar_hit_rects,
-    right_inspector_hit_rects_for_tool, right_inspector_panel_and_tab_rects, Canvas, PenToolKind,
+    crop_choice_popover_hit_rects, handwritten_source_preview_rect, layers_panel_hit_rects,
+    left_rail_panel_and_tab_rects, page_hover_thumbnail_rect, pressure_curve_modal_hit_rects,
+    quick_action_bar_hit_rects, right_inspector_hit_rects_for_tool,
+    right_inspector_panel_and_tab_rects, welcome_launcher_hit_rects, Canvas, PenToolKind,
     QuickActionKind, RenderExtras, RenderMode, RenderState, RightInspectorHit, TinySkiaCanvas,
     ViewportTransform, STATUSLINE_HEIGHT,
 };
@@ -85,6 +89,7 @@ fn make_stroke(id: u64, pts: &[(f32, f32)], color: [u8; 4], width: f32) -> Strok
                 tilt_y: 0.0,
             })
             .collect(),
+        layer_id: 0,
     }
 }
 
@@ -1446,6 +1451,449 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             shot,
             ok,
             format!("solve_qa_hits={}, qa∩move={ov_move:.1}, qa∩del={ov_del:.1}", qa_hits.len()),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 17: Manual Margin Crop + Outward Restore-vs-Expand Choice Popover
+    // -----------------------------------------------------------------------
+    {
+        let mut doc = make_base_doc(PathBuf::from("/tmp/vqa_17.pdf"));
+        // Make page 0 an Original PDF page with a crisp synthetic RGBA tile so cropping & zero bleed are visually unmistakable!
+        let mut pg0 = PageState::new_original(0, 595.0, 842.0);
+        pg0.crop = PageCrop {
+            top: 40.0,
+            right: 165.0,
+            bottom: 180.0,
+            left: 30.0,
+        };
+        pg0.margins = MarginExpansion {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        };
+        let mut heading = FillableField::new(
+            0,
+            Rect::new(48.0, 62.0, 340.0, 40.0),
+            FieldType::SingleLineText,
+            FieldSource::Manual,
+        );
+        heading.value = "Cropped PDF Page (Right edge dragged outward)".to_string();
+        heading.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 13.0, None));
+        pg0.fields.push(heading);
+        doc.pages = vec![pg0];
+        doc.bump_revision();
+
+        // Synthetic 595x842 RGBA PDF tile: crisp dark-blue content bands on left/center + bright red warning band in the cropped-away right zone (x > 430)
+        // so ANY pixel bleed from the cropped right zone is instantly detectable!
+        let tw = 595u32;
+        let th = 842u32;
+        let mut tile_rgba = vec![255u8; (tw * th * 4) as usize];
+        for y in 0..th {
+            for x in 0..tw {
+                let off = ((y * tw + x) * 4) as usize;
+                if x > 440 {
+                    // Cropped-away region painted vivid red — MUST NOT appear on screen!
+                    tile_rgba[off] = 235;
+                    tile_rgba[off + 1] = 35;
+                    tile_rgba[off + 2] = 35;
+                    tile_rgba[off + 3] = 255;
+                } else if (y % 48 == 0 && x > 44 && x < 415) || (x == 44 && y > 40 && y < 650) {
+                    tile_rgba[off] = 188;
+                    tile_rgba[off + 1] = 204;
+                    tile_rgba[off + 2] = 228;
+                    tile_rgba[off + 3] = 255;
+                } else if x >= 60 && x <= 380 && y >= 150 && y <= 230 && (y % 18 < 6) {
+                    tile_rgba[off] = 44;
+                    tile_rgba[off + 1] = 68;
+                    tile_rgba[off + 2] = 112;
+                    tile_rgba[off + 3] = 255;
+                }
+            }
+        }
+        let tiles = [(0usize, tile_rgba.as_slice(), tw, th)];
+
+        let mut ctrl = AppController::new(&cfg);
+        ctrl.zoom = 0.85;
+        ctrl.pan_x = -40.0;
+        let vp = ViewportTransform::new(W, H, ctrl.zoom, ctrl.pan_x, ctrl.pan_y);
+        let mut state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &tiles);
+        state.extras.crop_choice_popover = Some((0, 1, 110.0)); // Right edge dragged outward +110pt
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "17_margin_crop_restore_expand_popover.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (pop_rect, pop_hits) = crop_choice_popover_hit_rects(
+            vp,
+            &doc,
+            0,
+            1,
+            W as f32,
+            H as f32,
+            false,
+            true,
+            true,
+            false,
+            248.0,
+            false,
+            (280.0, 480.0),
+        )
+        .expect("crop choice popover rect");
+        let (lr, _) = left_rail_panel_and_tab_rects(W as f32, H as f32, false);
+        let (ri, _) = right_inspector_panel_and_tab_rects(W as f32, H as f32, false, 248.0, false, (280.0, 480.0));
+        let status_r = Rect::new(0.0, H as f32 - STATUSLINE_HEIGHT, W as f32, STATUSLINE_HEIGHT);
+        let ov_lr = rect_overlap_area(pop_rect, lr);
+        let ov_ri = rect_overlap_area(pop_rect, ri);
+        let ov_st = rect_overlap_area(pop_rect, status_r);
+        // Verify zero cropped-away vivid red pixels leaked onto canvas
+        let mut leaked_red = 0usize;
+        for px in buf.chunks_exact(4) {
+            if px[2] > 210 && px[1] < 55 && px[0] < 55 {
+                leaked_red += 1;
+            }
+        }
+        let ok = pop_hits.len() == 6 && ov_lr == 0.0 && ov_ri == 0.0 && ov_st == 0.0 && leaked_red == 0;
+        record_check(
+            "17_margin_crop_restore_expand_popover",
+            shot,
+            ok,
+            format!(
+                "hits={}, pop∩lr={ov_lr:.1}, pop∩ri={ov_ri:.1}, pop∩st={ov_st:.1}, leaked_red={leaked_red}",
+                pop_hits.len()
+            ),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 18: Smart Size-Aware Multi-Page Spread + Right Inspector PAGES Hover Thumbnail
+    // -----------------------------------------------------------------------
+    {
+        let mut doc = make_base_doc(PathBuf::from("/tmp/vqa_18.pdf"));
+        let mut p1 = PageState::new_blank(595.0, 842.0, PageGuide::Ruled);
+        let mut p2 = PageState::new_blank(595.0, 842.0, PageGuide::Graph);
+        let mut p3 = PageState::new_blank(595.0, 260.0, PageGuide::DotGrid);
+        let mut p4 = PageState::new_blank(595.0, 260.0, PageGuide::Ruled);
+        let mut p5 = PageState::new_blank(595.0, 842.0, PageGuide::Cornell);
+        let mut p6 = PageState::new_blank(880.0, 520.0, PageGuide::Isometric);
+
+        for (i, (pg, title)) in [
+            (&mut p1, "Page 1 — Standard A4 (Spread Left)"),
+            (&mut p2, "Page 2 — Standard A4 (Spread Right)"),
+            (&mut p3, "Page 3 — Compact Note A (Stacked Top)"),
+            (&mut p4, "Page 4 — Compact Note B (Stacked Bottom)"),
+            (&mut p5, "Page 5 — Cornell A4 (Beside Stack)"),
+            (&mut p6, "Page 6 — Extra-Wide Landscape (Own Row)"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut f = FillableField::new(
+                i,
+                Rect::new(36.0, 42.0, (pg.base_width - 72.0).max(160.0), 42.0),
+                FieldType::SingleLineText,
+                FieldSource::Manual,
+            );
+            f.value = title.to_string();
+            f.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 16.0, None));
+            pg.fields.push(f);
+            pg.strokes.push(make_stroke(
+                (i + 1) as u64,
+                &[(60.0, 125.0), (220.0, 165.0), (360.0, 118.0)],
+                if i % 2 == 0 {
+                    [28, 113, 216, 255]
+                } else {
+                    [192, 46, 54, 255]
+                },
+                3.0,
+            ));
+        }
+        doc.pages = vec![p1, p2, p3, p4, p5, p6];
+        doc.bump_revision();
+
+        let mut cfg_spread = cfg.clone();
+        cfg_spread.smart_spread = true;
+        let mut ctrl = AppController::new(&cfg_spread);
+        ctrl.zoom = 0.42;
+        ctrl.pan_x = -80.0;
+        ctrl.pan_y = 0.0;
+
+        // Locate exact Right Inspector `PageJump(1)` row rect for hovering Page 2
+        let (_, _, insp_hits) = right_inspector_hit_rects_for_tool(
+            W as f32,
+            H as f32,
+            false,
+            248.0,
+            false,
+            (280.0, 480.0),
+            ctrl.right_section_weights,
+            cfg_spread.pen_colors.len(),
+            0,
+            doc.page_count(),
+            0,
+            0,
+            &[],
+            &[],
+            0,
+            PenToolKind::Cursor,
+        );
+        let row_rect = insp_hits
+            .iter()
+            .find(|h| matches!(h.action, RightInspectorHit::PageJump(1)))
+            .map(|h| h.rect)
+            .expect("Page 2 row in Right Inspector");
+
+        let mut state = default_render_state(&doc, &ctrl, &cfg_spread, &dark_theme, &[]);
+        state.extras.smart_spread = true;
+        state.extras.hovered_inspector_page = Some((1, row_rect));
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "18_smart_spread_and_pages_hover_thumb.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let thumb_r = page_hover_thumbnail_rect(
+            &doc,
+            1,
+            row_rect,
+            W as f32,
+            H as f32,
+            false,
+            true,
+            false,
+            248.0,
+            false,
+            (280.0, 480.0),
+        )
+        .expect("hover thumbnail rect");
+        let (lr, _) = left_rail_panel_and_tab_rects(W as f32, H as f32, false);
+        let (ri, _) = right_inspector_panel_and_tab_rects(W as f32, H as f32, false, 248.0, false, (280.0, 480.0));
+        let status_r = Rect::new(0.0, H as f32 - STATUSLINE_HEIGHT, W as f32, STATUSLINE_HEIGHT);
+        let vp = ViewportTransform::new(W, H, ctrl.zoom, ctrl.pan_x, ctrl.pan_y).with_smart_spread(true);
+        let r0 = vp.page_total_screen_rect(&doc, 0);
+        let r1 = vp.page_total_screen_rect(&doc, 1);
+        let side_by_side = (r0.y - r1.y).abs() < 2.0 && r1.x > r0.right();
+        let ov_lr = rect_overlap_area(thumb_r, lr);
+        let ov_ri = rect_overlap_area(thumb_r, ri);
+        let ov_st = rect_overlap_area(thumb_r, status_r);
+        let ok = side_by_side && ov_lr == 0.0 && ov_ri == 0.0 && ov_st == 0.0;
+        record_check(
+            "18_smart_spread_and_pages_hover_thumb",
+            shot,
+            ok,
+            format!(
+                "side_by_side={side_by_side}, th∩lr={ov_lr:.1}, th∩ri={ov_ri:.1}, th∩st={ov_st:.1}"
+            ),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 19: Empty-Launch Welcome Launcher + All 4 Specialty STEM Grids
+    // -----------------------------------------------------------------------
+    {
+        // Left half (640x800): Live Welcome Launcher (`Open PDF` / `Create Note` + Recent Docs)
+        let half_w = W / 2;
+        let mut launcher = LauncherState::new();
+        launcher.view = LauncherView::Home;
+        launcher.recent_pdfs = vec![
+            PathBuf::from("/home/user/Documents/Quantum_Mechanics_HW4.pdf"),
+            PathBuf::from("/home/user/Documents/Organic_Chem_Mechanisms.pdf"),
+            PathBuf::from("/home/user/Documents/Linear_Algebra_Notes.pdf"),
+        ];
+        let mut left_buf = vec![0u8; (half_w * H * 4) as usize];
+        let (_, l_hits) = welcome_launcher_hit_rects(half_w as f32, H as f32, &launcher);
+        let hover_create = l_hits.get(2).map(|h| h.rect.center());
+        canvas.render_welcome_frame(&mut left_buf, half_w, H, 1.0, &launcher, hover_create, &dark_theme);
+
+        // Right half (640x800): Live 2x2 showcase of all 4 new STEM grids (`Cornell`, `HexGrid`, `Isometric`, `Millimeter`)
+        let mut stem_doc = make_base_doc(PathBuf::from("/tmp/vqa_19_stem.pdf"));
+        let stem_specs = [
+            (PageGuide::Cornell, "Cornell Notes"),
+            (PageGuide::HexGrid, "HexGrid (Organic Chem)"),
+            (PageGuide::Isometric, "Isometric 30°"),
+            (PageGuide::Millimeter, "Millimeter (1/5/10mm)"),
+        ];
+        let mut stem_pages = Vec::new();
+        for (idx, (g, lbl)) in stem_specs.into_iter().enumerate() {
+            let mut pg = PageState::new_blank(520.0, 620.0, g);
+            let mut f = FillableField::new(
+                idx,
+                Rect::new(22.0, 14.0, 320.0, 30.0),
+                FieldType::SingleLineText,
+                FieldSource::Manual,
+            );
+            f.value = lbl.to_string();
+            f.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 16.0, None));
+            pg.fields.push(f);
+            stem_pages.push(pg);
+        }
+        stem_doc.pages = stem_pages;
+        stem_doc.bump_revision();
+        let mut stem_cfg = cfg.clone();
+        stem_cfg.smart_spread = true;
+        stem_cfg.show_right_bar = false;
+        let mut stem_ctrl = AppController::new(&stem_cfg);
+        stem_ctrl.zoom = 0.42;
+        stem_ctrl.pan_x = 0.0;
+        stem_ctrl.pan_y = 0.0;
+        let mut stem_state = default_render_state(&stem_doc, &stem_ctrl, &stem_cfg, &dark_theme, &[]);
+        stem_state.extras.smart_spread = true;
+        stem_state.extras.show_left_rail = false;
+        stem_state.extras.show_right_bar = false;
+        let mut right_buf = vec![0u8; (half_w * H * 4) as usize];
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut right_buf, half_w, H, &stem_state);
+
+        // Stitch left (Welcome Launcher) + crisp 2px accent divider + right (4 STEM Grids) into 1280x800
+        for y in 0..H as usize {
+            let dst_row = y * (W as usize) * 4;
+            let src_row = y * (half_w as usize) * 4;
+            buf[dst_row..dst_row + (half_w as usize) * 4]
+                .copy_from_slice(&left_buf[src_row..src_row + (half_w as usize) * 4]);
+            buf[dst_row + (half_w as usize) * 4..dst_row + (W as usize) * 4]
+                .copy_from_slice(&right_buf[src_row..src_row + (half_w as usize) * 4]);
+            // 2px crisp accent divider between launcher and STEM grid showcase
+            for dx in 0..2usize {
+                let off = dst_row + (half_w as usize + dx) * 4;
+                buf[off] = dark_theme.accent[2];
+                buf[off + 1] = dark_theme.accent[1];
+                buf[off + 2] = dark_theme.accent[0];
+                buf[off + 3] = 255;
+            }
+        }
+        let shot = "19_welcome_launcher_and_stem_grids.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        // Check zero overlap among launcher hit rects
+        let mut launcher_ov = 0.0_f32;
+        for i in 0..l_hits.len() {
+            for j in (i + 1)..l_hits.len() {
+                launcher_ov += rect_overlap_area(l_hits[i].rect, l_hits[j].rect);
+            }
+        }
+        let ok = l_hits.len() >= 6 && launcher_ov == 0.0;
+        record_check(
+            "19_welcome_launcher_and_stem_grids",
+            shot,
+            ok,
+            format!("launcher_hits={}, launcher_overlap={launcher_ov:.1}", l_hits.len()),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 20: Multi-Layer Annotations Panel + Selective Visibility & Statusline Tag
+    // -----------------------------------------------------------------------
+    {
+        let mut doc = make_base_doc(PathBuf::from("/tmp/vqa_20.pdf"));
+        doc.layers[0].name = "Base Notes".to_string();
+        let sol_id = doc.add_layer("Solutions".to_string());
+        doc.toggle_layer_locked(sol_id);
+        doc.toggle_layer_export(sol_id);
+        let hid_id = doc.add_layer("Hidden Draft".to_string());
+        doc.toggle_layer_visible(hid_id);
+        doc.set_active_layer(sol_id);
+
+        // Layer 0 (Visible, Unlocked, Export): Blue ink + heading
+        let mut f_base = FillableField::new(
+            0,
+            Rect::new(56.0, 74.0, 420.0, 34.0),
+            FieldType::SingleLineText,
+            FieldSource::Manual,
+        );
+        f_base.value = "Layer 0 (Base Notes): Visible + Exported".to_string();
+        f_base.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 13.0, None));
+        f_base.layer_id = 0;
+        doc.pages[0].fields.push(f_base);
+        let mut s_base = make_stroke(
+            1,
+            &[(70.0, 150.0), (220.0, 190.0), (390.0, 145.0)],
+            [28, 113, 216, 255],
+            3.5,
+        );
+        s_base.layer_id = 0;
+        doc.pages[0].strokes.push(s_base);
+
+        // Layer 1 (Solutions — Visible, Locked, No-Export): Red solution box + ink
+        let mut f_sol = FillableField::new(
+            0,
+            Rect::new(56.0, 230.0, 420.0, 36.0),
+            FieldType::SingleLineText,
+            FieldSource::Manual,
+        );
+        f_sol.value = "Layer 1 (Solutions): Visible + Locked + Export OFF".to_string();
+        f_sol.font_hint = Some(FontHint::new(FontFamilyHint::Sans, 13.0, None));
+        f_sol.layer_id = sol_id;
+        doc.pages[0].fields.push(f_sol);
+        let mut s_sol = make_stroke(
+            2,
+            &[(70.0, 310.0), (240.0, 290.0), (410.0, 330.0)],
+            [214, 42, 52, 255],
+            3.5,
+        );
+        s_sol.layer_id = sol_id;
+        doc.pages[0].strokes.push(s_sol);
+
+        // Layer 2 (Hidden Draft — HIDDEN): Giant bright green stroke that MUST NOT render!
+        let mut s_hid = make_stroke(
+            3,
+            &[(60.0, 430.0), (480.0, 430.0)],
+            [24, 230, 64, 255],
+            14.0,
+        );
+        s_hid.layer_id = hid_id;
+        doc.pages[0].strokes.push(s_hid);
+        doc.bump_revision();
+
+        let mut ctrl = AppController::new(&cfg);
+        ctrl.zoom = 0.96;
+        ctrl.pan_x = 40.0;
+        ctrl.layers_panel_open = true;
+
+        let mut state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        state.extras.layers_panel_open = true;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "20_layers_panel_selective_visibility.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (lp_panel, lp_hits) = layers_panel_hit_rects(
+            W as f32,
+            H as f32,
+            false,
+            true,
+            true,
+            false,
+            248.0,
+            false,
+            (280.0, 480.0),
+            &doc,
+        );
+        let (lr, _) = left_rail_panel_and_tab_rects(W as f32, H as f32, false);
+        let (ri, _) = right_inspector_panel_and_tab_rects(W as f32, H as f32, false, 248.0, false, (280.0, 480.0));
+        let status_r = Rect::new(0.0, H as f32 - STATUSLINE_HEIGHT, W as f32, STATUSLINE_HEIGHT);
+        let ov_lr = rect_overlap_area(lp_panel, lr);
+        let ov_ri = rect_overlap_area(lp_panel, ri);
+        let ov_st = rect_overlap_area(lp_panel, status_r);
+        // Verify ZERO bright-green pixels from the hidden layer leaked onto the canvas!
+        let mut leaked_green = 0usize;
+        for px in buf.chunks_exact(4) {
+            if px[1] > 195 && px[2] < 60 && px[0] < 90 {
+                leaked_green += 1;
+            }
+        }
+        let ok = lp_hits.len() >= 14
+            && ov_lr == 0.0
+            && ov_ri == 0.0
+            && ov_st == 0.0
+            && leaked_green == 0;
+        record_check(
+            "20_layers_panel_selective_visibility",
+            shot,
+            ok,
+            format!(
+                "hits={}, lp∩lr={ov_lr:.1}, lp∩ri={ov_ri:.1}, lp∩st={ov_st:.1}, leaked_green={leaked_green}",
+                lp_hits.len()
+            ),
         );
     }
 

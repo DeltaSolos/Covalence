@@ -8,9 +8,9 @@ use crate::engine::grammar::CheckLanguage;
 use crate::model::{
     eval_pressure_curve, is_scratch_out_gesture, polygon_bbox, recognize_or_smooth, Document,
     FieldId, FieldSource, FieldType, FillableField, GeometrySnapLock, GeometryToolKind,
-    GeometryToolState, MarginExpansion, McpPolicy, PageGuide, PageState, Point, ProposalKind,
-    RecognizedDrawing, Rect, Shape, SideCanvasSide, Stroke, StrokePoint, StrokeStyle, StrokeTool,
-    UndoAction, PRESSURE_CURVE_FIRM, PRESSURE_CURVE_LINEAR, PRESSURE_CURVE_SOFT,
+    GeometryToolState, MarginExpansion, McpPolicy, PageCrop, PageGuide, PageKind, PageState, Point,
+    ProposalKind, RecognizedDrawing, Rect, Shape, SideCanvasSide, Stroke, StrokePoint, StrokeStyle,
+    StrokeTool, UndoAction, PRESSURE_CURVE_FIRM, PRESSURE_CURVE_LINEAR, PRESSURE_CURVE_SOFT,
 };
 use crate::model::shape::QuickShapeTool;
 
@@ -296,6 +296,13 @@ pub enum AppCommand {
     UpdateStamp { index: usize, name: String, icon: StampIcon },
     DeleteStamp { index: usize },
     PlaceStamp { page_index: usize, center: Point, stamp: StampTemplate },
+    ToggleSmartSpread,
+    CreateNewNote {
+        guide: PageGuide,
+        size: crate::storage::NotebookPageSize,
+        name: Option<String>,
+    },
+    ToggleLayersPanel,
 }
 
 /// Active browser-style text selection over PDF/OCR text in Normal mode.
@@ -479,6 +486,31 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         name: "pages",
         args: "",
         description: "Open Page Organizer modal (rotate, insert, reorder, delete)",
+    },
+    CommandSpec {
+        name: "spread",
+        args: "",
+        description: "Toggle smart size-aware multi-page spread layout",
+    },
+    CommandSpec {
+        name: "new-note",
+        args: "[guide] [size]",
+        description: "Create & open a standalone notebook (blank/ruled/dots/graph/cornell/hex/iso/mm)",
+    },
+    CommandSpec {
+        name: "layers",
+        args: "",
+        description: "Toggle floating Multi-Layer Annotations panel",
+    },
+    CommandSpec {
+        name: "layer",
+        args: "<name>",
+        description: "Add or switch to a named annotation layer",
+    },
+    CommandSpec {
+        name: "guide",
+        args: "<kind>",
+        description: "Set page/margin guide (blank/dots/ruled/graph/cornell/hex/iso/mm)",
     },
     CommandSpec {
         name: "rotate",
@@ -835,8 +867,15 @@ pub struct AppController {
     drag_move_total: Point,
     eraser_session_active: bool,
 
-    // Margin drag handle state: `(locked_page_index, edge, orig_margins, start_pt, is_screen_space)`
-    dragging_margin: Option<(usize, MarginEdge, MarginExpansion, Point, bool)>,
+    // Margin / manual crop drag handle state
+    dragging_margin: Option<MarginDragState>,
+    /// Inline Restore-vs-Expand choice popover shown after releasing an outward drag on a cropped edge:
+    /// `(page_index, edge, outward_delta_pt)`.
+    pub pending_crop_choice: Option<(usize, MarginEdge, f32)>,
+    /// Multi-Layer Annotations floating panel state.
+    pub layers_panel_open: bool,
+    pub renaming_layer_id: Option<u32>,
+    pub renaming_layer_text: String,
     /// Inter-page click-to-insert note page state (`Some(after_page_idx)` when waiting for first typed char).
     pub pending_gap_insert_after: Option<usize>,
 
@@ -1006,6 +1045,10 @@ impl AppController {
             drag_move_total: Point::new(0.0, 0.0),
             eraser_session_active: false,
             dragging_margin: None,
+            pending_crop_choice: None,
+            layers_panel_open: false,
+            renaming_layer_id: None,
+            renaming_layer_text: String::new(),
             pending_gap_insert_after: None,
             dragging_field_move: None,
             dragging_field_resize: None,
@@ -1395,6 +1438,7 @@ impl AppController {
                     StrokePoint::new(r.x, mid_y, 1.0, 0.0, 0.0),
                     StrokePoint::new(r.right(), mid_y, 1.0, 0.0, 0.0),
                 ],
+                layer_id: doc.active_layer_id,
             };
             actions.push(UndoAction::AddStroke { page_index, stroke });
         }
@@ -1518,8 +1562,21 @@ impl AppController {
     }
 
     pub fn active_margin_drag(&self) -> Option<(usize, MarginEdge)> {
-        self.dragging_margin
-            .map(|(pidx, edge, _, _, _)| (pidx, edge))
+        self.dragging_margin.map(|st| (st.page_index, st.edge))
+    }
+
+    /// Pending outward drag preview on an already-cropped edge `(page_index, edge_code, delta_pt)`.
+    pub fn pending_crop_outward_preview(&self) -> Option<(usize, u8, f32)> {
+        self.dragging_margin.and_then(|st| {
+            (st.pending_outward_delta > 0.5)
+                .then_some((st.page_index, edge_to_u8(st.edge), st.pending_outward_delta))
+        })
+    }
+
+    /// Pending Restore-vs-Expand choice popover `(page_index, edge_code, delta_pt)`.
+    pub fn crop_choice_popover_state(&self) -> Option<(usize, u8, f32)> {
+        self.pending_crop_choice
+            .map(|(pidx, edge, delta)| (pidx, edge_to_u8(edge), delta))
     }
 
     /// Returns true while dragging a page margin edge.
@@ -1527,7 +1584,7 @@ impl AppController {
         self.dragging_margin.is_some()
     }
 
-    /// Starts a screen-space margin edge drag locked to `page_index` so dragging upward across
+    /// Starts a screen-space margin/crop edge drag locked to `page_index` so dragging upward across
     /// a page above NEVER loses its page lock or feedback-loops!
     pub fn begin_margin_drag_screen(
         &mut self,
@@ -1539,52 +1596,296 @@ impl AppController {
     ) -> bool {
         self.unfocus_text_field(doc);
         self.pending_gap_insert_after = None;
+        self.pending_crop_choice = None;
         if let Some(pg) = doc.pages.get_mut(page_index) {
+            let orig_guide = pg.margin_guide;
             if pg.margins == MarginExpansion::ZERO && pg.margin_guide == PageGuide::Blank {
                 pg.margin_guide = config.default_margin_guide;
             }
             self.page_index = page_index;
-            self.dragging_margin = Some((page_index, edge, pg.margins, screen_pt, true));
+            self.dragging_margin = Some(MarginDragState {
+                page_index,
+                edge,
+                orig_margins: pg.margins,
+                orig_crop: pg.crop,
+                orig_guide,
+                start_pt: screen_pt,
+                is_screen_space: true,
+                pending_outward_delta: 0.0,
+            });
             true
         } else {
             false
         }
     }
 
-    /// Updates a screen-space margin edge drag using pure screen-pixel deltas (`delta / zoom`),
-    /// compensating `pan_y` when expanding `Top` so the page content stays rock-steady while the
-    /// top margin grows cleanly upward!
+    /// Updates a screen-space margin/crop edge drag using pure screen-pixel deltas (`delta / zoom`):
+    /// - Dragging inward shrinks `margins.<edge>` to `0`, then smoothly increases `crop.<edge>`.
+    /// - Dragging an already-cropped edge (`crop > 0.5 && margins == 0`) outward previews the
+    ///   outward delta and opens the `Restore PDF` vs `Expand` choice popover on release.
+    /// - Dragging an uncropped edge outward expands `margins.<edge>` immediately (zero popup!).
     pub fn update_margin_drag_screen(&mut self, doc: &mut Document, screen_pt: Point) -> bool {
-        let Some((pidx, edge, orig_m, start_screen, true)) = self.dragging_margin else {
+        let Some(mut st) = self.dragging_margin else {
             return false;
         };
-        let z = self.zoom.max(0.25);
-        let dx_pt = (screen_pt.x - start_screen.x) / z;
-        let dy_pt = (screen_pt.y - start_screen.y) / z;
-        let mut m = orig_m;
-        match edge {
-            MarginEdge::Left => m.left = (orig_m.left - dx_pt).max(0.0),
-            MarginEdge::Right => m.right = (orig_m.right + dx_pt).max(0.0),
-            MarginEdge::Top => m.top = (orig_m.top - dy_pt).max(0.0),
-            MarginEdge::Bottom => m.bottom = (orig_m.bottom + dy_pt).max(0.0),
+        if !st.is_screen_space {
+            return false;
         }
-        if let Some(pg) = doc.pages.get_mut(pidx) {
-            let prev_top = pg.margins.top;
+        let z = self.zoom.max(0.25);
+        let dx_pt = (screen_pt.x - st.start_pt.x) / z;
+        let dy_pt = (screen_pt.y - st.start_pt.y) / z;
+        let outward_delta = match st.edge {
+            MarginEdge::Left => -dx_pt,
+            MarginEdge::Right => dx_pt,
+            MarginEdge::Top => -dy_pt,
+            MarginEdge::Bottom => dy_pt,
+        };
+        if let Some(pg) = doc.pages.get_mut(st.page_index) {
+            let prev_top_offset = pg.margins.top - pg.crop.top;
+            let (orig_m_edge, orig_c_edge) = match st.edge {
+                MarginEdge::Left => (st.orig_margins.left, st.orig_crop.left),
+                MarginEdge::Right => (st.orig_margins.right, st.orig_crop.right),
+                MarginEdge::Top => (st.orig_margins.top, st.orig_crop.top),
+                MarginEdge::Bottom => (st.orig_margins.bottom, st.orig_crop.bottom),
+            };
+            let mut m = st.orig_margins;
+            let mut c = st.orig_crop;
+            if orig_c_edge > 0.5 && orig_m_edge <= 0.5 && outward_delta > 0.0 {
+                st.pending_outward_delta = outward_delta;
+            } else {
+                st.pending_outward_delta = 0.0;
+                let net = orig_m_edge + outward_delta;
+                if net >= 0.0 {
+                    match st.edge {
+                        MarginEdge::Left => m.left = net,
+                        MarginEdge::Right => m.right = net,
+                        MarginEdge::Top => m.top = net,
+                        MarginEdge::Bottom => m.bottom = net,
+                    }
+                } else {
+                    let extra_crop = -net;
+                    match st.edge {
+                        MarginEdge::Left => {
+                            m.left = 0.0;
+                            c.left = orig_c_edge + extra_crop;
+                        }
+                        MarginEdge::Right => {
+                            m.right = 0.0;
+                            c.right = orig_c_edge + extra_crop;
+                        }
+                        MarginEdge::Top => {
+                            m.top = 0.0;
+                            c.top = orig_c_edge + extra_crop;
+                        }
+                        MarginEdge::Bottom => {
+                            m.bottom = 0.0;
+                            c.bottom = orig_c_edge + extra_crop;
+                        }
+                    }
+                    c.clamp_for_base(pg.effective_base_width(), pg.effective_base_height());
+                }
+            }
             pg.margins = m;
-            if edge == MarginEdge::Top {
-                let d_top = m.top - prev_top;
+            pg.crop = c;
+            if st.edge == MarginEdge::Top {
+                let new_top_offset = pg.margins.top - pg.crop.top;
+                let d_top = new_top_offset - prev_top_offset;
                 if d_top.abs() > 1e-4 {
                     self.pan_y -= d_top * z;
                 }
             }
             if pg.is_dynamic_note {
-                // Keep the note text box synchronously stretched across the full expanded page!
                 pg.sync_dynamic_note_layout();
             }
+            self.dragging_margin = Some(st);
             doc.bump_revision();
             return true;
         }
         false
+    }
+
+    /// Commits a choice from the cropped-edge Restore-vs-Expand popover as ONE undoable step.
+    pub fn apply_crop_choice(
+        &mut self,
+        doc: &mut Document,
+        choice: crate::render::CropChoiceHit,
+    ) -> bool {
+        let Some((pidx, edge, delta)) = self.pending_crop_choice.take() else {
+            return false;
+        };
+        if choice == crate::render::CropChoiceHit::Cancel {
+            return true;
+        }
+        let Some(pg) = doc.pages.get(pidx) else {
+            return false;
+        };
+        let old_margins = pg.margins;
+        let old_crop = pg.crop;
+        let old_guide = pg.margin_guide;
+        let mut new_margins = old_margins;
+        let mut new_crop = old_crop;
+        let mut new_guide = old_guide;
+        let z = self.zoom.max(0.25);
+
+        match choice {
+            crate::render::CropChoiceHit::RestorePdf => {
+                match edge {
+                    MarginEdge::Left => {
+                        let rem = old_crop.left - delta;
+                        if rem >= 0.0 {
+                            new_crop.left = rem;
+                        } else {
+                            new_crop.left = 0.0;
+                            new_margins.left = -rem;
+                        }
+                    }
+                    MarginEdge::Right => {
+                        let rem = old_crop.right - delta;
+                        if rem >= 0.0 {
+                            new_crop.right = rem;
+                        } else {
+                            new_crop.right = 0.0;
+                            new_margins.right = -rem;
+                        }
+                    }
+                    MarginEdge::Top => {
+                        let rem = old_crop.top - delta;
+                        if rem >= 0.0 {
+                            new_crop.top = rem;
+                        } else {
+                            new_crop.top = 0.0;
+                            new_margins.top = -rem;
+                        }
+                    }
+                    MarginEdge::Bottom => {
+                        let rem = old_crop.bottom - delta;
+                        if rem >= 0.0 {
+                            new_crop.bottom = rem;
+                        } else {
+                            new_crop.bottom = 0.0;
+                            new_margins.bottom = -rem;
+                        }
+                    }
+                }
+                self.set_toast("Restored cropped PDF region");
+            }
+            crate::render::CropChoiceHit::ExpandGuide(g) => {
+                match edge {
+                    MarginEdge::Left => new_margins.left += delta,
+                    MarginEdge::Right => new_margins.right += delta,
+                    MarginEdge::Top => new_margins.top += delta,
+                    MarginEdge::Bottom => new_margins.bottom += delta,
+                }
+                new_guide = g;
+                self.set_toast(format!("Expanded cropped edge ({})", g.label()));
+            }
+            crate::render::CropChoiceHit::Cancel => return true,
+        }
+
+        if edge == MarginEdge::Top {
+            let old_off = old_margins.top - old_crop.top;
+            let new_off = new_margins.top - new_crop.top;
+            self.pan_y -= (new_off - old_off) * z;
+        }
+        doc.execute(UndoAction::SetPageMarginsAndCrop {
+            page_index: pidx,
+            old_margins,
+            new_margins,
+            old_crop,
+            new_crop,
+            old_guide,
+            new_guide,
+        });
+        true
+    }
+
+    pub fn cancel_crop_choice(&mut self) -> bool {
+        self.pending_crop_choice.take().is_some()
+    }
+
+    /// Handles a click on the floating `LAYERS` panel cleanly with undoable layer operations.
+    pub fn handle_layers_panel_hit(
+        &mut self,
+        doc: &mut Document,
+        hit: crate::render::LayersPanelHit,
+    ) -> AppCommand {
+        use crate::render::LayersPanelHit;
+        match hit {
+            LayersPanelHit::Close => {
+                self.layers_panel_open = false;
+                self.renaming_layer_id = None;
+                self.renaming_layer_text.clear();
+            }
+            LayersPanelHit::AddLayer => {
+                let id = doc.add_layer(String::new());
+                let name = doc
+                    .layer_by_id(id)
+                    .map(|l| l.name.clone())
+                    .unwrap_or_else(|| format!("Layer {id}"));
+                self.set_toast(format!("Added layer '{name}'"));
+            }
+            LayersPanelHit::SelectLayer(id) => {
+                if doc.set_active_layer(id) {
+                    let name = doc.active_layer().name.clone();
+                    self.set_toast(format!("Active layer: {name}"));
+                }
+            }
+            LayersPanelHit::ToggleVisible(id) => {
+                doc.toggle_layer_visible(id);
+                if let Some(l) = doc.layer_by_id(id) {
+                    self.set_toast(format!(
+                        "Layer '{}': {}",
+                        l.name,
+                        if l.visible { "Visible" } else { "Hidden" }
+                    ));
+                }
+            }
+            LayersPanelHit::ToggleLocked(id) => {
+                doc.toggle_layer_locked(id);
+                if let Some(l) = doc.layer_by_id(id) {
+                    self.set_toast(format!(
+                        "Layer '{}': {}",
+                        l.name,
+                        if l.locked { "Locked" } else { "Unlocked" }
+                    ));
+                }
+            }
+            LayersPanelHit::ToggleExport(id) => {
+                doc.toggle_layer_export(id);
+                if let Some(l) = doc.layer_by_id(id) {
+                    self.set_toast(format!(
+                        "Layer '{}': {}",
+                        l.name,
+                        if l.export { "Included in export" } else { "Excluded from export" }
+                    ));
+                }
+            }
+            LayersPanelHit::RenameLayer(id) => {
+                if let Some(l) = doc.layer_by_id(id) {
+                    self.renaming_layer_id = Some(id);
+                    self.renaming_layer_text = l.name.clone();
+                }
+            }
+            LayersPanelHit::DeleteLayer(id) => match doc.delete_layer(id) {
+                Ok(()) => self.set_toast("Deleted layer (Ctrl+Z to undo)"),
+                Err(e) => self.set_toast(e),
+            },
+        }
+        AppCommand::Redraw
+    }
+
+    /// Checks whether the active annotation layer can be drawn/edited on; sets a clear toast if blocked.
+    fn check_active_layer_editable(&mut self, doc: &Document) -> bool {
+        let layer = doc.active_layer();
+        if !layer.visible {
+            self.set_toast(format!("Layer '{}' is hidden — unhide or switch layer", layer.name));
+            return false;
+        }
+        if layer.locked {
+            self.set_toast(format!("Layer '{}' is locked — unlock or switch layer", layer.name));
+            return false;
+        }
+        true
     }
 
     /// Commits a pending inter-page click-to-insert note page by inserting a compact (~1 line tall)
@@ -1663,10 +1964,14 @@ impl AppController {
             .pages
             .get(self.page_index)
             .and_then(|p| p.find_field(&fid))
-            .map(|f| f.deleted);
-        let Some(old_deleted) = exists else {
+            .map(|f| (f.deleted, f.layer_id));
+        let Some((old_deleted, layer_id)) = exists else {
             return false;
         };
+        if !doc.is_layer_editable(layer_id) {
+            self.set_toast("Cannot delete field on hidden or locked layer");
+            return false;
+        }
         if self.mode == AppMode::Insert {
             self.commit_insert_undo(doc);
             self.exit_to_idle();
@@ -1945,6 +2250,43 @@ impl AppController {
     ) -> AppCommand {
         // Clear stale transient toast on keypress
         self.status_toast = None;
+
+        // Inline layer rename input inside the floating LAYERS panel
+        if let Some(lid) = self.renaming_layer_id {
+            match key {
+                KeyInput::Escape => {
+                    self.renaming_layer_id = None;
+                    self.renaming_layer_text.clear();
+                    return AppCommand::Redraw;
+                }
+                KeyInput::Enter => {
+                    let new_name = self.renaming_layer_text.trim().to_string();
+                    self.renaming_layer_id = None;
+                    self.renaming_layer_text.clear();
+                    if !new_name.is_empty() && doc.rename_layer(lid, new_name.clone()) {
+                        self.set_toast(format!("Renamed layer to '{new_name}'"));
+                    }
+                    return AppCommand::Redraw;
+                }
+                KeyInput::Backspace => {
+                    self.renaming_layer_text.pop();
+                    return AppCommand::Redraw;
+                }
+                KeyInput::Char(ch) if !mods.ctrl && !mods.alt && !ch.is_control() => {
+                    if self.renaming_layer_text.chars().count() < 32 {
+                        self.renaming_layer_text.push(ch);
+                    }
+                    return AppCommand::Redraw;
+                }
+                _ => return AppCommand::None,
+            }
+        }
+
+        // Inline Cropped-Edge Restore-vs-Expand choice popover: Escape cancels cleanly
+        if self.pending_crop_choice.is_some() && key == KeyInput::Escape {
+            self.pending_crop_choice = None;
+            return AppCommand::Redraw;
+        }
 
         // Close confirmation dialog takes highest priority while open
         if self.close_confirm_open {
@@ -2582,6 +2924,11 @@ impl AppController {
                 "Click or press Enter to open interactive Bézier pressure curve graph".into(),
             ),
             (
+                "Smart multi-page spread".into(),
+                if config.smart_spread { "On" } else { "Off" }.into(),
+                "Smart 2-up & compact-page packing based on default page size (:spread)".into(),
+            ),
+            (
                 "Wacom ExpressKey 1".into(),
                 config.express_keys[0].label().into(),
                 "Click or Enter to cycle pad button 1 action".into(),
@@ -2651,13 +2998,13 @@ impl AppController {
         delta: i32,
     ) -> AppCommand {
         let dir = if delta < 0 { -1 } else { 1 };
-        if row != 25 {
+        if row != 26 {
             self.reset_colors_armed = false;
         }
-        if row != 26 {
+        if row != 27 {
             self.revert_save_armed = false;
         }
-        if row != 27 {
+        if row != 28 {
             self.revert_orig_armed = false;
         }
         match row {
@@ -2839,15 +3186,24 @@ impl AppController {
                 self.pressure_curve_open = true;
                 self.pressure_curve_dragging = None;
             }
-            21..=24 => {
-                let idx = row - 21;
+            21 => {
+                config.smart_spread = !config.smart_spread;
+                let _ = config.save_default();
+                self.set_toast(if config.smart_spread {
+                    "Smart multi-page spread enabled"
+                } else {
+                    "Single-column continuous layout enabled"
+                });
+            }
+            22..=25 => {
+                let idx = row - 22;
                 config.express_keys[idx] = if dir < 0 {
                     config.express_keys[idx].prev_cycle()
                 } else {
                     config.express_keys[idx].next_cycle()
                 };
             }
-            25 => {
+            26 => {
                 if !self.reset_colors_armed {
                     self.reset_colors_armed = true;
                     self.set_toast(
@@ -2860,7 +3216,7 @@ impl AppController {
                     self.set_toast("Reset all pen & highlighter colors to defaults");
                 }
             }
-            26 => {
+            27 => {
                 if !self.revert_save_armed {
                     self.revert_save_armed = true;
                     self.set_toast("WARNING: Discards unsaved changes — click/Enter again to confirm");
@@ -2870,7 +3226,7 @@ impl AppController {
                     return AppCommand::RevertLastSave;
                 }
             }
-            27 => {
+            28 => {
                 if !self.revert_orig_armed {
                     self.revert_orig_armed = true;
                     self.set_toast(
@@ -5493,7 +5849,8 @@ impl AppController {
             return AppCommand::Redraw;
         }
         // While actively dragging a page margin edge, keys 1..4 switch expanded margin guide live
-        if let Some((drag_page, _, _, _, _)) = self.dragging_margin {
+        if let Some(st) = self.dragging_margin {
+            let drag_page = st.page_index;
             match key {
                 KeyInput::Char('1') => {
                     self.set_page_margin_guide(doc, drag_page, PageGuide::Blank);
@@ -6905,6 +7262,63 @@ impl AppController {
                 self.pages_selected = self.page_index;
                 AppCommand::Redraw
             }
+            "spread" => AppCommand::ToggleSmartSpread,
+            "new-note" | "newnote" | "notebook" => {
+                let mut guide = PageGuide::Ruled;
+                let mut size = crate::storage::NotebookPageSize::A4;
+                let mut name: Option<String> = None;
+                for arg in rest {
+                    if let Some(g) = PageGuide::from_str_opt(arg) {
+                        guide = g;
+                    } else if let Some(s) = crate::storage::NotebookPageSize::from_str_opt(arg) {
+                        size = s;
+                    } else {
+                        name = Some(arg.to_string());
+                    }
+                }
+                AppCommand::CreateNewNote { guide, size, name }
+            }
+            "layers" => AppCommand::ToggleLayersPanel,
+            "layer" => {
+                let arg = rest.join(" ").trim().to_string();
+                if arg.is_empty() {
+                    AppCommand::ToggleLayersPanel
+                } else if let Some(existing) = doc
+                    .layers
+                    .iter()
+                    .find(|l| l.name.eq_ignore_ascii_case(&arg))
+                    .map(|l| (l.id, l.name.clone()))
+                {
+                    doc.set_active_layer(existing.0);
+                    self.set_toast(format!("Switched to layer '{}'", existing.1));
+                    AppCommand::Redraw
+                } else {
+                    doc.add_layer(arg.clone());
+                    self.set_toast(format!("Created & activated layer '{arg}'"));
+                    AppCommand::Redraw
+                }
+            }
+            "guide" => {
+                if let Some(arg) = rest.first() {
+                    if let Some(g) = PageGuide::from_str_opt(arg) {
+                        self.set_page_margin_guide(doc, self.page_index, g);
+                        if let Some(pg) = doc.pages.get_mut(self.page_index) {
+                            if let PageKind::BlankInserted { ref mut guide } = pg.kind {
+                                *guide = g;
+                            }
+                            doc.bump_revision();
+                        }
+                        self.set_toast(format!("Page guide set to {}", g.label()));
+                    } else {
+                        self.set_toast(
+                            "Unknown guide (use: blank, dots, ruled, graph, cornell, hex, iso, mm)",
+                        );
+                    }
+                } else {
+                    self.set_toast("Usage: :guide blank|dots|ruled|graph|cornell|hex|iso|mm");
+                }
+                AppCommand::Redraw
+            }
             "rotate" => {
                 let delta = rest
                     .first()
@@ -7312,6 +7726,9 @@ impl AppController {
                 match effective_tool {
                     PenToolKind::Cursor | PenToolKind::Select | PenToolKind::Geometry => {}
                     PenToolKind::Pen => {
+                        if !self.check_active_layer_editable(doc) {
+                            return AppCommand::Redraw;
+                        }
                         let start_pt = self.begin_stroke_snapping(page_pos);
                         let curved_p = eval_pressure_curve(pressure, config.pressure_curve);
                         let id = doc.alloc_id();
@@ -7327,9 +7744,13 @@ impl AppController {
                             points: vec![StrokePoint::new(
                                 start_pt.x, start_pt.y, curved_p, tilt_x, tilt_y,
                             )],
+                            layer_id: doc.active_layer_id,
                         });
                     }
                     PenToolKind::Highlighter => {
+                        if !self.check_active_layer_editable(doc) {
+                            return AppCommand::Redraw;
+                        }
                         let start_pt = self.begin_stroke_snapping(page_pos);
                         let id = doc.alloc_id();
                         self.active_stroke = Some(Stroke {
@@ -7342,6 +7763,7 @@ impl AppController {
                             points: vec![StrokePoint::new(
                                 start_pt.x, start_pt.y, 1.0, tilt_x, tilt_y,
                             )],
+                            layer_id: doc.active_layer_id,
                         });
                     }
                     PenToolKind::Eraser => {
@@ -7352,10 +7774,16 @@ impl AppController {
                     }
                     PenToolKind::Pan => {}
                     PenToolKind::TextField => {
+                        if !self.check_active_layer_editable(doc) {
+                            return AppCommand::Redraw;
+                        }
                         self.draft_field_start = Some(page_pos);
                         self.draft_field_rect = Some(Rect::new(page_pos.x, page_pos.y, 0.0, 0.0));
                     }
                     PenToolKind::Shape(_) => {
+                        if !self.check_active_layer_editable(doc) {
+                            return AppCommand::Redraw;
+                        }
                         self.draft_shape_start = Some(page_pos);
                     }
                     PenToolKind::Laser => {
@@ -7583,11 +8011,22 @@ impl AppController {
         // Check if grabbing one of the 4 always-visible page margin edge handles
         if let Some(edge) = self.hit_test_margin_edge(doc, page_pos) {
             self.unfocus_text_field(doc);
+            self.pending_crop_choice = None;
             if let Some(pg) = doc.pages.get_mut(self.page_index) {
+                let orig_guide = pg.margin_guide;
                 if pg.margins == MarginExpansion::ZERO && pg.margin_guide == PageGuide::Blank {
                     pg.margin_guide = config.default_margin_guide;
                 }
-                self.dragging_margin = Some((self.page_index, edge, pg.margins, page_pos, false));
+                self.dragging_margin = Some(MarginDragState {
+                    page_index: self.page_index,
+                    edge,
+                    orig_margins: pg.margins,
+                    orig_crop: pg.crop,
+                    orig_guide,
+                    start_pt: page_pos,
+                    is_screen_space: false,
+                    pending_outward_delta: 0.0,
+                });
                 return AppCommand::Redraw;
             }
         }
@@ -7596,6 +8035,9 @@ impl AppController {
         // clicking or dragging places the new text box right at the cursor and dismisses all hints!
         if self.pen_tool == PenToolKind::TextField && (self.hint_mode || self.mode == AppMode::Pen)
         {
+            if !self.check_active_layer_editable(doc) {
+                return AppCommand::Redraw;
+            }
             self.unfocus_text_field(doc);
             self.draft_field_start = Some(page_pos);
             self.draft_field_rect = Some(Rect::new(page_pos.x, page_pos.y, 0.0, 0.0));
@@ -7609,6 +8051,9 @@ impl AppController {
             match self.pen_tool {
                 PenToolKind::Cursor => {}
                 PenToolKind::Pen => {
+                    if !self.check_active_layer_editable(doc) {
+                        return AppCommand::Redraw;
+                    }
                     let start_pt = self.begin_stroke_snapping(page_pos);
                     let id = doc.alloc_id();
                     self.shape_snap_active = mods.ctrl;
@@ -7622,9 +8067,13 @@ impl AppController {
                         color: self.active_pen_color(config),
                         base_width: self.active_pen_width(config),
                         points: vec![StrokePoint::new(start_pt.x, start_pt.y, 0.55, 0.0, 0.0)],
+                        layer_id: doc.active_layer_id,
                     });
                 }
                 PenToolKind::Highlighter => {
+                    if !self.check_active_layer_editable(doc) {
+                        return AppCommand::Redraw;
+                    }
                     let start_pt = self.begin_stroke_snapping(page_pos);
                     let id = doc.alloc_id();
                     self.active_stroke = Some(Stroke {
@@ -7635,6 +8084,7 @@ impl AppController {
                         color: self.active_hl_color(config),
                         base_width: self.active_hl_width(config),
                         points: vec![StrokePoint::new(start_pt.x, start_pt.y, 1.0, 0.0, 0.0)],
+                        layer_id: doc.active_layer_id,
                     });
                 }
                 PenToolKind::Eraser => {
@@ -7645,6 +8095,9 @@ impl AppController {
                 }
                 PenToolKind::Pan => {}
                 PenToolKind::TextField => {
+                    if !self.check_active_layer_editable(doc) {
+                        return AppCommand::Redraw;
+                    }
                     self.draft_field_start = Some(page_pos);
                     self.draft_field_rect = Some(Rect::new(page_pos.x, page_pos.y, 0.0, 0.0));
                 }
@@ -7822,7 +8275,7 @@ impl AppController {
             if let Some(hit) = page
                 .active_fields()
                 .into_iter()
-                .find(|f| f.rect.contains_point(page_pos))
+                .find(|f| doc.is_layer_editable(f.layer_id) && f.rect.contains_point(page_pos))
                 .cloned()
             {
                 self.text_selection = None;
@@ -8723,17 +9176,61 @@ impl AppController {
     ) -> AppCommand {
         self.hover_page_pos = Some(page_pos);
 
-        if let Some((pidx, edge, orig_m, start_pos, is_screen)) = self.dragging_margin {
-            if left_down && !is_screen {
-                let mut m = orig_m;
-                match edge {
-                    MarginEdge::Left => m.left = (orig_m.left + (start_pos.x - page_pos.x)).max(0.0),
-                    MarginEdge::Right => m.right = (orig_m.right + (page_pos.x - start_pos.x)).max(0.0),
-                    MarginEdge::Top => m.top = (orig_m.top + (start_pos.y - page_pos.y)).max(0.0),
-                    MarginEdge::Bottom => m.bottom = (orig_m.bottom + (page_pos.y - start_pos.y)).max(0.0),
-                }
-                if let Some(pg) = doc.pages.get_mut(pidx) {
+        if let Some(mut st) = self.dragging_margin {
+            if left_down && !st.is_screen_space {
+                let outward_delta = match st.edge {
+                    MarginEdge::Left => st.start_pt.x - page_pos.x,
+                    MarginEdge::Right => page_pos.x - st.start_pt.x,
+                    MarginEdge::Top => st.start_pt.y - page_pos.y,
+                    MarginEdge::Bottom => page_pos.y - st.start_pt.y,
+                };
+                if let Some(pg) = doc.pages.get_mut(st.page_index) {
+                    let (orig_m_edge, orig_c_edge) = match st.edge {
+                        MarginEdge::Left => (st.orig_margins.left, st.orig_crop.left),
+                        MarginEdge::Right => (st.orig_margins.right, st.orig_crop.right),
+                        MarginEdge::Top => (st.orig_margins.top, st.orig_crop.top),
+                        MarginEdge::Bottom => (st.orig_margins.bottom, st.orig_crop.bottom),
+                    };
+                    let mut m = st.orig_margins;
+                    let mut c = st.orig_crop;
+                    if orig_c_edge > 0.5 && orig_m_edge <= 0.5 && outward_delta > 0.0 {
+                        st.pending_outward_delta = outward_delta;
+                    } else {
+                        st.pending_outward_delta = 0.0;
+                        let net = orig_m_edge + outward_delta;
+                        if net >= 0.0 {
+                            match st.edge {
+                                MarginEdge::Left => m.left = net,
+                                MarginEdge::Right => m.right = net,
+                                MarginEdge::Top => m.top = net,
+                                MarginEdge::Bottom => m.bottom = net,
+                            }
+                        } else {
+                            let extra_crop = -net;
+                            match st.edge {
+                                MarginEdge::Left => {
+                                    m.left = 0.0;
+                                    c.left = orig_c_edge + extra_crop;
+                                }
+                                MarginEdge::Right => {
+                                    m.right = 0.0;
+                                    c.right = orig_c_edge + extra_crop;
+                                }
+                                MarginEdge::Top => {
+                                    m.top = 0.0;
+                                    c.top = orig_c_edge + extra_crop;
+                                }
+                                MarginEdge::Bottom => {
+                                    m.bottom = 0.0;
+                                    c.bottom = orig_c_edge + extra_crop;
+                                }
+                            }
+                            c.clamp_for_base(pg.effective_base_width(), pg.effective_base_height());
+                        }
+                    }
                     pg.margins = m;
+                    pg.crop = c;
+                    self.dragging_margin = Some(st);
                     doc.bump_revision();
                 }
                 return AppCommand::Redraw;
@@ -9020,12 +9517,22 @@ impl AppController {
             return AppCommand::Redraw;
         }
 
-        if let Some((pidx, _edge, orig_m, _start, _)) = self.dragging_margin.take() {
-            if let Some(pg) = doc.pages.get(pidx) {
+        if let Some(st) = self.dragging_margin.take() {
+            if st.pending_outward_delta >= 4.0 {
+                self.pending_crop_choice = Some((st.page_index, st.edge, st.pending_outward_delta));
+            } else if let Some(pg) = doc.pages.get(st.page_index) {
                 let final_m = pg.margins;
-                if final_m != orig_m {
-                    doc.undo_stack.push(UndoAction::SetMargins {
-                        changes: vec![(pidx, orig_m, final_m)],
+                let final_c = pg.crop;
+                let final_g = pg.margin_guide;
+                if final_m != st.orig_margins || final_c != st.orig_crop {
+                    doc.undo_stack.push(UndoAction::SetPageMarginsAndCrop {
+                        page_index: st.page_index,
+                        old_margins: st.orig_margins,
+                        new_margins: final_m,
+                        old_crop: st.orig_crop,
+                        new_crop: final_c,
+                        old_guide: st.orig_guide,
+                        new_guide: final_g,
                     });
                     doc.dirty = true;
                 }
@@ -9188,6 +9695,7 @@ impl AppController {
         self.draft_shape_start = None;
         if let Some(mut shape) = self.draft_shape.take() {
             shape.id = format!("sh_{}", doc.alloc_id());
+            shape.layer_id = doc.active_layer_id;
             doc.execute(UndoAction::AddShape {
                 page_index: self.page_index,
                 shape,
@@ -9208,6 +9716,7 @@ impl AppController {
                 FieldType::SingleLineText
             };
             let mut field = FillableField::new(self.page_index, rect, ftype, FieldSource::Manual);
+            field.layer_id = doc.active_layer_id;
             let mut fh = crate::model::FontHint::new(
                 crate::model::FontFamilyHint::Sans,
                 self.default_font_size_pt.clamp(6.0, 72.0),
@@ -9286,13 +9795,19 @@ impl AppController {
                     self.selected_fields = pg
                         .active_fields()
                         .into_iter()
-                        .filter(|f| f.rect.containment_in(&sel) >= 0.90)
+                        .filter(|f| {
+                            doc.is_layer_editable(f.layer_id)
+                                && f.rect.containment_in(&sel) >= 0.90
+                        })
                         .map(|f| f.id.clone())
                         .collect();
                     self.selected_placed_images = pg
                         .placed_images
                         .iter()
-                        .filter(|im| im.rect.containment_in(&sel) >= 0.90)
+                        .filter(|im| {
+                            doc.is_layer_editable(im.layer_id)
+                                && im.rect.containment_in(&sel) >= 0.90
+                        })
                         .map(|im| im.id.clone())
                         .collect();
                 }
@@ -10533,7 +11048,9 @@ impl AppController {
                 let removed: Vec<Stroke> = pg
                     .strokes
                     .iter()
-                    .filter(|s| self.selected_strokes.contains(&s.id))
+                    .filter(|s| {
+                        doc.is_layer_editable(s.layer_id) && self.selected_strokes.contains(&s.id)
+                    })
                     .cloned()
                     .collect();
                 if !removed.is_empty() {
@@ -10547,7 +11064,9 @@ impl AppController {
                 let removed: Vec<Shape> = pg
                     .shapes
                     .iter()
-                    .filter(|s| self.selected_shapes.contains(&s.id))
+                    .filter(|s| {
+                        doc.is_layer_editable(s.layer_id) && self.selected_shapes.contains(&s.id)
+                    })
                     .cloned()
                     .collect();
                 if !removed.is_empty() {
@@ -10566,18 +11085,22 @@ impl AppController {
             };
             for fid in target_fields {
                 if let Some(f) = pg.find_field(&fid) {
-                    actions.push(UndoAction::DeleteField {
-                        page_index: self.page_index,
-                        field_id: fid,
-                        old_deleted: f.deleted,
-                    });
+                    if doc.is_layer_editable(f.layer_id) {
+                        actions.push(UndoAction::DeleteField {
+                            page_index: self.page_index,
+                            field_id: fid,
+                            old_deleted: f.deleted,
+                        });
+                    }
                 }
             }
             // If an active Select marquee overlaps placed snip images, Delete also removes them (undoable!)
             if let Some((sp_idx, sel_r)) = self.pending_snip {
                 if sp_idx == self.page_index {
                     for img in &pg.placed_images {
-                        if img.rect.containment_in(&sel_r) >= 0.50 {
+                        if doc.is_layer_editable(img.layer_id)
+                            && img.rect.containment_in(&sel_r) >= 0.50
+                        {
                             actions.push(UndoAction::RemovePlacedImage {
                                 page_index: self.page_index,
                                 image: img.clone(),
@@ -11469,6 +11992,7 @@ pub fn place_snip_right_with_answer_box(
         png_bytes,
         width_px: px_w,
         height_px: px_h,
+        layer_id: doc.active_layer_id,
     };
 
     let mut batch = Vec::with_capacity(3);
@@ -11539,6 +12063,7 @@ pub fn place_snip_new_page_with_answer_box(
         png_bytes,
         width_px: px_w,
         height_px: px_h,
+        layer_id: doc.active_layer_id,
     };
 
     doc.execute(UndoAction::Batch(vec![
@@ -11716,24 +12241,36 @@ fn is_fuzzy_subseq(needle: &str, haystack: &str) -> bool {
 }
 
 pub fn margin_guide_label(g: PageGuide) -> &'static str {
-    match g {
-        PageGuide::Blank => "Blank",
-        PageGuide::Graph => "Grid",
-        PageGuide::Ruled => "Lines",
-        PageGuide::DotGrid => "Dots",
-    }
+    g.label()
 }
 
 fn cycle_page_guide(g: PageGuide, forward: bool) -> PageGuide {
-    match (g, forward) {
-        (PageGuide::Blank, true) => PageGuide::Graph,
-        (PageGuide::Graph, true) => PageGuide::Ruled,
-        (PageGuide::Ruled, true) => PageGuide::DotGrid,
-        (PageGuide::DotGrid, true) => PageGuide::Blank,
-        (PageGuide::Blank, false) => PageGuide::DotGrid,
-        (PageGuide::DotGrid, false) => PageGuide::Ruled,
-        (PageGuide::Ruled, false) => PageGuide::Graph,
-        (PageGuide::Graph, false) => PageGuide::Blank,
+    if forward {
+        g.next_cycle()
+    } else {
+        g.prev_cycle()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MarginDragState {
+    page_index: usize,
+    edge: MarginEdge,
+    orig_margins: MarginExpansion,
+    orig_crop: PageCrop,
+    orig_guide: PageGuide,
+    start_pt: Point,
+    is_screen_space: bool,
+    pending_outward_delta: f32,
+}
+
+#[inline]
+fn edge_to_u8(edge: MarginEdge) -> u8 {
+    match edge {
+        MarginEdge::Top => 0,
+        MarginEdge::Right => 1,
+        MarginEdge::Bottom => 2,
+        MarginEdge::Left => 3,
     }
 }
 

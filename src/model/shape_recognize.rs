@@ -106,6 +106,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
+                        layer_id: stroke.layer_id,
                     },
                     name: "Line",
                 };
@@ -189,6 +190,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                     stroke_style: stroke.style.for_shape(),
                     proposed: false,
                     rationale: None,
+                    layer_id: stroke.layer_id,
                 },
                 name,
             };
@@ -212,6 +214,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
+                        layer_id: stroke.layer_id,
                     },
                     name: "Triangle",
                 };
@@ -241,6 +244,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
+                        layer_id: stroke.layer_id,
                     },
                     name: "Triangle",
                 };
@@ -280,6 +284,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
+                        layer_id: stroke.layer_id,
                     },
                     name: label,
                 };
@@ -324,6 +329,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                     stroke_style: stroke.style.for_shape(),
                     proposed: false,
                     rationale: None,
+                    layer_id: stroke.layer_id,
                 },
                 name,
             };
@@ -362,6 +368,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
+                        layer_id: stroke.layer_id,
                     },
                     name,
                 };
@@ -1076,6 +1083,7 @@ pub fn smooth_stroke(stroke: &Stroke) -> Stroke {
         color: stroke.color,
         base_width: stroke.base_width,
         points: pts,
+        layer_id: stroke.layer_id,
     }
 }
 
@@ -1559,6 +1567,7 @@ mod tests {
                 .into_iter()
                 .map(|p| StrokePoint::new(p.x, p.y, 0.7, 0.0, 0.0))
                 .collect(),
+            layer_id: 0,
         }
     }
 

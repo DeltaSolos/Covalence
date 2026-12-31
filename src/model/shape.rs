@@ -86,6 +86,9 @@ pub struct Shape {
     pub proposed: bool,
     #[serde(default)]
     pub rationale: Option<String>,
+    /// Multi-layer annotation owner (`0` = default `"Main"` layer).
+    #[serde(default)]
+    pub layer_id: u32,
 }
 
 impl Shape {
@@ -721,6 +724,7 @@ impl Shape {
             stroke_style: StrokeStyle::Solid,
             proposed: false,
             rationale: None,
+            layer_id: 0,
         }
     }
 
