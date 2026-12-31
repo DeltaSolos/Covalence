@@ -12,7 +12,7 @@ use tiny_skia::Pixmap;
 use crate::engine::{PdfEngine, PdfiumEngine};
 use crate::model::{
     Document, FieldType, FillableField, FontFamilyHint, PageGuide, PageKind, PageState, Rect,
-    Shape, ShapeKind, StrokeTool,
+    Shape, ShapeKind, Stroke, StrokeStyle, StrokeTool,
 };
 use crate::render::math::draw_latex_field_rendered_styled;
 use crate::render::text::{fit_font_size, measure_text_width, wrap_lines, FontAtlas};
@@ -295,6 +295,12 @@ pub fn export_shareable_pdf_full(
             "BM" => "Multiply",
         })
     };
+    let gs_fill_id = pdf.add_object(dictionary! {
+        "Type" => "ExtGState",
+        "ca" => 0.25_f32,
+        "CA" => 1.0_f32,
+        "BM" => "Normal",
+    });
 
     let page_indices: Vec<usize> = match &opts.page_range {
         Some(indices) => {
@@ -350,6 +356,7 @@ pub fn export_shareable_pdf_full(
                     font_serif_id,
                     font_mono_id,
                     gs_hl_id,
+                    gs_fill_id,
                     opts,
                     &dark_theme,
                     font_atlas,
@@ -368,6 +375,7 @@ pub fn export_shareable_pdf_full(
                 font_serif_id,
                 font_mono_id,
                 gs_hl_id,
+                gs_fill_id,
                 opts,
                 &dark_theme,
                 font_atlas,
@@ -491,6 +499,7 @@ fn bake_original_page(
     font_serif_id: ObjectId,
     font_mono_id: ObjectId,
     gs_hl_id: ObjectId,
+    gs_fill_id: ObjectId,
     opts: &ExportOptions,
     dark_theme: &Theme,
     font_atlas: &FontAtlas,
@@ -608,6 +617,7 @@ fn bake_original_page(
         font_serif_id,
         font_mono_id,
         gs_hl_id,
+        gs_fill_id,
         &xobj_entries,
     )?;
 
@@ -652,6 +662,7 @@ fn bake_blank_page(
     font_serif_id: ObjectId,
     font_mono_id: ObjectId,
     gs_hl_id: ObjectId,
+    gs_fill_id: ObjectId,
     opts: &ExportOptions,
     dark_theme: &Theme,
     font_atlas: &FontAtlas,
@@ -717,6 +728,7 @@ fn bake_blank_page(
         },
         "ExtGState" => dictionary! {
             "CovHL" => Object::Reference(gs_hl_id),
+            "CovFillGS" => Object::Reference(gs_fill_id),
         },
     };
     if !xobj_entries.is_empty() {
@@ -846,6 +858,7 @@ fn ensure_page_resources(
     font_serif_id: ObjectId,
     font_mono_id: ObjectId,
     gs_hl_id: ObjectId,
+    gs_fill_id: ObjectId,
     xobj_entries: &[(String, ObjectId)],
 ) -> Result<(), ExportError> {
     let res_ref = pdf
@@ -884,6 +897,7 @@ fn ensure_page_resources(
         _ => lopdf::Dictionary::new(),
     };
     gs_dict.set("CovHL", Object::Reference(gs_hl_id));
+    gs_dict.set("CovFillGS", Object::Reference(gs_fill_id));
     res_dict.set("ExtGState", Object::Dictionary(gs_dict));
 
     // Merge /XObject
@@ -1069,6 +1083,15 @@ fn write_highlighters(
             continue;
         }
         let col = resolve_export_color_for_page(stroke.color, page, opts, dark_theme);
+        if stroke.style == StrokeStyle::Calligraphy {
+            let (r, g, b) = rgb_f32(col);
+            let _ = write!(out, "q {:.3} {:.3} {:.3} rg ", r, g, b);
+            write_calligraphy_stroke_fill(out, page, stroke, opts.pressure_gamma);
+            out.push_str("Q\n");
+            last_col = None;
+            last_wq = None;
+            continue;
+        }
         let wq = (stroke.base_width * 20.0).round() as u32;
         if last_col != Some(col) {
             let (r, g, b) = rgb_f32(col);
@@ -1079,6 +1102,7 @@ fn write_highlighters(
             let _ = write!(out, "{:.2} w ", stroke.base_width);
             last_wq = Some(wq);
         }
+        write_pdf_dash_pattern(out, stroke.style, stroke.base_width);
         let (x0, y0) = to_pdf_xy(page, stroke.points[0].x, stroke.points[0].y);
         let _ = write!(out, "{:.2} {:.2} m", x0, y0);
         for pt in &stroke.points[1..] {
@@ -1086,6 +1110,9 @@ fn write_highlighters(
             let _ = write!(out, " {:.2} {:.2} l", px, py);
         }
         out.push_str(" S\n");
+        if stroke.style != StrokeStyle::Solid {
+            out.push_str("[] 0 d\n");
+        }
     }
 
     for shape in &page.shapes {
@@ -1686,6 +1713,83 @@ fn write_accepted_fields(
     notes
 }
 
+fn write_pdf_dash_pattern(out: &mut String, style: StrokeStyle, width: f32) {
+    let w = width.max(0.8);
+    match style {
+        StrokeStyle::Dashed => {
+            let _ = write!(out, "[{:.2} {:.2}] 0 d ", (w * 3.5).max(3.5), (w * 2.2).max(2.5));
+        }
+        StrokeStyle::Dotted => {
+            let _ = write!(out, "[0.01 {:.2}] 0 d ", (w * 2.2).max(3.0));
+        }
+        StrokeStyle::Solid | StrokeStyle::Calligraphy => {}
+    }
+}
+
+/// Emits a closed flat-angled calligraphy nib ribbon contour (`m l ... h f`) in PDF space.
+fn write_calligraphy_stroke_fill(
+    out: &mut String,
+    page: &PageState,
+    stroke: &Stroke,
+    pressure_gamma: f32,
+) {
+    if stroke.points.is_empty() {
+        return;
+    }
+    // 38° flat angled nib vector in PDF Y-up coordinates
+    const NIB_COS: f32 = 0.788_010_8;
+    const NIB_SIN: f32 = 0.615_661_5;
+    let pts: Vec<(f32, f32, f32)> = stroke
+        .points
+        .iter()
+        .map(|&sp| {
+            let (px, py) = to_pdf_xy(page, sp.x, sp.y);
+            let hw = (stroke.width_at(sp, pressure_gamma) * 0.68).max(0.6);
+            (px, py, hw)
+        })
+        .collect();
+    if pts.len() == 1 {
+        let (x, y, hw) = pts[0];
+        let nx = NIB_COS * hw;
+        let ny = NIB_SIN * hw;
+        let px = -NIB_SIN * (hw * 0.22);
+        let py = NIB_COS * (hw * 0.22);
+        let _ = writeln!(
+            out,
+            "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l h f",
+            x + nx + px,
+            y + ny + py,
+            x - nx + px,
+            y - ny + py,
+            x - nx - px,
+            y - ny - py,
+            x + nx - px,
+            y + ny - py,
+        );
+        return;
+    }
+    for win in pts.windows(2) {
+        let (x0, y0, hw0) = win[0];
+        let (x1, y1, hw1) = win[1];
+        let nx0 = NIB_COS * hw0;
+        let ny0 = NIB_SIN * hw0;
+        let nx1 = NIB_COS * hw1;
+        let ny1 = NIB_SIN * hw1;
+        let _ = writeln!(
+            out,
+            "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l h f",
+            x0 + nx0,
+            y0 + ny0,
+            x1 + nx1,
+            y1 + ny1,
+            x1 - nx1,
+            y1 - ny1,
+            x0 - nx0,
+            y0 - ny0,
+        );
+    }
+}
+
 fn write_pen_strokes(
     out: &mut String,
     page: &PageState,
@@ -1708,10 +1812,41 @@ fn write_pen_strokes(
             continue;
         }
         let col = resolve_export_color_for_page(stroke.color, page, opts, dark_theme);
+        if stroke.style == StrokeStyle::Calligraphy {
+            let (r, g, b) = rgb_f32(col);
+            let _ = writeln!(out, "q {:.3} {:.3} {:.3} rg", r, g, b);
+            write_calligraphy_stroke_fill(out, page, stroke, opts.pressure_gamma);
+            out.push_str("Q\n");
+            last_col = None;
+            last_wq = None;
+            continue;
+        }
         if last_col != Some(col) {
             let (r, g, b) = rgb_f32(col);
             let _ = writeln!(out, "{:.3} {:.3} {:.3} RG", r, g, b);
             last_col = Some(col);
+        }
+        if stroke.style != StrokeStyle::Solid {
+            // Dashed / Dotted: draw continuous polyline with PDF dash pattern at base width
+            let w = stroke.base_width.max(0.5);
+            let wq = (w * 20.0).round() as u32;
+            if last_wq != Some(wq) {
+                let _ = write!(out, "{:.2} w ", wq as f32 / 20.0);
+                last_wq = Some(wq);
+            }
+            write_pdf_dash_pattern(out, stroke.style, w);
+            let (x0, y0) = to_pdf_xy(page, stroke.points[0].x, stroke.points[0].y);
+            let _ = write!(out, "{:.2} {:.2} m", x0, y0);
+            if stroke.points.len() == 1 {
+                let _ = write!(out, " {:.2} {:.2} l", x0 + 0.1, y0);
+            } else {
+                for b in &stroke.points[1..] {
+                    let (bx, by) = to_pdf_xy(page, b.x, b.y);
+                    let _ = write!(out, " {:.2} {:.2} l", bx, by);
+                }
+            }
+            out.push_str(" S\n[] 0 d\n");
+            continue;
         }
         if stroke.points.len() == 1 {
             let p = stroke.points[0];
@@ -1803,6 +1938,7 @@ fn write_single_shape(
         b,
         shape.stroke_width.max(0.5)
     );
+    write_pdf_dash_pattern(out, shape.stroke_style.for_shape(), shape.stroke_width.max(0.5));
     match &shape.kind {
         ShapeKind::Line { x1, y1, x2, y2 } => {
             let (ax, ay) = to_pdf_xy(page, *x1, *y1);
@@ -1853,11 +1989,20 @@ fn write_single_shape(
             let y_bot = y_top - rect.h;
             if let Some(fc) = fill {
                 let (fr, fg, fb) = rgb_f32(resolve_export_color_for_page(*fc, page, opts, dark_theme));
-                let _ = writeln!(
-                    out,
-                    "{:.3} {:.3} {:.3} rg {:.2} {:.2} {:.2} {:.2} re B",
-                    fr, fg, fb, x0, y_bot, rect.w, rect.h
-                );
+                if fc[3] < 245 {
+                    let _ = writeln!(
+                        out,
+                        "q /CovFillGS gs {:.3} {:.3} {:.3} rg {:.2} {:.2} {:.2} {:.2} re f Q",
+                        fr, fg, fb, x0, y_bot, rect.w, rect.h
+                    );
+                    let _ = writeln!(out, "{:.2} {:.2} {:.2} {:.2} re S", x0, y_bot, rect.w, rect.h);
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{:.3} {:.3} {:.3} rg {:.2} {:.2} {:.2} {:.2} re B",
+                        fr, fg, fb, x0, y_bot, rect.w, rect.h
+                    );
+                }
             } else {
                 let _ = writeln!(out, "{:.2} {:.2} {:.2} {:.2} re S", x0, y_bot, rect.w, rect.h);
             }
@@ -1897,7 +2042,11 @@ fn write_single_shape(
             );
             if let Some(fc) = fill {
                 let (fr, fg, fb) = rgb_f32(resolve_export_color_for_page(*fc, page, opts, dark_theme));
-                let _ = writeln!(out, "{:.3} {:.3} {:.3} rg B", fr, fg, fb);
+                if fc[3] < 245 {
+                    let _ = writeln!(out, "q /CovFillGS gs {:.3} {:.3} {:.3} rg B Q", fr, fg, fb);
+                } else {
+                    let _ = writeln!(out, "{:.3} {:.3} {:.3} rg B", fr, fg, fb);
+                }
             } else {
                 out.push_str("S\n");
             }
@@ -2017,7 +2166,11 @@ fn write_single_shape(
                 }
                 if let Some(fc) = fill {
                     let (fr, fg, fb) = rgb_f32(resolve_export_color_for_page(*fc, page, opts, dark_theme));
-                    let _ = writeln!(out, "{:.3} {:.3} {:.3} rg B", fr, fg, fb);
+                    if fc[3] < 245 {
+                        let _ = writeln!(out, "q /CovFillGS gs {:.3} {:.3} {:.3} rg B Q", fr, fg, fb);
+                    } else {
+                        let _ = writeln!(out, "{:.3} {:.3} {:.3} rg B", fr, fg, fb);
+                    }
                 } else {
                     out.push_str("S\n");
                 }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::model::field::{cmp_reading_order, FieldId};
-use crate::model::geometry::{Point, Rect};
+use crate::model::geometry::{point_in_polygon, polygon_bbox, Point, Rect};
 use crate::model::page::{PageGuide, PageState};
 use crate::model::proposal::{ProposalKind, ProposalSummary, ProposedFill};
 use crate::model::shape::Shape;
@@ -1028,6 +1028,131 @@ impl Document {
         (stroke_ids, shape_ids)
     }
 
+    /// Freeform lasso selection on `page_index`:
+    /// - strokes with >= 90% arc-length inside `poly`
+    /// - shapes matching `poly` (center or >= 50% vertices/bbox inside)
+    /// - active fields whose center lies inside `poly` (or bbox mostly inside)
+    /// - placed snippet images whose center lies inside `poly`
+    pub fn select_objects_in_lasso(
+        &self,
+        page_index: usize,
+        poly: &[Point],
+    ) -> (Vec<u64>, Vec<String>, Vec<FieldId>, Vec<String>) {
+        const STROKE_THRESHOLD: f32 = 0.90;
+        let Some(page) = self.pages.get(page_index) else {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        };
+        let Some(poly_bb) = polygon_bbox(poly) else {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        };
+        let stroke_ids = page
+            .strokes
+            .iter()
+            .filter(|s| s.containment_in_polygon(poly) >= STROKE_THRESHOLD)
+            .map(|s| s.id)
+            .collect();
+        let shape_ids = page
+            .shapes
+            .iter()
+            .filter(|sh| sh.matches_lasso(poly))
+            .map(|sh| sh.id.clone())
+            .collect();
+        let field_ids = page
+            .active_fields()
+            .into_iter()
+            .filter(|f| {
+                f.rect.intersects(&poly_bb)
+                    && (point_in_polygon(f.rect.center(), poly)
+                        || f.rect.containment_in(&poly_bb) >= 0.90)
+            })
+            .map(|f| f.id.clone())
+            .collect();
+        let image_ids = page
+            .placed_images
+            .iter()
+            .filter(|im| {
+                im.rect.intersects(&poly_bb) && point_in_polygon(im.rect.center(), poly)
+            })
+            .map(|im| im.id.clone())
+            .collect();
+        (stroke_ids, shape_ids, field_ids, image_ids)
+    }
+
+    /// Erases every existing stroke & shape on `page_index` overlapped by a scratch-out scribble
+    /// stroke in a single undoable step. Returns `true` if at least one existing object was erased.
+    pub fn erase_overlapping_scratch_out(&mut self, page_index: usize, scratch: &Stroke) -> bool {
+        let Some(scratch_bb) = scratch.bounding_box() else {
+            return false;
+        };
+        let pad_bb = scratch_bb.inflate(4.0);
+        let Some(page) = self.pages.get(page_index) else {
+            return false;
+        };
+
+        // Check actual proximity between scratch points and existing strokes/shapes
+        let mut hit_strokes: Vec<Stroke> = Vec::new();
+        for s in &page.strokes {
+            if let Some(sb) = s.bounding_box() {
+                if !sb.intersects(&pad_bb) {
+                    continue;
+                }
+                let hit_r = (s.base_width + scratch.base_width + 6.0).max(8.0);
+                let hit_r2 = hit_r * hit_r;
+                let touches = scratch.points.iter().step_by(2).any(|sp| {
+                    s.points.iter().any(|ep| {
+                        let dx = sp.x - ep.x;
+                        let dy = sp.y - ep.y;
+                        dx * dx + dy * dy <= hit_r2
+                    })
+                });
+                if touches {
+                    hit_strokes.push(s.clone());
+                }
+            }
+        }
+
+        let mut hit_shapes: Vec<Shape> = Vec::new();
+        for sh in &page.shapes {
+            if !sh.bounding_box().intersects(&pad_bb) {
+                continue;
+            }
+            let hit_r = (scratch.base_width + 6.0).max(8.0);
+            if scratch
+                .points
+                .iter()
+                .step_by(2)
+                .any(|sp| sh.intersects_circle(sp.pos(), hit_r))
+            {
+                hit_shapes.push(sh.clone());
+            }
+        }
+
+        if hit_strokes.is_empty() && hit_shapes.is_empty() {
+            return false;
+        }
+
+        let mut actions = Vec::new();
+        if !hit_strokes.is_empty() {
+            actions.push(UndoAction::RemoveStrokes {
+                page_index,
+                strokes: hit_strokes,
+            });
+        }
+        if !hit_shapes.is_empty() {
+            actions.push(UndoAction::RemoveShapes {
+                page_index,
+                shapes: hit_shapes,
+            });
+        }
+        let action = if actions.len() == 1 {
+            actions.pop().unwrap()
+        } else {
+            UndoAction::Batch(actions)
+        };
+        self.execute(action);
+        true
+    }
+
     fn reindex_page_refs(&mut self) {
         for (idx, pg) in self.pages.iter_mut().enumerate() {
             for f in &mut pg.fields {
@@ -1258,6 +1383,46 @@ impl Document {
                         p.shapes.retain(|s| !ids.contains(s.id.as_str()));
                     } else {
                         p.shapes.retain(|s| !shapes.iter().any(|r| r.id == s.id));
+                    }
+                }
+            }
+            UndoAction::ReplaceStrokes {
+                page_index,
+                old_strokes,
+                new_strokes,
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    for (old, new_s) in old_strokes.iter().zip(new_strokes.iter()) {
+                        if let Some(slot) = p.strokes.iter_mut().find(|s| s.id == old.id) {
+                            *slot = new_s.clone();
+                        }
+                    }
+                }
+            }
+            UndoAction::ReplaceShapes {
+                page_index,
+                old_shapes,
+                new_shapes,
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    for (old, new_sh) in old_shapes.iter().zip(new_shapes.iter()) {
+                        if let Some(slot) = p.shapes.iter_mut().find(|s| s.id == old.id) {
+                            *slot = new_sh.clone();
+                        }
+                    }
+                }
+            }
+            UndoAction::MovePlacedImages {
+                page_index,
+                image_ids,
+                dx,
+                dy,
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    for im in &mut p.placed_images {
+                        if image_ids.contains(&im.id) {
+                            im.rect = im.rect.translate(*dx, *dy);
+                        }
                     }
                 }
             }
@@ -1582,6 +1747,46 @@ impl Document {
             UndoAction::RemoveShapes { page_index, shapes } => {
                 if let Some(p) = self.pages.get_mut(*page_index) {
                     p.shapes.extend(shapes.iter().cloned());
+                }
+            }
+            UndoAction::ReplaceStrokes {
+                page_index,
+                old_strokes,
+                new_strokes,
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    for (old, new_s) in old_strokes.iter().zip(new_strokes.iter()) {
+                        if let Some(slot) = p.strokes.iter_mut().find(|s| s.id == new_s.id) {
+                            *slot = old.clone();
+                        }
+                    }
+                }
+            }
+            UndoAction::ReplaceShapes {
+                page_index,
+                old_shapes,
+                new_shapes,
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    for (old, new_sh) in old_shapes.iter().zip(new_shapes.iter()) {
+                        if let Some(slot) = p.shapes.iter_mut().find(|s| s.id == new_sh.id) {
+                            *slot = old.clone();
+                        }
+                    }
+                }
+            }
+            UndoAction::MovePlacedImages {
+                page_index,
+                image_ids,
+                dx,
+                dy,
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    for im in &mut p.placed_images {
+                        if image_ids.contains(&im.id) {
+                            im.rect = im.rect.translate(-*dx, -*dy);
+                        }
+                    }
                 }
             }
             UndoAction::SetMargins { changes } => {

@@ -3994,6 +3994,7 @@ mod tests {
             id,
             page_index: 0,
             tool: StrokeTool::Pen,
+            style: crate::model::StrokeStyle::Solid,
             color: [20, 24, 34, 255],
             base_width: 2.5,
             points: pts
@@ -4329,6 +4330,7 @@ mod tests {
                         id: idx as u64 + 1,
                         page_index: 0,
                         tool: StrokeTool::Pen,
+                        style: crate::model::StrokeStyle::Solid,
                         color: [0, 0, 0, 255],
                         base_width: 2.0,
                         points: pts,

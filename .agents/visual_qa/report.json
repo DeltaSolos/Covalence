@@ -55,14 +55,38 @@
       "screenshot": "09_light_theme_dynamic_note.png"
     },
     {
-      "detail": "qa_panel=Rect { x: 387.2, y: 197.877, w: 269.0, h: 30.0 }, ink_anchor=Rect { x: 462.802, y: 233.877, w: 117.79602, h: 30.820969 }",
+      "detail": "qa_panel=Rect { x: 387.2, y: 167.877, w: 269.0, h: 30.0 }, rot_knob=Rect { x: 517.7, y: 207.877, w: 8.0, h: 8.0 }",
       "id": "10_ink_selection_direct_calculate_bar",
       "passed": true,
       "screenshot": "10_ink_selection_direct_calculate_bar.png"
+    },
+    {
+      "detail": "select_btns=5, ri_overlap=0.0, qa_rot_overlap=0.0",
+      "id": "11_select_lasso_transform_handles",
+      "passed": true,
+      "screenshot": "11_select_lasso_transform_handles.png"
+    },
+    {
+      "detail": "pc_panel=Rect { x: 456.0, y: 229.0, w: 368.0, h: 316.0 }, hits=8",
+      "id": "12_stroke_styles_fill_pressure_popup",
+      "passed": true,
+      "screenshot": "12_stroke_styles_fill_pressure_popup.png"
+    },
+    {
+      "detail": "geo_btns=4, overlap=0.0",
+      "id": "13_geometry_tools_ruler_protractor",
+      "passed": true,
+      "screenshot": "13_geometry_tools_ruler_protractor.png"
+    },
+    {
+      "detail": "doc_strokes=0, dirty=false, red_glow_px=1958",
+      "id": "14_laser_pointer_trail",
+      "passed": true,
+      "screenshot": "14_laser_pointer_trail.png"
     }
   ],
-  "elapsed_ms": 685,
+  "elapsed_ms": 530,
   "failures": 0,
   "screenshots_dir": ".agents/visual_qa/screenshots",
-  "total_checks": 10
+  "total_checks": 14
 }

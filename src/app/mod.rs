@@ -9,6 +9,7 @@ pub use config::{
 };
 pub use stamps::{StampLibrary, StampTemplate};
 pub use vim::{
-    AppCommand, AppController, AppMode, JumpEntry, KeyInput, MarginEdge, Modifiers, PaletteHit,
-    PenToolKind, PointerButton, TabletInputEvent,
+    selection_handle_rects, AppCommand, AppController, AppMode, JumpEntry, KeyInput, LaserTrail,
+    MarginEdge, Modifiers, ObjectClipboard, PaletteHit, PenToolKind, PointerButton, SelectMode,
+    SelectionHandle, SelectionTransformState, TabletInputEvent,
 };
