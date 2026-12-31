@@ -1,6 +1,6 @@
 use crate::model::geometry::{Point, Rect};
 use crate::model::shape::{Shape, ShapeKind};
-use crate::model::stroke::{Stroke, StrokePoint};
+use crate::model::stroke::{Stroke, StrokePoint, StrokeTool};
 
 /// Result of holding `Ctrl` while drawing a freehand Pen stroke.
 #[derive(Debug, Clone)]
@@ -103,6 +103,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         },
                         stroke_color: stroke.color,
                         stroke_width: stroke.base_width,
+                        stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
                     },
@@ -185,6 +186,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                     },
                     stroke_color: stroke.color,
                     stroke_width: stroke.base_width,
+                    stroke_style: stroke.style.for_shape(),
                     proposed: false,
                     rationale: None,
                 },
@@ -207,6 +209,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         },
                         stroke_color: stroke.color,
                         stroke_width: stroke.base_width,
+                        stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
                     },
@@ -235,6 +238,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         },
                         stroke_color: stroke.color,
                         stroke_width: stroke.base_width,
+                        stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
                     },
@@ -273,6 +277,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         },
                         stroke_color: stroke.color,
                         stroke_width: stroke.base_width,
+                        stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
                     },
@@ -316,6 +321,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                     },
                     stroke_color: stroke.color,
                     stroke_width: stroke.base_width,
+                    stroke_style: stroke.style.for_shape(),
                     proposed: false,
                     rationale: None,
                 },
@@ -353,6 +359,7 @@ pub fn recognize_or_smooth(stroke: &Stroke, shape_id: String) -> RecognizedDrawi
                         },
                         stroke_color: stroke.color,
                         stroke_width: stroke.base_width,
+                        stroke_style: stroke.style.for_shape(),
                         proposed: false,
                         rationale: None,
                     },
@@ -1065,10 +1072,200 @@ pub fn smooth_stroke(stroke: &Stroke) -> Stroke {
         id: stroke.id,
         page_index: stroke.page_index,
         tool: stroke.tool,
+        style: stroke.style,
         color: stroke.color,
         base_width: stroke.base_width,
         points: pts,
     }
+}
+
+/// Detects a deliberate stylus/pen scratch-out scribble gesture (rapid back-and-forth zigzag
+/// with >= 3 sharp direction reversals near 150°–180° within a compact overlapping band).
+/// Conservative by design so normal handwriting (`m`, `w`, `z`, `M`, `W`, cursive words)
+/// never false-triggers.
+pub fn is_scratch_out_gesture(stroke: &Stroke) -> bool {
+    if stroke.tool != StrokeTool::Pen || stroke.points.len() < 10 {
+        return false;
+    }
+
+    // 1. Subsample points to filter sub-2.5 pt hand jitter while preserving reversal peaks.
+    let mut pts: Vec<Point> = Vec::with_capacity(stroke.points.len().min(256));
+    pts.push(stroke.points[0].pos());
+    for sp in &stroke.points[1..] {
+        let p = sp.pos();
+        if p.dist(*pts.last().unwrap()) >= 2.5 {
+            pts.push(p);
+        }
+    }
+    let last_pt = stroke.points.last().unwrap().pos();
+    if pts.last().map_or(true, |l| l.dist(last_pt) > 0.5) {
+        pts.push(last_pt);
+    }
+    if pts.len() < 6 {
+        return false;
+    }
+
+    // 2. Measure total arc length & bounding box compactness.
+    let mut total_len = 0.0_f32;
+    let mut min_x = pts[0].x;
+    let mut max_x = pts[0].x;
+    let mut min_y = pts[0].y;
+    let mut max_y = pts[0].y;
+    for win in pts.windows(2) {
+        total_len += win[0].dist(win[1]);
+        min_x = min_x.min(win[1].x);
+        max_x = max_x.max(win[1].x);
+        min_y = min_y.min(win[1].y);
+        max_y = max_y.max(win[1].y);
+    }
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    let diag = bw.hypot(bh);
+    if total_len < 55.0 || diag < 14.0 || (total_len / diag) < 2.35 {
+        return false;
+    }
+
+    // 3. Extract sweep legs by splitting whenever stroke direction reverses sharply (> ~105°).
+    let mut leg_verts: Vec<Point> = Vec::with_capacity(16);
+    leg_verts.push(pts[0]);
+    let mut leg_start = pts[0];
+    let mut leg_dir: Option<(f32, f32)> = None;
+
+    for i in 1..pts.len() {
+        let prev = pts[i - 1];
+        let cur = pts[i];
+        let sdx = cur.x - prev.x;
+        let sdy = cur.y - prev.y;
+        let slen = sdx.hypot(sdy);
+        if slen < 1e-3 {
+            continue;
+        }
+        let sux = sdx / slen;
+        let suy = sdy / slen;
+
+        if let Some((dux, duy)) = leg_dir {
+            let dot = dux * sux + duy * suy;
+            if dot < -0.25 {
+                if prev.dist(leg_start) >= 6.0 {
+                    leg_verts.push(prev);
+                    leg_start = prev;
+                    leg_dir = Some((sux, suy));
+                } else {
+                    let adx = cur.x - leg_start.x;
+                    let ady = cur.y - leg_start.y;
+                    let alen = adx.hypot(ady);
+                    if alen >= 6.0 {
+                        leg_dir = Some((adx / alen, ady / alen));
+                    }
+                }
+            } else {
+                let adx = cur.x - leg_start.x;
+                let ady = cur.y - leg_start.y;
+                let alen = adx.hypot(ady);
+                if alen >= 4.0 {
+                    leg_dir = Some((adx / alen, ady / alen));
+                }
+            }
+        } else {
+            let adx = cur.x - leg_start.x;
+            let ady = cur.y - leg_start.y;
+            let alen = adx.hypot(ady);
+            if alen >= 6.0 {
+                leg_dir = Some((adx / alen, ady / alen));
+            }
+        }
+    }
+    let end_pt = *pts.last().unwrap();
+    if end_pt.dist(*leg_verts.last().unwrap()) >= 6.0 {
+        leg_verts.push(end_pt);
+    }
+
+    if leg_verts.len() < 5 {
+        return false;
+    }
+
+    // 4. Build leg vectors & compute aligned dominant back-and-forth axis.
+    let mut legs: Vec<(Point, Point, f32, f32, f32)> = Vec::with_capacity(leg_verts.len() - 1);
+    for win in leg_verts.windows(2) {
+        let dx = win[1].x - win[0].x;
+        let dy = win[1].y - win[0].y;
+        let len = dx.hypot(dy);
+        if len >= 6.0 {
+            legs.push((win[0], win[1], dx / len, dy / len, len));
+        }
+    }
+    if legs.len() < 4 {
+        return false;
+    }
+
+    let ref_u = (legs[0].2, legs[0].3);
+    let mut sum_ux = 0.0_f32;
+    let mut sum_uy = 0.0_f32;
+    for &(_, _, ux, uy, len) in &legs {
+        let sign = if ux * ref_u.0 + uy * ref_u.1 >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        sum_ux += ux * sign * len;
+        sum_uy += uy * sign * len;
+    }
+    let axis_len = sum_ux.hypot(sum_uy);
+    if axis_len < 1e-3 {
+        return false;
+    }
+    let ax = sum_ux / axis_len;
+    let ay = sum_uy / axis_len;
+    let nx = -ay;
+    let ny = ax;
+
+    let mut min_a = f32::INFINITY;
+    let mut max_a = f32::NEG_INFINITY;
+    let mut min_n = f32::INFINITY;
+    let mut max_n = f32::NEG_INFINITY;
+    for &p in &leg_verts {
+        let pa = p.x * ax + p.y * ay;
+        let pn = p.x * nx + p.y * ny;
+        min_a = min_a.min(pa);
+        max_a = max_a.max(pa);
+        min_n = min_n.min(pn);
+        max_n = max_n.max(pn);
+    }
+    let dom_span = max_a - min_a;
+    let perp_span = max_n - min_n;
+    if dom_span < 14.0 || perp_span > dom_span * 0.85 {
+        return false;
+    }
+
+    // 5. Count sharp ~150°–180° reversals whose legs substantially overlap along the dominant axis.
+    let mut sharp_overlapping_reversals = 0usize;
+    let mut total_sharp_reversals = 0usize;
+    for win in legs.windows(2) {
+        let (a0, b0, ux0, uy0, _) = win[0];
+        let (a1, b1, ux1, uy1, _) = win[1];
+        let dot = ux0 * ux1 + uy0 * uy1;
+        if dot <= -0.82 {
+            total_sharp_reversals += 1;
+            let p0_lo = (a0.x * ax + a0.y * ay).min(b0.x * ax + b0.y * ay);
+            let p0_hi = (a0.x * ax + a0.y * ay).max(b0.x * ax + b0.y * ay);
+            let p1_lo = (a1.x * ax + a1.y * ay).min(b1.x * ax + b1.y * ay);
+            let p1_hi = (a1.x * ax + a1.y * ay).max(b1.x * ax + b1.y * ay);
+            let overlap = (p0_hi.min(p1_hi) - p0_lo.max(p1_lo)).max(0.0);
+            let min_leg_proj = (p0_hi - p0_lo).min(p1_hi - p1_lo).max(1.0);
+            if overlap / min_leg_proj >= 0.50 {
+                sharp_overlapping_reversals += 1;
+            }
+        }
+    }
+
+    if sharp_overlapping_reversals < 3 || total_sharp_reversals < 3 {
+        return false;
+    }
+    if sharp_overlapping_reversals == 3 && (total_len / diag) < 2.55 {
+        return false;
+    }
+
+    true
 }
 
 fn snap_line_angle(a: Point, b: Point, axis_deg_tol: f32, diag_deg_tol: f32) -> (Point, Point) {
@@ -1348,13 +1545,14 @@ fn count_near_right_angles(poly: &[Point], deg_tol: f32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::stroke::{StrokePoint, StrokeTool};
+    use crate::model::stroke::{StrokePoint, StrokeStyle, StrokeTool};
 
     fn make_stroke(pts: Vec<Point>) -> Stroke {
         Stroke {
             id: 1,
             page_index: 0,
             tool: StrokeTool::Pen,
+            style: StrokeStyle::Solid,
             color: [0, 0, 0, 255],
             base_width: 2.0,
             points: pts
@@ -1645,5 +1843,97 @@ mod tests {
             RecognizedDrawing::SmoothedStroke(_) => {}
             other => panic!("smooth S-wave must stay SmoothedStroke (not fake corners), got {:?}", other),
         }
+    }
+
+    #[test]
+    fn scratch_out_gesture_detects_scribbles_and_ignores_handwriting() {
+        // 1. Deliberate horizontal back-and-forth scratch-out (5 sweeps = 4 sharp reversals)
+        let horiz_scratch = make_stroke(sample_polyline(
+            &[
+                Point::new(100.0, 200.0),
+                Point::new(160.0, 203.0),
+                Point::new(102.0, 208.0),
+                Point::new(162.0, 212.0),
+                Point::new(104.0, 217.0),
+                Point::new(158.0, 221.0),
+            ],
+            false,
+            8,
+        ));
+        assert!(
+            is_scratch_out_gesture(&horiz_scratch),
+            "horizontal back-and-forth scratch-out should trigger"
+        );
+
+        // 2. Deliberate diagonal scratch-out (4 sweeps = 3 sharp reversals)
+        let diag_scratch = make_stroke(sample_polyline(
+            &[
+                Point::new(200.0, 100.0),
+                Point::new(240.0, 128.0),
+                Point::new(204.0, 110.0),
+                Point::new(244.0, 138.0),
+                Point::new(208.0, 120.0),
+            ],
+            false,
+            8,
+        ));
+        assert!(
+            is_scratch_out_gesture(&diag_scratch),
+            "diagonal back-and-forth scratch-out should trigger"
+        );
+
+        // 3. Normal letter 'z' / 'Z' (only 2 reversals -> MUST NOT trigger)
+        let letter_z = make_stroke(sample_polyline(
+            &[
+                Point::new(100.0, 100.0),
+                Point::new(122.0, 100.0),
+                Point::new(100.0, 122.0),
+                Point::new(122.0, 122.0),
+            ],
+            false,
+            8,
+        ));
+        assert!(!is_scratch_out_gesture(&letter_z), "letter 'z' must not trigger");
+
+        // 4. Normal letter 'w' / 'W' (advances monotonically in X -> MUST NOT trigger)
+        let letter_w = make_stroke(sample_polyline(
+            &[
+                Point::new(100.0, 100.0),
+                Point::new(106.0, 120.0),
+                Point::new(112.0, 104.0),
+                Point::new(118.0, 120.0),
+                Point::new(124.0, 100.0),
+            ],
+            false,
+            6,
+        ));
+        assert!(!is_scratch_out_gesture(&letter_w), "letter 'w' must not trigger");
+
+        // 5. Normal letter 'm' / 'M' (advances monotonically in X -> MUST NOT trigger)
+        let letter_m = make_stroke(sample_polyline(
+            &[
+                Point::new(100.0, 120.0),
+                Point::new(102.0, 100.0),
+                Point::new(110.0, 118.0),
+                Point::new(118.0, 100.0),
+                Point::new(122.0, 120.0),
+            ],
+            false,
+            6,
+        ));
+        assert!(!is_scratch_out_gesture(&letter_m), "letter 'm' must not trigger");
+
+        // 6. Cursive word stroke (advances right across 95 pt -> MUST NOT trigger)
+        let mut cursive_pts = Vec::new();
+        for i in 0..=60 {
+            let t = i as f32 / 60.0;
+            let x = 100.0 + t * 95.0;
+            let y = 150.0 + (t * std::f32::consts::TAU * 4.5).sin() * 9.0;
+            cursive_pts.push(Point::new(x, y));
+        }
+        assert!(
+            !is_scratch_out_gesture(&make_stroke(cursive_pts)),
+            "cursive word must not trigger"
+        );
     }
 }

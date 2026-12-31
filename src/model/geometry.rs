@@ -195,3 +195,370 @@ impl MarginExpansion {
         base_h + self.top + self.bottom
     }
 }
+
+/// Ray-casting point-in-polygon test in page coordinates.
+#[inline]
+pub fn point_in_polygon(p: Point, poly: &[Point]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = poly[i];
+        let pj = poly[j];
+        if ((pi.y > p.y) != (pj.y > p.y))
+            && (p.x < (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y + 1e-6) + pi.x)
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Axis-aligned bounding box of a polygon (or `None` if empty).
+pub fn polygon_bbox(poly: &[Point]) -> Option<Rect> {
+    let first = poly.first()?;
+    let mut min_x = first.x;
+    let mut max_x = first.x;
+    let mut min_y = first.y;
+    let mut max_y = first.y;
+    for p in &poly[1..] {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    Some(Rect::from_ltrb(min_x, min_y, max_x, max_y))
+}
+
+/// Points per centimeter in PDF coordinate space (`72 pt / 2.54 cm`).
+pub const PT_PER_CM: f32 = 72.0 / 2.54;
+/// Points per millimeter in PDF coordinate space (`72 pt / 25.4 mm`).
+pub const PT_PER_MM: f32 = 72.0 / 25.4;
+
+/// Interactive editor-only Geometry Tool overlays (never exported to PDF).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeometryToolKind {
+    Ruler,
+    SetSquare,
+    Protractor,
+}
+
+impl GeometryToolKind {
+    pub const ALL: [Self; 3] = [Self::Ruler, Self::SetSquare, Self::Protractor];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ruler => "Ruler",
+            Self::SetSquare => "Set Square",
+            Self::Protractor => "Protractor",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Ruler => "Ruler",
+            Self::SetSquare => "Set Sq",
+            Self::Protractor => "Protr.",
+        }
+    }
+}
+
+/// Active geometry tool snap constraint locked on pen-down when drawing near an edge or arc.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GeometrySnapLock {
+    /// Straight edge defined by origin point `a` and unit direction `(ux, uy)`, clamped to `[0, len]`.
+    StraightEdge {
+        a: Point,
+        ux: f32,
+        uy: f32,
+        len: f32,
+        start_t: f32,
+        angle_deg: f32,
+    },
+    /// Semicircular protractor arc centered at `center` with radius `radius` and tool rotation `base_angle_rad`.
+    ProtractorArc {
+        center: Point,
+        radius: f32,
+        base_angle_rad: f32,
+        start_local_deg: f32,
+    },
+}
+
+/// State of an active semi-transparent interactive Geometry Tool overlay on a page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeometryToolState {
+    pub kind: GeometryToolKind,
+    pub page_index: usize,
+    /// Anchor/center in page points.
+    pub center: Point,
+    /// Rotation angle in degrees (clockwise in screen/page top-down coordinates).
+    pub angle_deg: f32,
+    /// Primary size in PDF points (Ruler length = 12 cm, Set Square leg = 8 cm, Protractor radius = 4.5 cm).
+    pub size_pt: f32,
+}
+
+impl GeometryToolState {
+    pub fn new(kind: GeometryToolKind, page_index: usize, center: Point) -> Self {
+        let size_pt = match kind {
+            GeometryToolKind::Ruler => 12.0 * PT_PER_CM,     // ~340 pt (12 cm)
+            GeometryToolKind::SetSquare => 8.0 * PT_PER_CM,  // ~227 pt (8 cm legs)
+            GeometryToolKind::Protractor => 4.5 * PT_PER_CM, // ~127.5 pt radius
+        };
+        Self {
+            kind,
+            page_index,
+            center,
+            angle_deg: 0.0,
+            size_pt,
+        }
+    }
+
+    #[inline]
+    pub fn angle_rad(&self) -> f32 {
+        self.angle_deg.to_radians()
+    }
+
+    /// Transforms a local tool coordinate `(lx, ly)` into page coordinates.
+    #[inline]
+    pub fn local_to_page(&self, lx: f32, ly: f32) -> Point {
+        let (s, c) = self.angle_rad().sin_cos();
+        Point::new(
+            self.center.x + lx * c - ly * s,
+            self.center.y + lx * s + ly * c,
+        )
+    }
+
+    /// Transforms a page coordinate into local tool coordinates.
+    #[inline]
+    pub fn page_to_local(&self, p: Point) -> Point {
+        let dx = p.x - self.center.x;
+        let dy = p.y - self.center.y;
+        let (s, c) = self.angle_rad().sin_cos();
+        Point::new(dx * c + dy * s, -dx * s + dy * c)
+    }
+
+    /// Ruler width (thickness) in PDF points.
+    #[inline]
+    pub fn ruler_thickness(&self) -> f32 {
+        44.0
+    }
+
+    /// Returns the page-space position of the interactive rotation handle knob.
+    pub fn rotate_handle_pos(&self) -> Point {
+        match self.kind {
+            GeometryToolKind::Ruler => {
+                self.local_to_page(self.size_pt * 0.5 + 16.0, 0.0)
+            }
+            GeometryToolKind::SetSquare => {
+                // Outside the hypotenuse midpoint
+                let half = self.size_pt * 0.5;
+                self.local_to_page(half * 0.55 + 16.0, -half * 0.55 - 16.0)
+            }
+            GeometryToolKind::Protractor => {
+                self.local_to_page(0.0, -(self.size_pt + 16.0))
+            }
+        }
+    }
+
+    /// Snaps an angle subtly when within `2.5°` of any multiple of `15°` (0, 15, 30, 45, 60, 90, ...).
+    pub fn snap_angle(deg: f32, force_15: bool) -> f32 {
+        let mut norm = deg % 360.0;
+        if norm > 180.0 {
+            norm -= 360.0;
+        } else if norm <= -180.0 {
+            norm += 360.0;
+        }
+        let nearest = (norm / 15.0).round() * 15.0;
+        if force_15 || (norm - nearest).abs() <= 2.5 {
+            if nearest.abs() < 1e-4 || (nearest.abs() - 180.0).abs() < 1e-4 && nearest < 0.0 {
+                0.0
+            } else {
+                nearest
+            }
+        } else {
+            norm
+        }
+    }
+
+    /// Returns `true` if `page_pos` hits the rotation handle knob (within `hit_r` page points).
+    pub fn hit_test_rotate_handle(&self, page_pos: Point, hit_r: f32) -> bool {
+        self.rotate_handle_pos().dist(page_pos) <= hit_r
+    }
+
+    /// Returns `true` if `page_pos` lies inside the draggable body of the geometry tool.
+    pub fn hit_test_body(&self, page_pos: Point) -> bool {
+        let lp = self.page_to_local(page_pos);
+        match self.kind {
+            GeometryToolKind::Ruler => {
+                let hw = self.size_pt * 0.5;
+                let hh = self.ruler_thickness() * 0.5;
+                lp.x >= -hw && lp.x <= hw && lp.y >= -hh && lp.y <= hh
+            }
+            GeometryToolKind::SetSquare => {
+                // Right triangle with right angle at (-s/3, +s/3), horizontal leg +s, vertical leg -s
+                let s = self.size_pt;
+                let ox = -s / 3.0;
+                let oy = s / 3.0;
+                let u = lp.x - ox;
+                let v = oy - lp.y;
+                u >= 0.0 && v >= 0.0 && (u + v) <= s
+            }
+            GeometryToolKind::Protractor => {
+                // Upper semicircle centered at (0, 0) with radius `size_pt` (ly <= 8.0 base lip)
+                let r = self.size_pt;
+                lp.y <= 10.0 && lp.y >= -r && (lp.x * lp.x + lp.y * lp.y) <= (r + 4.0) * (r + 4.0)
+            }
+        }
+    }
+
+    /// Returns the page-space straight edges `(start, end)` of this geometry tool.
+    pub fn straight_edges(&self) -> Vec<(Point, Point)> {
+        match self.kind {
+            GeometryToolKind::Ruler => {
+                let hw = self.size_pt * 0.5;
+                let hh = self.ruler_thickness() * 0.5;
+                vec![
+                    (self.local_to_page(-hw, -hh), self.local_to_page(hw, -hh)),
+                    (self.local_to_page(-hw, hh), self.local_to_page(hw, hh)),
+                ]
+            }
+            GeometryToolKind::SetSquare => {
+                let s = self.size_pt;
+                let ox = -s / 3.0;
+                let oy = s / 3.0;
+                let p0 = self.local_to_page(ox, oy);          // 90° corner
+                let p1 = self.local_to_page(ox + s, oy);      // horizontal leg end
+                let p2 = self.local_to_page(ox, oy - s);      // vertical leg end
+                vec![(p0, p1), (p0, p2), (p1, p2)]
+            }
+            GeometryToolKind::Protractor => {
+                let r = self.size_pt;
+                vec![(self.local_to_page(-r, 0.0), self.local_to_page(r, 0.0))]
+            }
+        }
+    }
+
+    /// Attempts to lock a pen/highlighter start point onto the nearest straight edge or protractor arc
+    /// if within `snap_dist_pt` PDF points. Returns `(snapped_point, lock)`.
+    pub fn try_snap_start(
+        &self,
+        page_pos: Point,
+        snap_dist_pt: f32,
+    ) -> Option<(Point, GeometrySnapLock)> {
+        let mut best_dist = snap_dist_pt;
+        let mut best: Option<(Point, GeometrySnapLock)> = None;
+
+        // Check straight edges
+        for (a, b) in self.straight_edges() {
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1e-3 {
+                continue;
+            }
+            let ux = dx / len;
+            let uy = dy / len;
+            let t = ((page_pos.x - a.x) * ux + (page_pos.y - a.y) * uy).clamp(0.0, len);
+            let proj = Point::new(a.x + ux * t, a.y + uy * t);
+            let d = page_pos.dist(proj);
+            if d < best_dist {
+                best_dist = d;
+                let edge_angle = dy.atan2(dx).to_degrees();
+                best = Some((
+                    proj,
+                    GeometrySnapLock::StraightEdge {
+                        a,
+                        ux,
+                        uy,
+                        len,
+                        start_t: t,
+                        angle_deg: edge_angle,
+                    },
+                ));
+            }
+        }
+
+        // Check Protractor outer semicircular arc
+        if self.kind == GeometryToolKind::Protractor {
+            let lp = self.page_to_local(page_pos);
+            if lp.y <= 12.0 {
+                let r = self.size_pt;
+                let dist_center = (lp.x * lp.x + lp.y * lp.y).sqrt();
+                let radial_err = (dist_center - r).abs();
+                if radial_err < best_dist {
+                    let local_ang = (-lp.y).atan2(lp.x).clamp(0.0, std::f32::consts::PI);
+                    let snapped_local = Point::new(r * local_ang.cos(), -r * local_ang.sin());
+                    let snapped_page = self.local_to_page(snapped_local.x, snapped_local.y);
+                    best = Some((
+                        snapped_page,
+                        GeometrySnapLock::ProtractorArc {
+                            center: self.center,
+                            radius: r,
+                            base_angle_rad: self.angle_rad(),
+                            start_local_deg: local_ang.to_degrees(),
+                        },
+                    ));
+                }
+            }
+        }
+
+        best
+    }
+
+    /// Projects a moving pen/highlighter point onto an active `GeometrySnapLock` and formats
+    /// a live length (cm/mm + angle) or arc angle (°) readout.
+    pub fn snap_motion(lock: GeometrySnapLock, page_pos: Point) -> (Point, String) {
+        match lock {
+            GeometrySnapLock::StraightEdge {
+                a,
+                ux,
+                uy,
+                len,
+                start_t,
+                angle_deg,
+            } => {
+                let t = ((page_pos.x - a.x) * ux + (page_pos.y - a.y) * uy).clamp(0.0, len);
+                let pt = Point::new(a.x + ux * t, a.y + uy * t);
+                let dist_pt = (t - start_t).abs();
+                let cm = dist_pt / PT_PER_CM;
+                let mm = dist_pt / PT_PER_MM;
+                let mut norm_ang = angle_deg % 180.0;
+                if norm_ang > 90.0 {
+                    norm_ang -= 180.0;
+                } else if norm_ang < -90.0 {
+                    norm_ang += 180.0;
+                }
+                let readout = format!("{cm:.1} cm ({mm:.0} mm)  {:.1}°", norm_ang.abs());
+                (pt, readout)
+            }
+            GeometrySnapLock::ProtractorArc {
+                center,
+                radius,
+                base_angle_rad,
+                start_local_deg,
+            } => {
+                let dx = page_pos.x - center.x;
+                let dy = page_pos.y - center.y;
+                let (s, c) = base_angle_rad.sin_cos();
+                let lx = dx * c + dy * s;
+                let ly = -dx * s + dy * c;
+                let local_ang = (-ly).atan2(lx).clamp(0.0, std::f32::consts::PI);
+                let slx = radius * local_ang.cos();
+                let sly = -radius * local_ang.sin();
+                let pt = Point::new(
+                    center.x + slx * c - sly * s,
+                    center.y + slx * s + sly * c,
+                );
+                let cur_deg = local_ang.to_degrees();
+                let swept = (cur_deg - start_local_deg).abs();
+                let readout = format!("{swept:.1}° ({cur_deg:.0}°)");
+                (pt, readout)
+            }
+        }
+    }
+}

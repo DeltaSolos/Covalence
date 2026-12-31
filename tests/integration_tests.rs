@@ -178,6 +178,7 @@ fn sidecar_binary_delta_packing_and_zstd_roundtrip() {
         id: 7,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [28, 92, 212, 255],
         base_width: 2.5,
         points: pts,
@@ -283,6 +284,7 @@ fn shareable_pdf_export_resizes_pages_embeds_invisible_ocr_and_excludes_proposal
         },
         stroke_color: [20, 40, 180, 255],
         stroke_width: 1.5,
+        stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
     });
@@ -297,6 +299,7 @@ fn shareable_pdf_export_resizes_pages_embeds_invisible_ocr_and_excludes_proposal
         },
         stroke_color: [200, 40, 40, 255],
         stroke_width: 1.5,
+        stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: true,
         rationale: None,
     })
@@ -317,6 +320,7 @@ fn shareable_pdf_export_resizes_pages_embeds_invisible_ocr_and_excludes_proposal
         id: 1,
         page_index: 0,
         tool: StrokeTool::Highlighter,
+        style: covalence::model::StrokeStyle::Solid,
         color: [255, 232, 72, 110],
         base_width: 14.0,
         points: vec![
@@ -328,6 +332,7 @@ fn shareable_pdf_export_resizes_pages_embeds_invisible_ocr_and_excludes_proposal
         id: 2,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 24, 34, 255],
         base_width: 2.0,
         points: vec![
@@ -465,6 +470,7 @@ fn partial_segment_eraser_selection_threshold_and_wacom_pad_keys() {
         },
         stroke_color: [0, 0, 0, 255],
         stroke_width: 1.5,
+        stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
     });
@@ -958,6 +964,7 @@ fn ctrl_z_undo_full_shape_eraser_noisy_triangle_and_command_ux() {
         id: 777,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [0, 0, 0, 255],
         base_width: 2.0,
         points: (0..20)
@@ -1116,6 +1123,7 @@ fn normal_mode_text_select_copy_ctrl_backspace_ime_chinese_and_batched_eraser() 
         id: 888,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [0, 0, 0, 255],
         base_width: 2.5,
         points: (0..40)
@@ -1253,6 +1261,7 @@ fn ctrl_pen_recognizes_shapes_and_60fps_canvas_fast_path() {
         id: 99,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [28, 92, 212, 255],
         base_width: 2.5,
         points: vec![StrokePoint::new(100.0, 100.0, 0.7, 0.0, 0.0)],
@@ -1453,6 +1462,7 @@ fn ctrl_pen_recognizes_shapes_and_60fps_canvas_fast_path() {
             id: 500 + s,
             page_index: 0,
             tool: StrokeTool::Pen,
+            style: covalence::model::StrokeStyle::Solid,
             color: [20, 24, 34, 255],
             base_width: 2.5,
             points: (0..50)
@@ -1959,6 +1969,7 @@ fn render_visual_inspection_screenshots() {
         },
         stroke_color: [28, 92, 212, 255],
         stroke_width: 2.5,
+        stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
     });
@@ -1972,6 +1983,7 @@ fn render_visual_inspection_screenshots() {
         },
         stroke_color: [210, 44, 44, 255],
         stroke_width: 2.5,
+        stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
     });
@@ -1979,6 +1991,7 @@ fn render_visual_inspection_screenshots() {
         id: 1,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 24, 34, 255],
         base_width: 3.0,
         points: vec![
@@ -2960,6 +2973,7 @@ fn request4_all_features_and_ux_fixes() {
         id: 501,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 24, 34, 255],
         base_width: 2.5,
         points: vec![
@@ -3207,6 +3221,7 @@ fn request5_photoshop_ui_find_stamps_offline_ink_and_split() {
         id,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 24, 34, 255],
         base_width: 3.0,
         points: pts
@@ -4368,6 +4383,7 @@ fn request7_hints_full_colors_math_ocr_vsplit_fuzzy_spacing_visual_nav_ink_inver
         id: 501,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [22, 24, 28, 255], // Black ink -> must render bright on dark paper!
         base_width: 3.0,
         points: vec![
@@ -4380,6 +4396,7 @@ fn request7_hints_full_colors_math_ocr_vsplit_fuzzy_spacing_visual_nav_ink_inver
         id: 502,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [28, 113, 216, 255],
         base_width: 3.0,
         points: vec![
@@ -4398,6 +4415,7 @@ fn request7_hints_full_colors_math_ocr_vsplit_fuzzy_spacing_visual_nav_ink_inver
         },
         stroke_color: [22, 24, 28, 255],
         stroke_width: 2.2,
+        stroke_style: covalence::model::StrokeStyle::Solid,
         proposed: false,
         rationale: None,
     });
@@ -4607,6 +4625,7 @@ fn request8_inverted_inspector_colors_native_fonts_rich_selection_and_wysiwyg_ex
         id: sid,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [22, 24, 28, 255],
         base_width: 3.0,
         points: vec![
@@ -5091,6 +5110,7 @@ fn request9_system_transparent_bars_no_holes_f_textbox_ctrl_d_and_50_colors() {
         id: doc.alloc_id(),
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [220, 30, 30, 255],
         base_width: 8.0,
         points: vec![
@@ -5214,6 +5234,7 @@ fn request9_system_transparent_bars_no_holes_f_textbox_ctrl_d_and_50_colors() {
         id: doc.alloc_id(),
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 22, 26, 255],
         base_width: 2.5,
         points: vec![
@@ -5830,6 +5851,7 @@ fn request11_textbox_vim_grammar_margins_snip_gap_revert_tabs_bg_save() {
         id: 777,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 20, 24, 255],
         base_width: 2.0,
         points: vec![
@@ -6412,6 +6434,7 @@ fn request13_collision_direct_calc_excalifont_post_page_gtk_and_export_inversion
         id,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [24, 24, 28, 255],
         base_width: 2.0,
         points: pts
@@ -6493,6 +6516,7 @@ fn request13_collision_direct_calc_excalifont_post_page_gtk_and_export_inversion
         id: 77,
         page_index: 1,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [255, 255, 255, 255],
         base_width: 3.0,
         points: vec![
@@ -6519,4 +6543,609 @@ fn request13_collision_direct_calc_excalifont_post_page_gtk_and_export_inversion
         .filter(|px| px[0] < 90 && px[1] < 90 && px[2] < 90)
         .count();
     assert!(dark_px > 100, "Inverted white stroke must produce dark pixels on exported white PDF (got {dark_px})");
+}
+
+#[test]
+fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
+    use covalence::app::{
+        selection_handle_rects, AppCommand, AppConfig, AppController, AppMode, KeyInput, Modifiers,
+        PenToolKind as AppTool, PointerButton, SelectMode, SelectionHandle, TabletInputEvent,
+    };
+    use covalence::model::{
+        eval_pressure_curve, is_scratch_out_gesture, pressure_to_width, Document, FieldSource,
+        FieldType, FillableField, GeometryToolKind, GeometryToolState, PageState, PlacedImage,
+        Point, QuickShapeTool, Rect, Shape, ShapeKind, Stroke, StrokePoint, StrokeStyle,
+        StrokeTool, UndoAction, PRESSURE_CURVE_FIRM, PRESSURE_CURVE_LINEAR, PRESSURE_CURVE_SOFT,
+    };
+    use covalence::render::{
+        left_rail_hit_rects, pressure_curve_modal_hit_rects, right_inspector_hit_rects_for_tool,
+        Canvas, LeftRailAction, PenToolKind as RenderTool, RenderExtras, RenderMode, RenderState,
+        RightInspectorHit, Theme, TinySkiaCanvas,
+    };
+    use covalence::storage::{
+        export_shareable_pdf_full, load_sidecar, save_sidecar, ExportOptions,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let pdf_path = tmp.path().join("phase1.pdf");
+    let orig_path = tmp.path().join("phase1.orig.pdf");
+    {
+        use lopdf::{dictionary, Document as PdfDoc, Object, Stream};
+        let mut pdf = PdfDoc::with_version("1.5");
+        let pages_id = pdf.new_object_id();
+        let content_id =
+            pdf.add_object(Stream::new(dictionary! {}, b"q 1 1 1 rg 0 0 595 842 re f Q\n".to_vec()));
+        let page_id = pdf.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => content_id,
+        });
+        pdf.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        pdf.trailer.set("Root", cat_id);
+        pdf.save(&orig_path).unwrap();
+    }
+
+    let mut cfg = AppConfig::default();
+    assert!(cfg.stylus_gestures, "stylus_gestures must default ON");
+    assert_eq!(cfg.pen_stabilizer, 0.0);
+    assert_eq!(cfg.pressure_curve, PRESSURE_CURVE_LINEAR);
+
+    // Config TOML persistence for stylus_gestures, pen_stabilizer, pressure_curve
+    cfg.pen_stabilizer = 0.6;
+    cfg.pressure_curve = PRESSURE_CURVE_SOFT;
+    let cfg_path = tmp.path().join("config.toml");
+    cfg.save_to(&cfg_path).unwrap();
+    let cfg_loaded = AppConfig::load_from(&cfg_path).unwrap();
+    assert!(cfg_loaded.stylus_gestures);
+    assert!((cfg_loaded.pen_stabilizer - 0.6).abs() < 1e-4);
+    assert_eq!(cfg_loaded.pressure_curve, PRESSURE_CURVE_SOFT);
+
+    // Pressure curve math: Soft > Linear > Firm at mid-pressure 0.5
+    let w_soft = pressure_to_width(4.0, 0.5, 0.85, PRESSURE_CURVE_SOFT);
+    let w_lin = pressure_to_width(4.0, 0.5, 0.85, PRESSURE_CURVE_LINEAR);
+    let w_firm = pressure_to_width(4.0, 0.5, 0.85, PRESSURE_CURVE_FIRM);
+    assert!(w_soft > w_lin && w_lin > w_firm, "soft={w_soft} lin={w_lin} firm={w_firm}");
+    assert!((eval_pressure_curve(0.0, PRESSURE_CURVE_SOFT)).abs() < 1e-4);
+    assert!((eval_pressure_curve(1.0, PRESSURE_CURVE_FIRM) - 1.0).abs() < 1e-4);
+
+    let mut doc = Document::new(
+        pdf_path.clone(),
+        orig_path,
+        tmp.path().join("phase1.cov"),
+        vec![
+            PageState::new_original(0, 595.0, 842.0),
+            PageState::new_blank(595.0, 842.0, PageGuide::Blank),
+        ],
+        [0u8; 32],
+    );
+
+    // =========================================================================
+    // #1: Freeform Lasso Selection + Right Inspector Section 2 Swap
+    // =========================================================================
+    let (_, _, lr_hits) = left_rail_hit_rects(1280.0, 800.0, false);
+    assert!(lr_hits.iter().any(|h| h.action == LeftRailAction::Tool(RenderTool::Geometry)));
+    assert!(lr_hits.iter().any(|h| h.action == LeftRailAction::Tool(RenderTool::Laser)));
+
+    let (_, _, sel_ri_hits) = right_inspector_hit_rects_for_tool(
+        1280.0,
+        800.0,
+        false,
+        228.0,
+        false,
+        (248.0, 560.0),
+        [0.11, 0.22, 0.12, 0.12, 0.11, 0.16, 0.16],
+        144,
+        0,
+        2,
+        0,
+        0,
+        &[],
+        &[],
+        0,
+        RenderTool::Select,
+    );
+    assert!(sel_ri_hits.iter().any(|h| h.action == RightInspectorHit::SelectMode(SelectMode::Rect)));
+    assert!(sel_ri_hits.iter().any(|h| h.action == RightInspectorHit::SelectMode(SelectMode::Lasso)));
+    assert!(sel_ri_hits.iter().any(|h| h.action == RightInspectorHit::SelectFlipH));
+    assert!(sel_ri_hits.iter().any(|h| h.action == RightInspectorHit::SelectFlipV));
+    assert!(sel_ri_hits.iter().any(|h| h.action == RightInspectorHit::SelectDuplicate));
+
+    // Populate page 0 with inside & outside objects
+    let s_in = Stroke {
+        id: doc.alloc_id(),
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        style: StrokeStyle::Solid,
+        color: [20, 40, 180, 255],
+        base_width: 2.5,
+        points: vec![
+            StrokePoint::new(120.0, 120.0, 0.6, 0.0, 0.0),
+            StrokePoint::new(170.0, 130.0, 0.6, 0.0, 0.0),
+        ],
+    };
+    let s_out = Stroke {
+        id: doc.alloc_id(),
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        style: StrokeStyle::Solid,
+        color: [20, 40, 180, 255],
+        base_width: 2.5,
+        points: vec![
+            StrokePoint::new(400.0, 400.0, 0.6, 0.0, 0.0),
+            StrokePoint::new(450.0, 420.0, 0.6, 0.0, 0.0),
+        ],
+    };
+    let sh_in = Shape {
+        id: "sh_lasso_in".into(),
+        page_index: 0,
+        kind: ShapeKind::Rectangle {
+            rect: Rect::new(130.0, 145.0, 50.0, 35.0),
+            label: None,
+            fill: None,
+            rounded: false,
+        },
+        stroke_color: [20, 120, 60, 255],
+        stroke_width: 2.0,
+        stroke_style: StrokeStyle::Solid,
+        proposed: false,
+        rationale: None,
+    };
+    let mut f_in = FillableField::new(
+        0,
+        Rect::new(130.0, 190.0, 48.0, 18.0),
+        FieldType::SingleLineText,
+        FieldSource::Manual,
+    );
+    f_in.value = "inside".into();
+    let f_in_id = f_in.id.clone();
+    doc.pages[0].strokes.push(s_in.clone());
+    doc.pages[0].strokes.push(s_out.clone());
+    doc.pages[0].shapes.push(sh_in.clone());
+    doc.pages[0].fields.push(f_in);
+    doc.pages[0].placed_images.push(PlacedImage {
+        id: "img_in".into(),
+        rect: Rect::new(185.0, 130.0, 30.0, 30.0),
+        width_px: 10,
+        height_px: 10,
+        png_bytes: Vec::new(),
+    });
+    doc.bump_revision();
+
+    let mut ctrl = AppController::new(&cfg);
+    ctrl.mode = AppMode::Pen;
+    ctrl.set_pen_tool(AppTool::Select);
+    ctrl.select_mode = SelectMode::Lasso;
+    // Drag a freeform polygon around (100..230, 100..225)
+    let lasso_path = [
+        Point::new(100.0, 100.0),
+        Point::new(230.0, 105.0),
+        Point::new(228.0, 225.0),
+        Point::new(102.0, 222.0),
+    ];
+    ctrl.handle_pointer_down(&mut doc, &cfg, lasso_path[0], PointerButton::Left, Modifiers::default());
+    for &p in &lasso_path[1..] {
+        ctrl.handle_pointer_motion(&mut doc, &cfg, p, true, Modifiers::default());
+    }
+    assert!(ctrl.lasso_points.len() >= 4);
+    let up_cmd = ctrl.handle_pointer_up(&mut doc);
+    assert!(matches!(up_cmd, AppCommand::CaptureSnip { .. }), "lasso >= 8x8 must keep Snip capture working");
+    assert_eq!(ctrl.selected_strokes, vec![s_in.id]);
+    assert_eq!(ctrl.selected_shapes, vec!["sh_lasso_in".to_string()]);
+    assert_eq!(ctrl.selected_fields, vec![f_in_id]);
+    assert_eq!(ctrl.selected_placed_images, vec!["img_in".to_string()]);
+
+    // =========================================================================
+    // #2: Selection Transform Handles (Scale, Rotate, Flip, Dup, Copy/Paste, Batch Recolor/Width)
+    // =========================================================================
+    ctrl.selected_fields.clear();
+    ctrl.selected_placed_images.clear();
+    let orig_bb = ctrl.selected_objects_bbox(&doc).unwrap();
+    let handles = selection_handle_rects(orig_bb, ctrl.zoom);
+    let br_center = handles
+        .iter()
+        .find(|(k, _)| *k == SelectionHandle::BottomRight)
+        .unwrap()
+        .1
+        .center();
+    // Scale proportionally by dragging BottomRight corner outward
+    ctrl.handle_pointer_down(&mut doc, &cfg, br_center, PointerButton::Left, Modifiers::default());
+    ctrl.handle_pointer_motion(
+        &mut doc,
+        &cfg,
+        Point::new(br_center.x + orig_bb.w * 0.5, br_center.y + orig_bb.h * 0.5),
+        true,
+        Modifiers::default(),
+    );
+    ctrl.handle_pointer_up(&mut doc);
+    let scaled_bb = ctrl.selected_objects_bbox(&doc).unwrap();
+    assert!(scaled_bb.w > orig_bb.w * 1.35, "proportional scale should grow bbox width");
+    assert!(doc.undo(), "scale must be 1-step undoable");
+    let undone_bb = ctrl.selected_objects_bbox(&doc).unwrap();
+    assert!((undone_bb.w - orig_bb.w).abs() < 1.0, "undo must restore exact original width");
+
+    // Rotate 45° via top-center rotation knob with Shift snap
+    let rot_center = selection_handle_rects(orig_bb, ctrl.zoom)
+        .iter()
+        .find(|(k, _)| *k == SelectionHandle::Rotate)
+        .unwrap()
+        .1
+        .center();
+    let bb_c = orig_bb.center();
+    let r_dist = rot_center.dist(bb_c);
+    ctrl.handle_pointer_down(&mut doc, &cfg, rot_center, PointerButton::Left, Modifiers::default());
+    let target_45 = Point::new(
+        bb_c.x + r_dist * (-std::f32::consts::FRAC_PI_4).cos(),
+        bb_c.y + r_dist * (-std::f32::consts::FRAC_PI_4).sin(),
+    );
+    ctrl.handle_pointer_motion(
+        &mut doc,
+        &cfg,
+        target_45,
+        true,
+        Modifiers { ctrl: false, alt: false, shift: true },
+    );
+    ctrl.handle_pointer_up(&mut doc);
+    assert!(matches!(doc.pages[0].shapes[0].kind, ShapeKind::Polygon { .. }));
+    assert!(doc.undo());
+    assert!(matches!(doc.pages[0].shapes[0].kind, ShapeKind::Rectangle { .. }));
+
+    // Flip H + Duplicate + Cross-Page Copy/Paste + Batch Recolor/Re-width/Restyle/Fill
+    let orig_x0 = doc.pages[0].strokes[0].points[0].x;
+    assert!(ctrl.flip_selected_objects(&mut doc, true));
+    assert_ne!(doc.pages[0].strokes[0].points[0].x, orig_x0);
+    assert!(doc.undo());
+    assert!((doc.pages[0].strokes[0].points[0].x - orig_x0).abs() < 0.01);
+
+    let before_dup_strokes = doc.pages[0].strokes.len();
+    assert!(ctrl.duplicate_selected_objects(&mut doc));
+    assert_eq!(doc.pages[0].strokes.len(), before_dup_strokes + 1);
+    assert!(doc.undo());
+    assert_eq!(doc.pages[0].strokes.len(), before_dup_strokes);
+
+    // Copy on page 0 -> paste onto page 1
+    ctrl.selected_strokes = vec![s_in.id];
+    ctrl.selected_shapes = vec!["sh_lasso_in".to_string()];
+    assert!(ctrl.copy_selected_objects(&doc));
+    ctrl.page_index = 1;
+    assert!(ctrl.paste_selected_objects(&mut doc));
+    assert_eq!(doc.pages[1].strokes.len(), 1);
+    assert_eq!(doc.pages[1].shapes.len(), 1);
+    assert!(doc.undo());
+    assert!(doc.pages[1].strokes.is_empty());
+
+    // Batch recolor, re-width, restyle, shape fill toggle on page 0
+    ctrl.page_index = 0;
+    ctrl.selected_strokes = vec![s_in.id];
+    ctrl.selected_shapes = vec!["sh_lasso_in".to_string()];
+    let red = [200, 30, 40, 255];
+    assert!(ctrl.batch_recolor_selected(&mut doc, red));
+    assert_eq!(doc.pages[0].strokes[0].color, red);
+    assert_eq!(doc.pages[0].shapes[0].stroke_color, red);
+    assert!(ctrl.batch_rewidth_selected(&mut doc, 5.5));
+    assert!((doc.pages[0].strokes[0].base_width - 5.5).abs() < 1e-4);
+    assert!((doc.pages[0].shapes[0].stroke_width - 5.5).abs() < 1e-4);
+    assert!(ctrl.batch_restyle_selected(&mut doc, StrokeStyle::Dashed));
+    assert_eq!(doc.pages[0].strokes[0].style, StrokeStyle::Dashed);
+    assert_eq!(doc.pages[0].shapes[0].stroke_style, StrokeStyle::Dashed);
+    assert!(ctrl.batch_toggle_shape_fill_selected(&mut doc, true));
+    assert!(doc.pages[0].shapes[0].is_filled());
+    assert!(doc.undo());
+    assert!(!doc.pages[0].shapes[0].is_filled());
+
+    // =========================================================================
+    // #3: Stylus Gestures (Scratch-Out to Erase & Hold-to-Snap Shapes)
+    // =========================================================================
+    ctrl.clear_all_selections();
+    ctrl.set_pen_tool(AppTool::Pen);
+    let mut cfg_no_stab = cfg.clone();
+    cfg_no_stab.pen_stabilizer = 0.0;
+    cfg_no_stab.stylus_gestures = true;
+
+    let count_before_scratch = doc.pages[0].strokes.len();
+    let scratch_pts = [
+        Point::new(115.0, 118.0),
+        Point::new(175.0, 120.0),
+        Point::new(117.0, 124.0),
+        Point::new(176.0, 127.0),
+        Point::new(116.0, 131.0),
+        Point::new(174.0, 134.0),
+    ];
+    ctrl.handle_pointer_down(&mut doc, &cfg_no_stab, scratch_pts[0], PointerButton::Left, Modifiers::default());
+    for win in scratch_pts.windows(2) {
+        for step in 1..=6 {
+            let t = step as f32 / 6.0;
+            let p = Point::new(win[0].x + (win[1].x - win[0].x) * t, win[0].y + (win[1].y - win[0].y) * t);
+            ctrl.handle_pointer_motion(&mut doc, &cfg_no_stab, p, true, Modifiers::default());
+        }
+    }
+    assert!(is_scratch_out_gesture(ctrl.active_stroke.as_ref().unwrap()));
+    ctrl.handle_pointer_up(&mut doc);
+    assert_eq!(doc.pages[0].strokes.len(), count_before_scratch - 1);
+    assert!(!doc.pages[0].strokes.iter().any(|s| s.id == s_in.id));
+    assert!(doc.undo(), "scratch-out erase must be 1-step undoable");
+    assert_eq!(doc.pages[0].strokes.len(), count_before_scratch);
+
+    // Hold-to-snap: draw a straight horizontal Pen stroke and invoke `try_hold_snap_active_stroke`
+    ctrl.handle_pointer_down(&mut doc, &cfg_no_stab, Point::new(250.0, 300.0), PointerButton::Left, Modifiers::default());
+    for i in 1..=12 {
+        ctrl.handle_pointer_motion(
+            &mut doc,
+            &cfg_no_stab,
+            Point::new(250.0 + i as f32 * 8.0, 300.0),
+            true,
+            Modifiers::default(),
+        );
+    }
+    assert!(ctrl.try_hold_snap_active_stroke(&mut doc), "hold-to-snap should recognize Line");
+    assert!(ctrl.draft_shape.is_some());
+    ctrl.handle_pointer_up(&mut doc);
+    assert!(doc.pages[0].shapes.iter().any(|sh| matches!(sh.kind, ShapeKind::Line { .. })));
+
+    // =========================================================================
+    // #4: Stabilizer + Stroke Styles + Shape Fill + Sidecar v5 & PDF Export Round-Trip
+    // =========================================================================
+    let mut cfg_stab = cfg.clone();
+    cfg_stab.pen_stabilizer = 0.85;
+    ctrl.handle_tablet(
+        &mut doc,
+        &cfg_stab,
+        TabletInputEvent::Down {
+            page_pos: Point::new(50.0, 500.0),
+            pressure: 0.5,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            is_eraser_end: false,
+        },
+    );
+    let recorded_p = ctrl.active_stroke.as_ref().unwrap().points[0].pressure;
+    assert!(recorded_p > 0.65, "Soft pressure curve should boost 0.5 -> {recorded_p}");
+    for i in 1..=10 {
+        let jitter = if i % 2 == 0 { 12.0 } else { -12.0 };
+        ctrl.handle_tablet(
+            &mut doc,
+            &cfg_stab,
+            TabletInputEvent::Motion {
+                page_pos: Point::new(50.0 + i as f32 * 10.0, 500.0 + jitter),
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+            },
+        );
+    }
+    let max_dev = ctrl
+        .active_stroke
+        .as_ref()
+        .unwrap()
+        .points
+        .iter()
+        .map(|p| (p.y - 500.0).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_dev < 8.0, "pen_stabilizer=0.85 must damp +-12pt jitter (got {max_dev})");
+    ctrl.handle_tablet(&mut doc, &cfg_stab, TabletInputEvent::Up);
+
+    for (idx, style) in [
+        StrokeStyle::Dashed,
+        StrokeStyle::Dotted,
+        StrokeStyle::Calligraphy,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 550.0 + idx as f32 * 24.0;
+        let id = doc.alloc_id();
+        doc.execute(UndoAction::AddStroke {
+            page_index: 0,
+            stroke: Stroke {
+                id,
+                page_index: 0,
+                tool: StrokeTool::Pen,
+                style,
+                color: [28, 78, 216, 255],
+                base_width: 3.5,
+                points: vec![
+                    StrokePoint::new(60.0, y, 0.7, 0.0, 0.0),
+                    StrokePoint::new(220.0, y + 6.0, 0.85, 0.0, 0.0),
+                ],
+            },
+        });
+    }
+    let filled_dashed = Shape::snap_from_drag_styled(
+        "sh_filled_dashed".into(),
+        0,
+        QuickShapeTool::Rectangle,
+        Point::new(260.0, 540.0),
+        Point::new(380.0, 610.0),
+        false,
+        [27, 127, 75, 255],
+        2.5,
+        StrokeStyle::Dashed,
+        true,
+    );
+    doc.execute(UndoAction::AddShape {
+        page_index: 0,
+        shape: filled_dashed,
+    });
+
+    save_sidecar(&doc, true).unwrap();
+    let loaded_sc = load_sidecar(&doc.sidecar_path).unwrap();
+    assert!(loaded_sc.pages[0].strokes.iter().any(|s| s.style == StrokeStyle::Calligraphy));
+    assert!(loaded_sc.pages[0].strokes.iter().any(|s| s.style == StrokeStyle::Dotted));
+    assert!(loaded_sc.pages[0].strokes.iter().any(|s| s.style == StrokeStyle::Dashed));
+    let sc_sh = loaded_sc.pages[0].shapes.iter().find(|s| s.id == "sh_filled_dashed").unwrap();
+    assert_eq!(sc_sh.stroke_style, StrokeStyle::Dashed);
+    assert!(sc_sh.is_filled());
+
+    let exported = tmp.path().join("phase1_out.pdf");
+    export_shareable_pdf_full(&mut doc, &exported, &ExportOptions::default(), None).unwrap();
+    let eng = PdfiumEngine::open(&exported).unwrap();
+    let rendered = eng.render_page(0, 144.0).unwrap();
+    assert!(rendered.width > 100 && rendered.height > 100);
+
+    // =========================================================================
+    // #5: Geometry Tools (Ruler, Set Square, Protractor + Right Inspector Swap + Edge/Arc Snapping)
+    // =========================================================================
+    let (_, _, geo_ri_hits) = right_inspector_hit_rects_for_tool(
+        1280.0,
+        800.0,
+        false,
+        228.0,
+        false,
+        (248.0, 560.0),
+        [0.11, 0.22, 0.12, 0.12, 0.11, 0.16, 0.16],
+        144,
+        0,
+        2,
+        0,
+        0,
+        &[],
+        &[],
+        0,
+        RenderTool::Geometry,
+    );
+    assert!(geo_ri_hits.iter().any(|h| h.action == RightInspectorHit::GeometryTool(GeometryToolKind::Ruler)));
+    assert!(geo_ri_hits.iter().any(|h| h.action == RightInspectorHit::GeometryTool(GeometryToolKind::SetSquare)));
+    assert!(geo_ri_hits.iter().any(|h| h.action == RightInspectorHit::GeometryTool(GeometryToolKind::Protractor)));
+    assert!(geo_ri_hits.iter().any(|h| h.action == RightInspectorHit::GeometryHide));
+
+    ctrl.set_pen_tool(AppTool::Geometry);
+    ctrl.activate_geometry_tool(&doc, GeometryToolKind::Ruler);
+    ctrl.geometry_tool.as_mut().unwrap().center = Point::new(300.0, 400.0);
+    ctrl.geometry_tool.as_mut().unwrap().angle_deg = 0.0;
+    ctrl.handle_key(&mut doc, &mut cfg_no_stab, KeyInput::Char(']'), Modifiers { ctrl: false, alt: false, shift: true });
+    assert!((ctrl.geometry_tool.unwrap().angle_deg - 15.0).abs() < 0.01);
+    ctrl.geometry_tool.as_mut().unwrap().angle_deg = 0.0;
+
+    // Switch to Pen and draw near top edge of Ruler (y = 400 - 22 = 378)
+    ctrl.set_pen_tool(AppTool::Pen);
+    ctrl.handle_pointer_down(&mut doc, &cfg_no_stab, Point::new(200.0, 382.0), PointerButton::Left, Modifiers::default());
+    ctrl.handle_pointer_motion(&mut doc, &cfg_no_stab, Point::new(310.0, 390.0), true, Modifiers::default());
+    assert!(ctrl.geometry_snap_readout.as_deref().is_some_and(|r| r.contains("cm")));
+    for p in &ctrl.active_stroke.as_ref().unwrap().points {
+        assert!((p.y - 378.0).abs() < 0.05, "ruler snap should lock y=378.0, got {}", p.y);
+    }
+    ctrl.handle_pointer_up(&mut doc);
+
+    // Protractor arc snapping
+    ctrl.activate_geometry_tool(&doc, GeometryToolKind::Protractor);
+    let gt = GeometryToolState::new(GeometryToolKind::Protractor, 0, Point::new(300.0, 500.0));
+    ctrl.geometry_tool = Some(gt);
+    let r = gt.size_pt;
+    ctrl.handle_pointer_down(&mut doc, &cfg_no_stab, Point::new(300.0 + r + 3.0, 498.0), PointerButton::Left, Modifiers::default());
+    ctrl.handle_pointer_motion(&mut doc, &cfg_no_stab, Point::new(300.0, 500.0 - r - 4.0), true, Modifiers::default());
+    assert!(ctrl.geometry_snap_readout.as_deref().is_some_and(|r| r.contains('°')));
+    let last_arc_pt = ctrl.active_stroke.as_ref().unwrap().points.last().unwrap().pos();
+    assert!((last_arc_pt.dist(gt.center) - r).abs() < 0.5, "protractor snap must lock exact radius");
+    ctrl.handle_pointer_up(&mut doc);
+
+    // =========================================================================
+    // #17: Laser Pointer Tool (Ephemeral, Never Mutates Document, 2s Idle Fade)
+    // =========================================================================
+    let strokes_before_laser = doc.pages[0].strokes.len();
+    doc.dirty = false;
+    ctrl.set_pen_tool(AppTool::Laser);
+    ctrl.handle_pointer_down(&mut doc, &cfg, Point::new(100.0, 100.0), PointerButton::Left, Modifiers::default());
+    ctrl.handle_pointer_motion(&mut doc, &cfg, Point::new(220.0, 140.0), true, Modifiers::default());
+    ctrl.handle_pointer_up(&mut doc);
+    assert_eq!(doc.pages[0].strokes.len(), strokes_before_laser, "Laser must NEVER mutate Document strokes");
+    assert!(!doc.dirty, "Laser must NEVER dirty Document");
+    assert_eq!(ctrl.laser_trails.len(), 1);
+    assert!((ctrl.laser_fade_alpha - 1.0).abs() < 1e-4);
+
+    let t_done = ctrl.laser_last_activity.unwrap();
+    let (anim_1s, _) = ctrl.tick_laser_fade(t_done + std::time::Duration::from_millis(1500));
+    assert!(!anim_1s && (ctrl.laser_fade_alpha - 1.0).abs() < 1e-4);
+    let (anim_mid, changed_mid) = ctrl.tick_laser_fade(t_done + std::time::Duration::from_millis(2250));
+    assert!(anim_mid && changed_mid && ctrl.laser_fade_alpha > 0.3 && ctrl.laser_fade_alpha < 0.7);
+    let (anim_end, changed_end) = ctrl.tick_laser_fade(t_done + std::time::Duration::from_millis(2600));
+    assert!(!anim_end && changed_end && ctrl.laser_trails.is_empty());
+
+    // Pressure curve modal hit rects & full render smoke test
+    let (pc_panel, pc_graph, pc_hits) = pressure_curve_modal_hit_rects(1280.0, 800.0, cfg.pressure_curve);
+    assert!(pc_panel.w > 250.0 && pc_graph.w > 180.0 && pc_hits.len() >= 7);
+
+    let mut canvas = TinySkiaCanvas::new();
+    let theme = Theme::dark_default();
+    let mut fb = vec![0u8; 1280 * 800 * 4];
+    let st = RenderState {
+        doc: &doc,
+        page_index: 0,
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        scale_factor: 1.0,
+        page_tiles: &[],
+        mode: RenderMode::Pen,
+        focused_field: None,
+        insert_cursor_char: 0,
+        insert_selection: None,
+        pen_tool: RenderTool::Geometry,
+        pen_color: cfg.pen_colors[0],
+        pen_width: 2.0,
+        highlighter_color: cfg.highlighter_colors[0],
+        highlighter_width: 12.0,
+        eraser_radius: 10.0,
+        pressure_gamma: cfg.pressure_gamma,
+        active_stroke: None,
+        draft_shape: None,
+        selection_rect: None,
+        selected_strokes: &[],
+        selected_shapes: &[],
+        hover_page_index: 0,
+        hover_pos: None,
+        hover_screen_pos: None,
+        min_font_size_pt: 7.0,
+        hint_labels: &[],
+        search_matches: &[],
+        text_selection_page: None,
+        text_selection_rects: &[],
+        ime_preedit: None,
+        pan_grab_active: false,
+        palette_colors: &cfg.pen_colors,
+        active_color_idx: 0,
+        toolbar_folded: false,
+        toolbar_cols: 1,
+        toolbar_color_rows: 1,
+        toolbar_y_offset: 0.0,
+        color_picker_open: false,
+        picker_hsv: (0.0, 0.0, 0.0),
+        active_margin_drag: None,
+        quick_actions_anchor: None,
+        quick_actions: &[],
+        command_line: None,
+        command_suggestions: &[],
+        command_suggest_selected: 0,
+        command_autofill: None,
+        status_toast: None,
+        scan_status: "Ready",
+        copen_open: false,
+        copen_selected: 0,
+        settings_open: false,
+        settings_selected: 0,
+        settings_rows: &[],
+        help_open: false,
+        help_scroll: 0,
+        help_lines: &[],
+        pinned_popover_field: None,
+        force_default_font: false,
+        theme: &theme,
+        extras: RenderExtras {
+            use_docked_chrome: true,
+            show_right_bar: true,
+            geometry_tool: ctrl.geometry_tool,
+            pressure_curve_open: true,
+            pressure_curve: cfg.pressure_curve,
+            ..RenderExtras::default()
+        },
+    };
+    let dmg = canvas.render_frame(&mut fb, 1280, 800, &st);
+    assert!(!dmg.is_empty());
 }

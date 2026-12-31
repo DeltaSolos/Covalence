@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::geometry::{Point, Rect};
+use crate::model::geometry::{point_in_polygon, polygon_bbox, Point, Rect};
+use crate::model::stroke::StrokeStyle;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -76,6 +77,9 @@ pub struct Shape {
     pub kind: ShapeKind,
     pub stroke_color: [u8; 4],
     pub stroke_width: f32,
+    /// Outline style (`Solid`, `Dashed`, `Dotted`).
+    #[serde(default)]
+    pub stroke_style: StrokeStyle,
     /// If true, this shape was proposed by an AI agent via MCP and MUST NOT be baked into
     /// exported PDFs until accepted by the user.
     #[serde(default)]
@@ -135,6 +139,239 @@ impl Shape {
                     p.x += dx;
                     p.y += dy;
                 }
+            }
+        }
+    }
+
+    pub fn scale_about(&mut self, origin: Point, sx: f32, sy: f32) {
+        let scale_pt = |p: Point| {
+            Point::new(
+                origin.x + (p.x - origin.x) * sx,
+                origin.y + (p.y - origin.y) * sy,
+            )
+        };
+        let scale_rect = |r: Rect| {
+            let p0 = scale_pt(Point::new(r.x, r.y));
+            let p1 = scale_pt(Point::new(r.right(), r.bottom()));
+            Rect::from_points(p0, p1)
+        };
+        match &mut self.kind {
+            ShapeKind::Line { x1, y1, x2, y2 } | ShapeKind::Arrow { x1, y1, x2, y2, .. } => {
+                let p1 = scale_pt(Point::new(*x1, *y1));
+                let p2 = scale_pt(Point::new(*x2, *y2));
+                *x1 = p1.x;
+                *y1 = p1.y;
+                *x2 = p2.x;
+                *y2 = p2.y;
+            }
+            ShapeKind::Rectangle { rect, .. }
+            | ShapeKind::Ellipse { rect, .. }
+            | ShapeKind::CoordinateAxes { rect, .. }
+            | ShapeKind::Highlight { rect } => {
+                *rect = scale_rect(*rect);
+            }
+            ShapeKind::Polygon { points, .. } => {
+                for p in points {
+                    *p = scale_pt(*p);
+                }
+            }
+        }
+    }
+
+    pub fn rotate_about(&mut self, center: Point, angle_rad: f32) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let rot = |p: Point| -> Point {
+            let dx = p.x - center.x;
+            let dy = p.y - center.y;
+            Point::new(
+                center.x + dx * cos_a - dy * sin_a,
+                center.y + dx * sin_a + dy * cos_a,
+            )
+        };
+        let deg_mod90 = (angle_rad.to_degrees().rem_euclid(90.0)).min(90.0 - angle_rad.to_degrees().rem_euclid(90.0));
+        match &mut self.kind {
+            ShapeKind::Line { x1, y1, x2, y2 } | ShapeKind::Arrow { x1, y1, x2, y2, .. } => {
+                let p1 = rot(Point::new(*x1, *y1));
+                let p2 = rot(Point::new(*x2, *y2));
+                *x1 = p1.x;
+                *y1 = p1.y;
+                *x2 = p2.x;
+                *y2 = p2.y;
+            }
+            ShapeKind::Polygon { points, .. } => {
+                for p in points {
+                    *p = rot(*p);
+                }
+            }
+            ShapeKind::Rectangle { rect, fill, .. } => {
+                let c0 = rot(Point::new(rect.x, rect.y));
+                let c1 = rot(Point::new(rect.right(), rect.y));
+                let c2 = rot(Point::new(rect.right(), rect.bottom()));
+                let c3 = rot(Point::new(rect.x, rect.bottom()));
+                if deg_mod90 < 0.5 {
+                    let min_x = c0.x.min(c1.x).min(c2.x).min(c3.x);
+                    let max_x = c0.x.max(c1.x).max(c2.x).max(c3.x);
+                    let min_y = c0.y.min(c1.y).min(c2.y).min(c3.y);
+                    let max_y = c0.y.max(c1.y).max(c2.y).max(c3.y);
+                    *rect = Rect::from_ltrb(min_x, min_y, max_x, max_y);
+                } else {
+                    let f = *fill;
+                    self.kind = ShapeKind::Polygon {
+                        points: vec![c0, c1, c2, c3],
+                        closed: true,
+                        fill: f,
+                    };
+                }
+            }
+            ShapeKind::Ellipse { rect, fill, .. } => {
+                let rx = rect.w * 0.5;
+                let ry = rect.h * 0.5;
+                if (rx - ry).abs() < 1.0 || deg_mod90 < 0.5 {
+                    let new_c = rot(rect.center());
+                    let is_90 = (angle_rad.to_degrees().rem_euclid(180.0) - 90.0).abs() < 1.0;
+                    let (nw, nh) = if is_90 { (rect.h, rect.w) } else { (rect.w, rect.h) };
+                    *rect = Rect::new(new_c.x - nw * 0.5, new_c.y - nh * 0.5, nw, nh);
+                } else {
+                    let ec = rect.center();
+                    let pts: Vec<Point> = (0..32)
+                        .map(|i| {
+                            let t = (i as f32) * std::f32::consts::TAU / 32.0;
+                            rot(Point::new(ec.x + rx * t.cos(), ec.y + ry * t.sin()))
+                        })
+                        .collect();
+                    let f = *fill;
+                    self.kind = ShapeKind::Polygon {
+                        points: pts,
+                        closed: true,
+                        fill: f,
+                    };
+                }
+            }
+            ShapeKind::CoordinateAxes { rect, .. } | ShapeKind::Highlight { rect } => {
+                let new_c = rot(rect.center());
+                *rect = Rect::new(new_c.x - rect.w * 0.5, new_c.y - rect.h * 0.5, rect.w, rect.h);
+            }
+        }
+    }
+
+    pub fn flip_h(&mut self, cx: f32) {
+        let fx = |x: f32| 2.0 * cx - x;
+        match &mut self.kind {
+            ShapeKind::Line { x1, x2, .. } | ShapeKind::Arrow { x1, x2, .. } => {
+                *x1 = fx(*x1);
+                *x2 = fx(*x2);
+            }
+            ShapeKind::Rectangle { rect, .. }
+            | ShapeKind::Ellipse { rect, .. }
+            | ShapeKind::CoordinateAxes { rect, .. }
+            | ShapeKind::Highlight { rect } => {
+                rect.x = fx(rect.right());
+            }
+            ShapeKind::Polygon { points, .. } => {
+                for p in points {
+                    p.x = fx(p.x);
+                }
+            }
+        }
+    }
+
+    pub fn flip_v(&mut self, cy: f32) {
+        let fy = |y: f32| 2.0 * cy - y;
+        match &mut self.kind {
+            ShapeKind::Line { y1, y2, .. } | ShapeKind::Arrow { y1, y2, .. } => {
+                *y1 = fy(*y1);
+                *y2 = fy(*y2);
+            }
+            ShapeKind::Rectangle { rect, .. }
+            | ShapeKind::Ellipse { rect, .. }
+            | ShapeKind::CoordinateAxes { rect, .. }
+            | ShapeKind::Highlight { rect } => {
+                rect.y = fy(rect.bottom());
+            }
+            ShapeKind::Polygon { points, .. } => {
+                for p in points {
+                    p.y = fy(p.y);
+                }
+            }
+        }
+    }
+
+    /// Returns true if this shape currently has a fill color enabled.
+    pub fn is_filled(&self) -> bool {
+        match &self.kind {
+            ShapeKind::Rectangle { fill, .. }
+            | ShapeKind::Ellipse { fill, .. }
+            | ShapeKind::Polygon { fill, .. } => fill.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Enables or disables translucent fill (derived from `self.stroke_color`) on fillable shapes.
+    pub fn set_fill_enabled(&mut self, filled: bool) {
+        let fill_val = if filled {
+            Some([
+                self.stroke_color[0],
+                self.stroke_color[1],
+                self.stroke_color[2],
+                64,
+            ])
+        } else {
+            None
+        };
+        match &mut self.kind {
+            ShapeKind::Rectangle { fill, .. }
+            | ShapeKind::Ellipse { fill, .. }
+            | ShapeKind::Polygon { fill, closed: true, .. } => {
+                *fill = fill_val;
+            }
+            _ => {}
+        }
+    }
+
+    /// Updates `stroke_color` (and keeps any active fill color synced to the new RGB).
+    pub fn set_color(&mut self, color: [u8; 4]) {
+        self.stroke_color = color;
+        match &mut self.kind {
+            ShapeKind::Rectangle { fill: Some(fc), .. }
+            | ShapeKind::Ellipse { fill: Some(fc), .. }
+            | ShapeKind::Polygon { fill: Some(fc), .. } => {
+                *fc = [color[0], color[1], color[2], fc[3]];
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `true` if this shape matches a freeform lasso polygon (center or bbox/endpoints inside).
+    pub fn matches_lasso(&self, poly: &[Point]) -> bool {
+        let Some(poly_bb) = polygon_bbox(poly) else {
+            return false;
+        };
+        let bb = self.bounding_box();
+        if !bb.intersects(&poly_bb) {
+            return false;
+        }
+        if point_in_polygon(bb.center(), poly) {
+            return true;
+        }
+        match &self.kind {
+            ShapeKind::Line { x1, y1, x2, y2 } | ShapeKind::Arrow { x1, y1, x2, y2, .. } => {
+                let mid = Point::new((*x1 + *x2) * 0.5, (*y1 + *y2) * 0.5);
+                point_in_polygon(mid, poly)
+                    || (point_in_polygon(Point::new(*x1, *y1), poly)
+                        && point_in_polygon(Point::new(*x2, *y2), poly))
+            }
+            ShapeKind::Polygon { points, .. } if !points.is_empty() => {
+                let inside = points.iter().filter(|&&p| point_in_polygon(p, poly)).count();
+                inside * 2 >= points.len()
+            }
+            _ => {
+                let corners = [
+                    Point::new(bb.x, bb.y),
+                    Point::new(bb.right(), bb.y),
+                    Point::new(bb.right(), bb.bottom()),
+                    Point::new(bb.x, bb.bottom()),
+                ];
+                corners.iter().filter(|&&c| point_in_polygon(c, poly)).count() >= 3
             }
         }
     }
@@ -481,9 +718,41 @@ impl Shape {
             kind,
             stroke_color,
             stroke_width,
+            stroke_style: StrokeStyle::Solid,
             proposed: false,
             rationale: None,
         }
+    }
+
+    /// Creates a snapped shape from a drag gesture with explicit `stroke_style` and optional `filled` flag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_from_drag_styled(
+        id: String,
+        page_index: usize,
+        tool: QuickShapeTool,
+        start: Point,
+        end: Point,
+        snap: bool,
+        stroke_color: [u8; 4],
+        stroke_width: f32,
+        stroke_style: StrokeStyle,
+        filled: bool,
+    ) -> Self {
+        let mut sh = Self::snap_from_drag(
+            id,
+            page_index,
+            tool,
+            start,
+            end,
+            snap,
+            stroke_color,
+            stroke_width,
+        );
+        sh.stroke_style = stroke_style.for_shape();
+        if filled {
+            sh.set_fill_enabled(true);
+        }
+        sh
     }
 }
 
@@ -569,21 +838,4 @@ fn point_seg_dist_sq(p: Point, a: Point, b: Point) -> f32 {
     let px = p.x - (a.x + t * dx);
     let py = p.y - (a.y + t * dy);
     px * px + py * py
-}
-
-fn point_in_polygon(p: Point, poly: &[Point]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let pi = poly[i];
-        let pj = poly[j];
-        if ((pi.y > p.y) != (pj.y > p.y))
-            && (p.x < (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y + 1e-6) + pi.x)
-        {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
 }

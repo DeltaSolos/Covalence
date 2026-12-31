@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{McpPolicy, PageGuide, SideCanvasConfig};
+use crate::model::{McpPolicy, PageGuide, SideCanvasConfig, PRESSURE_CURVE_LINEAR};
 
 /// UI color scheme selection (`auto_gtk` reads GTK4/3 CSS with automatic dark/light fallback;
 /// `dark` and `light` force the built-in default themes regardless of GTK).
@@ -241,6 +241,15 @@ pub struct AppConfig {
     /// Pressure sensitivity gamma curve (1.0 = linear).
     #[serde(default = "default_pressure_gamma")]
     pub pressure_gamma: f32,
+    /// Enable stylus/pen gestures: scratch-out to erase & hold-to-snap shapes (default `true`).
+    #[serde(default = "default_stylus_gestures")]
+    pub stylus_gestures: bool,
+    /// Live Pen & Highlighter stroke stabilizer amount in `0.0..=1.0` (default `0.0`).
+    #[serde(default)]
+    pub pen_stabilizer: f32,
+    /// Cubic Bézier stylus pressure curve control points `[x1, y1, x2, y2]` (default linear).
+    #[serde(default = "default_pressure_curve")]
+    pub pressure_curve: [f32; 4],
     /// Automatically restore previously open document tabs & viewport positions on relaunch.
     #[serde(default)]
     pub restore_session: bool,
@@ -538,6 +547,14 @@ fn default_pressure_gamma() -> f32 {
     0.85
 }
 
+fn default_stylus_gestures() -> bool {
+    true
+}
+
+fn default_pressure_curve() -> [f32; 4] {
+    PRESSURE_CURVE_LINEAR
+}
+
 fn default_min_font_size_pt() -> f32 {
     7.0
 }
@@ -596,6 +613,9 @@ impl Default for AppConfig {
             highlighter_widths: default_highlighter_widths(),
             eraser_radii: default_eraser_radii(),
             pressure_gamma: default_pressure_gamma(),
+            stylus_gestures: default_stylus_gestures(),
+            pen_stabilizer: 0.0,
+            pressure_curve: default_pressure_curve(),
             restore_session: false,
             ask: AskConfig::default(),
         }
@@ -657,6 +677,10 @@ impl AppConfig {
     pub fn normalize(&mut self) {
         self.toolbar_default_cols = self.toolbar_default_cols.clamp(3, 9);
         self.guide_spacing_pt = self.guide_spacing_pt.clamp(8.0, 48.0);
+        self.pen_stabilizer = self.pen_stabilizer.clamp(0.0, 1.0);
+        for c in &mut self.pressure_curve {
+            *c = c.clamp(0.0, 1.0);
+        }
         if self.default_language.trim().is_empty() {
             self.default_language = "en".to_string();
         }

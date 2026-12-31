@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::channel::{
     self as calloop_channel, Sender as LoopSender,
@@ -10,7 +10,7 @@ use smithay_client_toolkit::reexports::calloop::channel::{
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{
-    EventLoop, Interest, LoopHandle, Mode, PostAction,
+    EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
 };
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::{
@@ -91,23 +91,25 @@ use crate::engine::{
 use crate::mcp::{default_socket_path, execute_tool_on_doc, IpcResponse, IpcServer};
 use crate::model::{
     Document, FieldId, FieldType, McpPolicy, PageKind, PageState, Point, Rect, Stroke,
-    StrokePoint, StrokeTool, UndoAction,
+    StrokePoint, StrokeTool, UndoAction, PRESSURE_CURVE_FIRM, PRESSURE_CURVE_LINEAR,
+    PRESSURE_CURVE_SOFT,
 };
 use crate::render::{
     bookmark_editor_hit_rects, close_confirm_hit_rects, command_suggest_hit_rects,
-    draw_split_divider_bgra, draw_statusline_full_width_bgra, find_bar_hit_rects, font_dropdown_hit_rects, help_close_hit_rect,
-    hit_test_field_char_index, left_rail_hit_rects, left_rail_panel_and_tab_rects,
-    margin_guide_strip_hit_rects, page_org_hit_rects, quick_action_bar_hit_rects,
-    right_inspector_color_picker_hit_rects, right_inspector_hit_rects,
+    draw_split_divider_bgra, draw_statusline_full_width_bgra, find_bar_hit_rects,
+    font_dropdown_hit_rects, help_close_hit_rect, hit_test_field_char_index,
+    left_rail_hit_rects, left_rail_panel_and_tab_rects, margin_guide_strip_hit_rects,
+    page_org_hit_rects, pressure_curve_modal_hit_rects, quick_action_bar_hit_rects,
+    right_inspector_color_picker_hit_rects, right_inspector_hit_rects_for_tool,
     right_inspector_panel_and_tab_rects, settings_hit_rects, snip_menu_hit_rects,
     split_divider_handle_rect, stamp_editor_hit_rects, stamp_popover_hit_rects,
     statusline_tab_hit_rects, BookmarkEditorHit, Canvas, CloseConfirmHit, ColorPickerHit,
     CommandSuggestHit, CommandSuggestion, DocTabDisplay, FindBarHit, FontDropdownHit,
-    HelpDisplayLine, LeftRailAction,
-    OutlineDisplayEntry, PageOrgHit, PenToolKind as RenderPenTool, QuickActionKind, RenderExtras,
-    RenderMode, RenderState, RightBarAction, RightInspectorHit, SearchHitDisplay,
-    SettingsDisplayRow, SettingsHitAction, SnipMenuHit, StampDisplayItem, StampEditorHit, StampHit,
-    Theme, TinySkiaCanvas, ViewportTransform, STATUSLINE_HEIGHT,
+    HelpDisplayLine, LeftRailAction, OutlineDisplayEntry, PageOrgHit,
+    PenToolKind as RenderPenTool, PressureCurveHit, QuickActionKind, RenderExtras, RenderMode,
+    RenderState, RightBarAction, RightInspectorHit, SearchHitDisplay, SettingsDisplayRow,
+    SettingsHitAction, SnipMenuHit, StampDisplayItem, StampEditorHit, StampHit, Theme,
+    TinySkiaCanvas, ViewportTransform, STATUSLINE_HEIGHT,
 };
 use crate::storage::{
     ensure_original_backup, export_shareable_pdf_full, load_sidecar, merge_pdf_files, save_sidecar,
@@ -400,6 +402,8 @@ struct WaylandApp {
     dragging_width_slider: Option<Rect>,
     dragging_picker: Option<(ColorPickerHit, Rect)>,
     last_hover_in_ui: bool,
+    hold_snap_timer: Option<RegistrationToken>,
+    laser_fade_timer: Option<RegistrationToken>,
     ocr_pages_since_save: usize,
     font_dropdown_open: bool,
     font_dropdown_anchor: Option<Rect>,
@@ -674,6 +678,7 @@ impl WaylandApp {
                     id: sid,
                     page_index: sp_page,
                     tool,
+                    style: self.controller.active_stroke_style,
                     color,
                     base_width,
                     points: vec![StrokePoint::new(
@@ -1074,6 +1079,7 @@ impl WaylandApp {
                     | AppPenTool::Eraser
                     | AppPenTool::Pan
                     | AppPenTool::Shape(_)
+                    | AppPenTool::Laser
             )
     }
 
@@ -1159,6 +1165,91 @@ impl WaylandApp {
         }
     }
 
+    fn cancel_hold_snap_timer(&mut self) {
+        if let Some(tok) = self.hold_snap_timer.take() {
+            self.loop_handle.remove(tok);
+        }
+    }
+
+    fn arm_hold_snap_timer(&mut self, qh: &QueueHandle<Self>) {
+        self.cancel_hold_snap_timer();
+        if !self.config.stylus_gestures || self.controller.hold_snap_triggered {
+            return;
+        }
+        let Some(stroke) = self.controller.active_stroke.as_ref() else {
+            return;
+        };
+        if stroke.tool != StrokeTool::Pen {
+            return;
+        }
+        let qh_clone = qh.clone();
+        if let Ok(tok) = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(450)),
+            move |_, _, state| {
+                state.hold_snap_timer = None;
+                if state.controller.try_hold_snap_active_stroke(&mut state.doc) {
+                    state.request_redraw(&qh_clone);
+                }
+                TimeoutAction::Drop
+            },
+        ) {
+            self.hold_snap_timer = Some(tok);
+        }
+    }
+
+    fn update_hold_snap_on_motion(&mut self, page_pos: Point, qh: &QueueHandle<Self>) {
+        if !self.config.stylus_gestures || self.controller.hold_snap_triggered {
+            return;
+        }
+        let is_pen_active = self
+            .controller
+            .active_stroke
+            .as_ref()
+            .is_some_and(|s| s.tool == StrokeTool::Pen);
+        if !is_pen_active {
+            return;
+        }
+        let moved_far = self
+            .controller
+            .hold_snap_anchor
+            .map_or(true, |a| a.dist(page_pos) > 4.5);
+        if moved_far {
+            self.controller.hold_snap_anchor = Some(page_pos);
+            self.arm_hold_snap_timer(qh);
+        }
+    }
+
+    fn cancel_laser_fade_timer(&mut self) {
+        if let Some(tok) = self.laser_fade_timer.take() {
+            self.loop_handle.remove(tok);
+        }
+    }
+
+    fn arm_laser_fade_timer(&mut self, qh: &QueueHandle<Self>) {
+        self.cancel_laser_fade_timer();
+        if self.controller.laser_trails.is_empty() || self.controller.laser_drawing {
+            return;
+        }
+        let qh_clone = qh.clone();
+        if let Ok(tok) = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_secs(2)),
+            move |_, _, state| {
+                let (animating, changed) = state.controller.tick_laser_fade(Instant::now());
+                if changed {
+                    state.request_redraw(&qh_clone);
+                }
+                if animating {
+                    TimeoutAction::ToDuration(Duration::from_millis(16))
+                } else {
+                    state.laser_fade_timer = None;
+                    TimeoutAction::Drop
+                }
+            },
+        ) {
+            self.laser_fade_timer = Some(tok);
+        }
+    }
+
     fn apply_width_slider_at(&mut self, slider_rect: Rect, screen_x: f32) -> bool {
         let frac = ((screen_x - slider_rect.x) / slider_rect.w.max(1.0)).clamp(0.0, 1.0);
         let (lo, hi) = self.controller.active_width_range();
@@ -1166,6 +1257,12 @@ impl WaylandApp {
         let _ = self
             .controller
             .handle_palette_hit(&mut self.config, AppPaletteHit::WidthValue(val));
+        if self.controller.focused_field.is_none()
+            && (!self.controller.selected_strokes.is_empty()
+                || !self.controller.selected_shapes.is_empty())
+        {
+            self.controller.batch_rewidth_selected(&mut self.doc, val);
+        }
         true
     }
 
@@ -1201,6 +1298,24 @@ impl WaylandApp {
         screen_pt: Point,
         qh: &QueueHandle<Self>,
     ) -> bool {
+        if let Some(cp_idx) = self.controller.pressure_curve_dragging {
+            let (_, graph, _) = pressure_curve_modal_hit_rects(
+                self.width as f32,
+                self.height as f32,
+                self.config.pressure_curve,
+            );
+            let nx = ((screen_pt.x - graph.x) / graph.w.max(1.0)).clamp(0.0, 1.0);
+            let ny = (1.0 - (screen_pt.y - graph.y) / graph.h.max(1.0)).clamp(0.0, 1.0);
+            if cp_idx == 0 {
+                self.config.pressure_curve[0] = nx;
+                self.config.pressure_curve[1] = ny;
+            } else {
+                self.config.pressure_curve[2] = nx;
+                self.config.pressure_curve[3] = ny;
+            }
+            self.request_redraw(qh);
+            return true;
+        }
         if self.dragging_split_divider {
             if self.split_pane.is_some() && self.width > 240 {
                 let total = self.width as f32;
@@ -1302,6 +1417,10 @@ impl WaylandApp {
         if self.dragging_picker.take().is_some() {
             was_dragging = true;
         }
+        if self.controller.pressure_curve_dragging.take().is_some() {
+            let _ = self.config.save_default();
+            was_dragging = true;
+        }
         if was_dragging {
             self.request_redraw(qh);
         }
@@ -1312,6 +1431,7 @@ impl WaylandApp {
     /// for PDF/OCR text selections, Insert-mode text-field selections, or hovered FillableFields.
     fn active_quick_actions(&self) -> Option<(Rect, Vec<QuickActionKind>, QuickActionContext)> {
         if self.controller.settings_open
+            || self.controller.pressure_curve_open
             || self.controller.help_open
             || self.controller.copen_open
             || self.controller.color_picker_open
@@ -1322,6 +1442,8 @@ impl WaylandApp {
             || self.controller.active_stroke.is_some()
             || self.controller.draft_shape.is_some()
             || self.controller.selection_rect.is_some()
+            || !self.controller.lasso_points.is_empty()
+            || self.controller.active_transform.is_some()
         {
             return None;
         }
@@ -1417,11 +1539,12 @@ impl WaylandApp {
                         acts.push(QuickActionKind::ToMath);
                     }
                     acts.push(QuickActionKind::SaveStamp);
-                    return Some((
-                        Rect::from_points(tl, br),
-                        acts,
-                        QuickActionContext::InkSelection,
-                    ));
+                    // Reserve 30px vertical clearance above the selection top-center rotation knob
+                    // so the Quick Action Bar NEVER collides with the rotation knob!
+                    let mut anchor = Rect::from_points(tl, br);
+                    anchor.y -= 30.0;
+                    anchor.h += 30.0;
+                    return Some((anchor, acts, QuickActionContext::InkSelection));
                 }
             }
         }
@@ -1601,6 +1724,66 @@ impl WaylandApp {
             }
             if !panel.contains_point(screen_pt) {
                 self.controller.close_confirm_open = false;
+                self.request_redraw(qh);
+            }
+            return true;
+        }
+
+        // 00a. Interactive Pressure Curve modal popup (opened from `:settings`)
+        if self.controller.pressure_curve_open {
+            let (panel, graph, hits) = pressure_curve_modal_hit_rects(
+                self.width as f32,
+                self.height as f32,
+                self.config.pressure_curve,
+            );
+            if let Some(hit) = hits.into_iter().find(|h| h.rect.contains_point(screen_pt)) {
+                match hit.action {
+                    PressureCurveHit::ControlPoint(idx) => {
+                        self.controller.pressure_curve_dragging = Some(idx);
+                    }
+                    PressureCurveHit::Graph => {
+                        let nx = ((screen_pt.x - graph.x) / graph.w.max(1.0)).clamp(0.0, 1.0);
+                        let ny =
+                            (1.0 - (screen_pt.y - graph.y) / graph.h.max(1.0)).clamp(0.0, 1.0);
+                        let d0 = (nx - self.config.pressure_curve[0])
+                            .hypot(ny - self.config.pressure_curve[1]);
+                        let d1 = (nx - self.config.pressure_curve[2])
+                            .hypot(ny - self.config.pressure_curve[3]);
+                        let idx = if d0 <= d1 { 0 } else { 1 };
+                        if idx == 0 {
+                            self.config.pressure_curve[0] = nx;
+                            self.config.pressure_curve[1] = ny;
+                        } else {
+                            self.config.pressure_curve[2] = nx;
+                            self.config.pressure_curve[3] = ny;
+                        }
+                        self.controller.pressure_curve_dragging = Some(idx);
+                    }
+                    PressureCurveHit::PresetSoft => {
+                        self.config.pressure_curve = PRESSURE_CURVE_SOFT;
+                        let _ = self.config.save_default();
+                    }
+                    PressureCurveHit::PresetLinear => {
+                        self.config.pressure_curve = PRESSURE_CURVE_LINEAR;
+                        let _ = self.config.save_default();
+                    }
+                    PressureCurveHit::PresetFirm => {
+                        self.config.pressure_curve = PRESSURE_CURVE_FIRM;
+                        let _ = self.config.save_default();
+                    }
+                    PressureCurveHit::Done | PressureCurveHit::Close => {
+                        self.controller.pressure_curve_open = false;
+                        self.controller.pressure_curve_dragging = None;
+                        let _ = self.config.save_default();
+                    }
+                }
+                self.request_redraw(qh);
+                return true;
+            }
+            if !panel.contains_point(screen_pt) {
+                self.controller.pressure_curve_open = false;
+                self.controller.pressure_curve_dragging = None;
+                let _ = self.config.save_default();
                 self.request_redraw(qh);
             }
             return true;
@@ -2028,10 +2211,15 @@ impl WaylandApp {
                     LeftRailAction::Tool(t) => {
                         self.controller.unfocus_text_field(&mut self.doc);
                         self.controller.mode = AppMode::Pen;
+                        let app_tool = from_render_tool(t);
                         let cmd = self.controller.handle_palette_hit(
                             &mut self.config,
-                            AppPaletteHit::Tool(from_render_tool(t)),
+                            AppPaletteHit::Tool(app_tool),
                         );
+                        if app_tool == AppPenTool::Geometry && self.controller.geometry_tool.is_none() {
+                            self.controller
+                                .activate_geometry_tool(&self.doc, crate::model::GeometryToolKind::Ruler);
+                        }
                         self.sync_text_input();
                         self.apply_command(cmd, qh);
                     }
@@ -2086,7 +2274,7 @@ impl WaylandApp {
 
         // 0f. Full-Height Docked / Pop-Out Right Inspector (Shapes, Colors, Width, Stamps, Pages, TOC)
         if self.config.show_right_bar {
-            let (rp_panel, rp_tab, rp_hits) = right_inspector_hit_rects(
+            let (rp_panel, rp_tab, rp_hits) = right_inspector_hit_rects_for_tool(
                 self.width as f32,
                 self.height as f32,
                 self.controller.right_panel_folded,
@@ -2102,6 +2290,7 @@ impl WaylandApp {
                 &self.outline,
                 &self.controller.marks,
                 self.controller.toc_scroll,
+                to_render_tool(self.controller.effective_pen_tool()),
             );
             if let Some(hit) = rp_hits.into_iter().find(|h| h.rect.contains_point(screen_pt)) {
                 match hit.action {
@@ -2144,6 +2333,62 @@ impl WaylandApp {
                         self.sync_text_input();
                         self.apply_command(cmd, qh);
                     }
+                    RightInspectorHit::ToggleShapeFill => {
+                        self.controller.shape_filled = !self.controller.shape_filled;
+                        if !self.controller.selected_shapes.is_empty() {
+                            self.controller.batch_toggle_shape_fill_selected(
+                                &mut self.doc,
+                                self.controller.shape_filled,
+                            );
+                        }
+                        self.controller.set_toast(if self.controller.shape_filled {
+                            "Shape Fill: On"
+                        } else {
+                            "Shape Fill: Off"
+                        });
+                        self.request_redraw(qh);
+                    }
+                    RightInspectorHit::GeometryTool(gk) => {
+                        self.controller.activate_geometry_tool(&self.doc, gk);
+                        self.request_redraw(qh);
+                    }
+                    RightInspectorHit::GeometryHide => {
+                        self.controller.hide_geometry_tool();
+                        self.controller.set_toast("Hid Geometry Tool");
+                        self.request_redraw(qh);
+                    }
+                    RightInspectorHit::StrokeStyle(st) => {
+                        self.controller.active_stroke_style = st;
+                        if self.controller.focused_field.is_none()
+                            && (!self.controller.selected_strokes.is_empty()
+                                || !self.controller.selected_shapes.is_empty())
+                        {
+                            self.controller.batch_restyle_selected(&mut self.doc, st);
+                        }
+                        self.controller
+                            .set_toast(format!("Stroke Style: {}", st.label()));
+                        self.request_redraw(qh);
+                    }
+                    RightInspectorHit::SelectMode(sm) => {
+                        self.controller.select_mode = sm;
+                        self.controller.set_toast(match sm {
+                            crate::app::SelectMode::Rect => "Select: Rectangle",
+                            crate::app::SelectMode::Lasso => "Select: Freeform Lasso",
+                        });
+                        self.request_redraw(qh);
+                    }
+                    RightInspectorHit::SelectFlipH => {
+                        self.controller.flip_selected_objects(&mut self.doc, true);
+                        self.request_redraw(qh);
+                    }
+                    RightInspectorHit::SelectFlipV => {
+                        self.controller.flip_selected_objects(&mut self.doc, false);
+                        self.request_redraw(qh);
+                    }
+                    RightInspectorHit::SelectDuplicate => {
+                        self.controller.duplicate_selected_objects(&mut self.doc);
+                        self.request_redraw(qh);
+                    }
                     RightInspectorHit::ColorIndex(idx) => {
                         let has_text_sel = self
                             .controller
@@ -2166,6 +2411,17 @@ impl WaylandApp {
                             let cmd = self
                                 .controller
                                 .handle_palette_hit(&mut self.config, AppPaletteHit::ColorIndex(idx));
+                            if self.controller.focused_field.is_none()
+                                && (!self.controller.selected_strokes.is_empty()
+                                    || !self.controller.selected_shapes.is_empty())
+                            {
+                                let col = if self.controller.pen_tool == AppPenTool::Highlighter {
+                                    self.controller.active_hl_color(&self.config)
+                                } else {
+                                    self.controller.active_pen_color(&self.config)
+                                };
+                                self.controller.batch_recolor_selected(&mut self.doc, col);
+                            }
                             self.apply_command(cmd, qh);
                         }
                     }
@@ -2191,6 +2447,13 @@ impl WaylandApp {
                         let cmd = self
                             .controller
                             .handle_palette_hit(&mut self.config, AppPaletteHit::WidthIndex(idx));
+                        if self.controller.focused_field.is_none()
+                            && (!self.controller.selected_strokes.is_empty()
+                                || !self.controller.selected_shapes.is_empty())
+                        {
+                            let eff_w = self.controller.active_pen_width(&self.config);
+                            self.controller.batch_rewidth_selected(&mut self.doc, eff_w);
+                        }
                         self.apply_command(cmd, qh);
                     }
                     RightInspectorHit::WidthSlider => {
@@ -2656,6 +2919,16 @@ impl WaylandApp {
                             let col = self.controller.active_pen_color(&self.config);
                             self.controller
                                 .set_text_color(&mut self.doc, &mut self.config, col);
+                        } else if self.controller.focused_field.is_none()
+                            && (!self.controller.selected_strokes.is_empty()
+                                || !self.controller.selected_shapes.is_empty())
+                        {
+                            let col = if self.controller.pen_tool == AppPenTool::Highlighter {
+                                self.controller.active_hl_color(&self.config)
+                            } else {
+                                self.controller.active_pen_color(&self.config)
+                            };
+                            self.controller.batch_recolor_selected(&mut self.doc, col);
                         }
                         self.request_redraw(qh);
                     }
@@ -3082,6 +3355,31 @@ impl WaylandApp {
                 save_status: save_status_str,
                 doc_tabs: &doc_tabs,
                 hovered_link: self.hovered_link,
+                select_mode: self.controller.select_mode,
+                lasso_points: &self.controller.lasso_points,
+                selected_objects_bbox: if (!self.controller.selected_strokes.is_empty()
+                    || !self.controller.selected_shapes.is_empty())
+                    && self.controller.focused_field.is_none()
+                {
+                    self.controller.selected_objects_bbox(&self.doc)
+                } else {
+                    None
+                },
+                active_transform_angle_deg: self.controller.active_transform.as_ref().and_then(|tf| {
+                    if tf.handle == crate::app::SelectionHandle::Rotate {
+                        Some(tf.current_angle_deg)
+                    } else {
+                        None
+                    }
+                }),
+                active_stroke_style: self.controller.active_stroke_style,
+                shape_filled: self.controller.shape_filled,
+                pressure_curve_open: self.controller.pressure_curve_open,
+                pressure_curve: self.config.pressure_curve,
+                geometry_tool: self.controller.geometry_tool,
+                geometry_snap_readout: self.controller.geometry_snap_readout.as_deref(),
+                laser_trails: &self.controller.laser_trails,
+                laser_fade_alpha: self.controller.laser_fade_alpha,
             },
         };
 
@@ -4696,6 +4994,7 @@ impl WaylandApp {
 
     fn has_any_popup_open(&self) -> bool {
         self.controller.settings_open
+            || self.controller.pressure_curve_open
             || self.controller.help_open
             || self.controller.pages_open
             || self.controller.stamps_open
@@ -5325,6 +5624,8 @@ pub fn run_gui_with_session(
         dragging_width_slider: None,
         dragging_picker: None,
         last_hover_in_ui: false,
+        hold_snap_timer: None,
+        laser_fade_timer: None,
         ocr_pages_since_save: 0,
         font_dropdown_open: false,
         font_dropdown_anchor: None,
@@ -5457,6 +5758,8 @@ fn to_render_tool(t: AppPenTool) -> RenderPenTool {
         AppPenTool::TextField => RenderPenTool::TextField,
         AppPenTool::Shape(s) => RenderPenTool::Shape(s),
         AppPenTool::Select => RenderPenTool::Select,
+        AppPenTool::Geometry => RenderPenTool::Geometry,
+        AppPenTool::Laser => RenderPenTool::Laser,
     }
 }
 
@@ -5470,6 +5773,8 @@ fn from_render_tool(t: RenderPenTool) -> AppPenTool {
         RenderPenTool::TextField => AppPenTool::TextField,
         RenderPenTool::Shape(s) => AppPenTool::Shape(s),
         RenderPenTool::Select => AppPenTool::Select,
+        RenderPenTool::Geometry => AppPenTool::Geometry,
+        RenderPenTool::Laser => AppPenTool::Laser,
     }
 }
 
@@ -5856,6 +6161,9 @@ impl PointerHandler for WaylandApp {
                         self.pointer_left_down,
                         self.modifiers,
                     );
+                    if self.pointer_left_down {
+                        self.update_hold_snap_on_motion(page_pt, qh);
+                    }
                     if !self.pointer_left_down {
                         // Track inter-page gap hover (only when no modal/popup or chrome bar is under cursor)
                         let new_gap_hover = if !self.has_any_popup_open()
@@ -6053,6 +6361,12 @@ impl PointerHandler for WaylandApp {
                             PointerButton::Left,
                             self.modifiers,
                         );
+                        if self.controller.laser_drawing {
+                            self.cancel_laser_fade_timer();
+                        }
+                        if self.controller.active_stroke.is_some() {
+                            self.arm_hold_snap_timer(qh);
+                        }
                         // Position exact caret & begin click-drag text selection when clicking a text field!
                         if self.controller.mode == AppMode::Insert
                             && !self.controller.is_dragging_field()
@@ -6109,7 +6423,12 @@ impl PointerHandler for WaylandApp {
                             need_redraw = true;
                             continue;
                         }
+                        self.cancel_hold_snap_timer();
+                        let was_laser = self.controller.laser_drawing;
                         let cmd = self.controller.handle_pointer_up(&mut self.doc);
+                        if was_laser && !self.controller.laser_trails.is_empty() {
+                            self.arm_laser_fade_timer(qh);
+                        }
                         if matches!(cmd, AppCommand::Redraw) {
                             need_redraw = true;
                         } else if !matches!(cmd, AppCommand::None) {
@@ -6165,13 +6484,28 @@ impl PointerHandler for WaylandApp {
                             }
                         }
                     }
+                    // Shift+Scroll rotates active Geometry Tool smoothly!
+                    if self.modifiers.shift && self.controller.geometry_tool.is_some() {
+                        let step = if vertical.absolute > 0.0 {
+                            5.0
+                        } else if vertical.absolute < 0.0 {
+                            -5.0
+                        } else {
+                            0.0
+                        };
+                        if step != 0.0 {
+                            self.controller.rotate_geometry_tool(step, false);
+                            need_redraw = true;
+                            continue;
+                        }
+                    }
                     // Wheel-scroll Pages or TOC inside the Right Inspector when hovering over it!
                     // Fast O(1) bounding-box pre-check skips `right_inspector_hit_rects` on normal PDF scrolls!
                     if self
                         .right_inspector_panel_bounds()
                         .is_some_and(|r| r.contains_point(screen_pt))
                     {
-                        let (panel_rect, _, hits) = right_inspector_hit_rects(
+                        let (panel_rect, _, hits) = right_inspector_hit_rects_for_tool(
                             self.width as f32,
                             self.height as f32,
                             self.controller.right_panel_folded,
@@ -6187,6 +6521,7 @@ impl PointerHandler for WaylandApp {
                             &self.outline,
                             &self.controller.marks,
                             self.controller.toc_scroll,
+                            to_render_tool(self.controller.effective_pen_tool()),
                         );
                         if panel_rect.contains_point(screen_pt) {
                             let step: isize = if vertical.absolute > 0.0 {
@@ -6773,6 +7108,12 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandApp {
                                 is_eraser_end: is_eraser,
                             },
                         );
+                        if state.controller.laser_drawing {
+                            state.cancel_laser_fade_timer();
+                        }
+                        if state.controller.active_stroke.is_some() {
+                            state.arm_hold_snap_timer(qh);
+                        }
                         state.apply_command(cmd, qh);
                     }
                 } else if state.stylus.motion_pending {
@@ -6811,6 +7152,9 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandApp {
                                 tilt_y: state.stylus.tilt_y,
                             },
                         );
+                        if state.stylus.tip_down {
+                            state.update_hold_snap_on_motion(page_pos, qh);
+                        }
                         state.apply_command(cmd, qh);
                     }
                 }
@@ -6822,11 +7166,16 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandApp {
                     } else if state.handle_right_split_release(qh) {
                         // Already committed stroke/erase/pan on right split pane
                     } else {
+                        state.cancel_hold_snap_timer();
+                        let was_laser = state.controller.laser_drawing;
                         let cmd = state.controller.handle_tablet(
                             &mut state.doc,
                             &state.config,
                             TabletInputEvent::Up,
                         );
+                        if was_laser && !state.controller.laser_trails.is_empty() {
+                            state.arm_laser_fade_timer(qh);
+                        }
                         state.apply_command(cmd, qh);
                     }
                 }

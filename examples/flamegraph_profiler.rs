@@ -528,6 +528,7 @@ fn make_dense_strokes(count: usize, pts_per_stroke: usize) -> Vec<Stroke> {
             } else {
                 StrokeTool::Pen
             },
+            style: covalence::model::StrokeStyle::Solid,
             color: [20, 40, 180, if i % 9 == 0 { 110 } else { 255 }],
             base_width: if i % 9 == 0 { 14.0 } else { 2.0 },
             points: pts,
@@ -574,6 +575,7 @@ fn make_rich_test_doc(pdf_path: &Path, num_extra_pages: usize) -> Document {
             },
             stroke_color: [30, 80, 200, 255],
             stroke_width: 1.8,
+            stroke_style: covalence::model::StrokeStyle::Solid,
             proposed: false,
             rationale: None,
         })
@@ -792,6 +794,7 @@ fn make_handwritten_digit_strokes() -> Vec<Stroke> {
         id: 1,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [0, 0, 0, 255],
         base_width: 2.5,
         points: vec![
@@ -806,6 +809,7 @@ fn make_handwritten_digit_strokes() -> Vec<Stroke> {
         id: 2,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [0, 0, 0, 255],
         base_width: 2.5,
         points: vec![
@@ -817,6 +821,7 @@ fn make_handwritten_digit_strokes() -> Vec<Stroke> {
         id: 3,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [0, 0, 0, 255],
         base_width: 2.5,
         points: vec![
@@ -828,6 +833,7 @@ fn make_handwritten_digit_strokes() -> Vec<Stroke> {
         id: 4,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [0, 0, 0, 255],
         base_width: 2.5,
         points: vec![
@@ -1018,6 +1024,7 @@ fn main() {
         id: 99999,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 40, 200, 255],
         base_width: 2.5,
         points: vec![],

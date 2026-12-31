@@ -43,3 +43,19 @@ Mark items as `[INTENDED]`, `[BUG]`, or `[NEEDS HUMAN REVIEW]` whenever the user
   - White and light-gray pen strokes drawn on the dark GTK note canvas are automatically inverted to **crisp black / dark charcoal**, while vivid blue ink remains blue!
 - **`09_light_theme_dynamic_note.png`** `[INTENDED]`
   - Dynamic note page in Light GTK theme renders with clean light GTK background, crisp dark GTK text, legible accent/chrome, AND automatically inverts white/light-gray ink strokes (drawn in Dark GTK) to crisp black/dark charcoal while preserving vivid colors (blue).
+
+## Phase 1: Drawing, Selection Transform Handles, Stroke Styles, Geometry Tools & Laser Pointer
+
+- **`11_select_lasso_transform_handles.png`** `[INTENDED]`
+  - When `Select` is active, Section 2 of the Right Inspector swaps from `WIDTH` to `SELECT` (`Rect` | `Lasso` and `Flip H` | `Flip V` | `Dup`) with crisp `0px` edges and zero overlapping/clipped text.
+  - Selected strokes & shapes show a crisp dashed bounding box, 4 corner scale handles, and a top-center vertical stem + rotation knob.
+  - The floating Quick Action Bar (`[To Text] [To Math] [+Stamp]`) sits cleanly above the top-center rotation knob with zero overlap.
+- **`12_stroke_styles_fill_pressure_popup.png`** `[INTENDED]`
+  - Pen strokes render clearly as `Solid`, `Dashed`, `Dotted`, and angled flat-nib `Calligraphy`; shapes render with `Dashed`/`Dotted` outlines and translucent fill.
+  - Right Inspector displays `[Fill]` in the `SHAPES` header and `Solid` | `Dash` | `Dot` | `Callig` in the `WIDTH` section with zero overlap.
+  - The centered `0px` `PRESSURE CURVE` modal popup renders cleanly clear of Left Rail and Right Inspector with cubic Bézier curve, draggable control handles, live thickness-preview stroke, and `Soft` / `Linear` / `Firm` / `Done` buttons.
+- **`13_geometry_tools_ruler_protractor.png`** `[INTENDED]`
+  - When `Geometry` is active in the Left Tool Rail (9 tools total, crisp monochrome set-square icon), Section 0 of the Right Inspector swaps from `SHAPES` to `GEOMETRY` (`Ruler`, `Set Sq`, `Protr.`, `Hide`) with zero overlap.
+  - The semi-transparent `0px` Ruler overlay renders with cm/mm tick marks, angle readout (`15.0°`), rotation knob, snapped stroke along the edge, and live `"7.8 cm (78 mm)  15.0°"` measurement pill.
+- **`14_laser_pointer_trail.png`** `[INTENDED]`
+  - `Laser` tool icon is highlighted in the Left Tool Rail; vivid glowing red + white-core laser trails render smoothly over the PDF canvas without mutating or dirtying the document.

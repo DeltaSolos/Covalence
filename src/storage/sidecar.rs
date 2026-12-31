@@ -9,7 +9,7 @@ use crate::model::{
     Bookmark, DetectedImage, Document, FieldId, FieldSource, FieldType, FillableField,
     FontFamilyHint, FontHint, MarginExpansion, McpPolicy, OcrWord, PageGuide, PageKind, PageState,
     PlacedImage, ProposedFill, Rect, Shape, SideCanvasConfig, SideCanvasSide, Stroke, StrokePoint,
-    StrokeTool, TextStyleSpan,
+    StrokeStyle, StrokeTool, TextStyleSpan,
 };
 
 const MAGIC: &[u8; 4] = b"COVL";
@@ -728,7 +728,9 @@ const TILT_SCALE: f32 = 10.0;
 fn encode_stroke(s: &Stroke, w: &mut Vec<u8>) {
     w.extend_from_slice(&s.id.to_le_bytes());
     write_varu32(w, s.page_index as u32);
-    w.push(s.tool.to_u8());
+    // Backwards-compatible bit packing: bits 0..2 = StrokeTool, bits 2..4 = StrokeStyle (0 = Solid).
+    let tool_and_style = (s.tool.to_u8() & 0x03) | ((s.style.to_u8() & 0x03) << 2);
+    w.push(tool_and_style);
     w.extend_from_slice(&s.color);
     write_f32(w, s.base_width);
     write_varu32(w, s.points.len() as u32);
@@ -765,8 +767,10 @@ fn encode_stroke(s: &Stroke, w: &mut Vec<u8>) {
 fn decode_stroke(r: &mut ByteReader<'_>) -> Result<Stroke, SidecarError> {
     let id = u64::from_le_bytes(r.read_array::<8>()?);
     let page_index = r.read_varu32()? as usize;
-    let tool = StrokeTool::from_u8(r.read_u8()?)
+    let tool_and_style = r.read_u8()?;
+    let tool = StrokeTool::from_u8(tool_and_style & 0x03)
         .ok_or_else(|| SidecarError::Corrupted("invalid stroke tool".into()))?;
+    let style = StrokeStyle::from_u8((tool_and_style >> 2) & 0x03);
     let color = r.read_array::<4>()?;
     let base_width = r.read_f32()?;
     let n = r.read_varu32()? as usize;
@@ -798,6 +802,7 @@ fn decode_stroke(r: &mut ByteReader<'_>) -> Result<Stroke, SidecarError> {
         id,
         page_index,
         tool,
+        style,
         color,
         base_width,
         points,

@@ -86,6 +86,25 @@ pub enum UndoAction {
         page_index: usize,
         shapes: Vec<Shape>,
     },
+    /// Replaces a set of strokes in-place (used for scale, rotate, flip, recolor, re-width, restyle).
+    ReplaceStrokes {
+        page_index: usize,
+        old_strokes: Vec<Stroke>,
+        new_strokes: Vec<Stroke>,
+    },
+    /// Replaces a set of shapes in-place (used for scale, rotate, flip, recolor, re-width, restyle, fill).
+    ReplaceShapes {
+        page_index: usize,
+        old_shapes: Vec<Shape>,
+        new_shapes: Vec<Shape>,
+    },
+    /// Translates placed snippet images on a page.
+    MovePlacedImages {
+        page_index: usize,
+        image_ids: Vec<String>,
+        dx: f32,
+        dy: f32,
+    },
     SetMargins {
         changes: Vec<(usize, MarginExpansion, MarginExpansion)>,
     },

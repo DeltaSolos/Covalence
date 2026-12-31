@@ -1,6 +1,130 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::geometry::{Point, Rect};
+use crate::model::geometry::{point_in_polygon, polygon_bbox, Point, Rect};
+
+/// Visual rendering & PDF export style for freehand strokes and geometric shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+    Calligraphy,
+}
+
+impl StrokeStyle {
+    pub const ALL: [Self; 4] = [Self::Solid, Self::Dashed, Self::Dotted, Self::Calligraphy];
+
+    #[inline]
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Solid => 0,
+            Self::Dashed => 1,
+            Self::Dotted => 2,
+            Self::Calligraphy => 3,
+        }
+    }
+
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Dashed,
+            2 => Self::Dotted,
+            3 => Self::Calligraphy,
+            _ => Self::Solid,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Dashed => "Dash",
+            Self::Dotted => "Dot",
+            Self::Calligraphy => "Callig",
+        }
+    }
+
+    /// Shape outlines support `Solid`, `Dashed`, and `Dotted` (`Calligraphy` maps to `Solid`).
+    #[inline]
+    pub fn for_shape(self) -> Self {
+        match self {
+            Self::Calligraphy => Self::Solid,
+            other => other,
+        }
+    }
+}
+
+/// Default linear cubic Bézier pressure curve control points `[x1, y1, x2, y2]`.
+pub const PRESSURE_CURVE_LINEAR: [f32; 4] = [0.33, 0.33, 0.67, 0.67];
+/// Soft pressure curve (reaches fuller width at lighter stylus pressure).
+pub const PRESSURE_CURVE_SOFT: [f32; 4] = [0.15, 0.65, 0.45, 0.92];
+/// Firm pressure curve (stays thin until firm stylus pressure is applied).
+pub const PRESSURE_CURVE_FIRM: [f32; 4] = [0.55, 0.08, 0.85, 0.35];
+
+/// Evaluates a cubic Bézier pressure curve from `(0, 0)` to `(1, 1)` with control points
+/// `(curve[0], curve[1])` and `(curve[2], curve[3])` at input pressure `p` in `0.0..=1.0`.
+#[inline]
+pub fn eval_pressure_curve(p: f32, curve: [f32; 4]) -> f32 {
+    let x = p.clamp(0.0, 1.0);
+    let x1 = curve[0].clamp(0.0, 1.0);
+    let y1 = curve[1].clamp(0.0, 1.0);
+    let x2 = curve[2].clamp(0.0, 1.0);
+    let y2 = curve[3].clamp(0.0, 1.0);
+    if (x1 - y1).abs() < 1e-3 && (x2 - y2).abs() < 1e-3 {
+        return x;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    // Solve Bx(t) = x via 5 Newton-Raphson steps with clamped bisection fallback.
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut t = x;
+    for _ in 0..8 {
+        let u = 1.0 - t;
+        let bx = 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t;
+        let err = bx - x;
+        if err.abs() < 1e-4 {
+            break;
+        }
+        if err < 0.0 {
+            lo = t;
+        } else {
+            hi = t;
+        }
+        let dbx = 3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2);
+        let next = if dbx.abs() > 1e-4 {
+            t - err / dbx
+        } else {
+            0.5 * (lo + hi)
+        };
+        t = if next > lo && next < hi {
+            next
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    let u = 1.0 - t;
+    let by = 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t;
+    by.clamp(0.0, 1.0)
+}
+
+/// Computes effective stroke width from raw stylus pressure, `pressure_gamma`, and `pressure_curve`.
+#[inline]
+pub fn pressure_to_width(
+    base_width: f32,
+    raw_pressure: f32,
+    pressure_gamma: f32,
+    curve: [f32; 4],
+) -> f32 {
+    let curved = eval_pressure_curve(raw_pressure, curve);
+    let p = curved.clamp(0.05, 1.0).powf(pressure_gamma.max(0.2));
+    base_width * (0.25 + 1.35 * p)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +192,9 @@ pub struct Stroke {
     pub id: u64,
     pub page_index: usize,
     pub tool: StrokeTool,
+    /// Visual style (`Solid`, `Dashed`, `Dotted`, `Calligraphy`).
+    #[serde(default)]
+    pub style: StrokeStyle,
     /// RGBA color bytes.
     pub color: [u8; 4],
     /// Base stroke width in PDF points.
@@ -119,6 +246,98 @@ impl Stroke {
             p.x += dx;
             p.y += dy;
         }
+    }
+
+    pub fn scale_about(&mut self, origin: Point, sx: f32, sy: f32) {
+        for p in &mut self.points {
+            p.x = origin.x + (p.x - origin.x) * sx;
+            p.y = origin.y + (p.y - origin.y) * sy;
+        }
+        let s_mean = (sx.abs() * sy.abs()).sqrt();
+        if s_mean.is_finite() && s_mean > 0.05 {
+            self.base_width = (self.base_width * s_mean).clamp(0.4, 48.0);
+        }
+    }
+
+    pub fn rotate_about(&mut self, center: Point, angle_rad: f32) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        for p in &mut self.points {
+            let dx = p.x - center.x;
+            let dy = p.y - center.y;
+            p.x = center.x + dx * cos_a - dy * sin_a;
+            p.y = center.y + dx * sin_a + dy * cos_a;
+        }
+    }
+
+    pub fn flip_h(&mut self, cx: f32) {
+        for p in &mut self.points {
+            p.x = 2.0 * cx - p.x;
+        }
+    }
+
+    pub fn flip_v(&mut self, cy: f32) {
+        for p in &mut self.points {
+            p.y = 2.0 * cy - p.y;
+        }
+    }
+
+    /// Fraction of stroke arc-length contained inside a freeform lasso polygon (0.0..=1.0).
+    pub fn containment_in_polygon(&self, poly: &[Point]) -> f32 {
+        let Some(&first) = self.points.first() else {
+            return 0.0;
+        };
+        let Some(poly_bb) = polygon_bbox(poly) else {
+            return 0.0;
+        };
+        if let Some(sb) = self.bounding_box() {
+            if !sb.intersects(&poly_bb) {
+                return 0.0;
+            }
+        }
+        if self.points.len() == 1 {
+            return if point_in_polygon(first.pos(), poly) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        let mut total_len = 0.0_f32;
+        let mut inside_len = 0.0_f32;
+        for win in self.points.windows(2) {
+            let a = win[0];
+            let b = win[1];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let len_sq = dx * dx + dy * dy;
+            if len_sq <= 1e-10 {
+                continue;
+            }
+            let seg_len = len_sq.sqrt();
+            total_len += seg_len;
+            let a_in = point_in_polygon(a.pos(), poly);
+            let b_in = point_in_polygon(b.pos(), poly);
+            if a_in && b_in {
+                inside_len += seg_len;
+            } else {
+                const SAMPLES: u32 = 5;
+                let mut hits = 0_u32;
+                for i in 0..SAMPLES {
+                    let t = (i as f32 + 0.5) * (1.0 / SAMPLES as f32);
+                    if point_in_polygon(Point::new(a.x + dx * t, a.y + dy * t), poly) {
+                        hits += 1;
+                    }
+                }
+                inside_len += seg_len * (hits as f32 * (1.0 / SAMPLES as f32));
+            }
+        }
+        if total_len <= 1e-5 {
+            return if point_in_polygon(first.pos(), poly) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        (inside_len / total_len).clamp(0.0, 1.0)
     }
 
     /// Computes effective width at a given point (pressure-sensitive for Pen, flat for Highlighter).
@@ -299,6 +518,7 @@ impl Stroke {
                         id: next_id(),
                         page_index: self.page_index,
                         tool: self.tool,
+                        style: self.style,
                         color: self.color,
                         base_width: self.base_width,
                         points: std::mem::take(&mut current),
@@ -345,6 +565,7 @@ impl Stroke {
                             id: next_id(),
                             page_index: self.page_index,
                             tool: self.tool,
+                            style: self.style,
                             color: self.color,
                             base_width: self.base_width,
                             points: std::mem::take(&mut current),
@@ -383,6 +604,7 @@ impl Stroke {
                         id: next_id(),
                         page_index: self.page_index,
                         tool: self.tool,
+                        style: self.style,
                         color: self.color,
                         base_width: self.base_width,
                         points: std::mem::take(&mut current),
@@ -420,6 +642,7 @@ impl Stroke {
                 id: next_id(),
                 page_index: self.page_index,
                 tool: self.tool,
+                style: self.style,
                 color: self.color,
                 base_width: self.base_width,
                 points: current,

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use covalence::app::config::AppConfig;
-use covalence::app::vim::AppController;
+use covalence::app::vim::{selection_handle_rects, AppController, LaserTrail, SelectMode};
 use covalence::engine::ink_convert::{
     calculate_handwritten_ink_answer, convert_strokes_to_field, ink_ends_with_equals,
 };
@@ -25,14 +25,17 @@ use covalence::model::document::Document;
 use covalence::model::field::{
     field_control_rects_full, FieldSource, FieldType, FillableField, FontFamilyHint, FontHint,
 };
-use covalence::model::geometry::{Point, Rect};
+use covalence::model::geometry::{GeometryToolKind, GeometryToolState, Point, Rect};
 use covalence::model::page::{PageGuide, PageState};
-use covalence::model::stroke::{Stroke, StrokePoint, StrokeTool};
+use covalence::model::shape::{QuickShapeTool, Shape};
+use covalence::model::stroke::{Stroke, StrokePoint, StrokeStyle, StrokeTool, PRESSURE_CURVE_SOFT};
 use covalence::model::undo::UndoAction;
 use covalence::render::canvas::{
-    handwritten_source_preview_rect, left_rail_panel_and_tab_rects, quick_action_bar_hit_rects,
-    right_inspector_panel_and_tab_rects, Canvas, PenToolKind, QuickActionKind, RenderExtras,
-    RenderMode, RenderState, TinySkiaCanvas, ViewportTransform, STATUSLINE_HEIGHT,
+    handwritten_source_preview_rect, left_rail_panel_and_tab_rects,
+    pressure_curve_modal_hit_rects, quick_action_bar_hit_rects,
+    right_inspector_hit_rects_for_tool, right_inspector_panel_and_tab_rects, Canvas, PenToolKind,
+    QuickActionKind, RenderExtras, RenderMode, RenderState, RightInspectorHit, TinySkiaCanvas,
+    ViewportTransform, STATUSLINE_HEIGHT,
 };
 use covalence::render::theme::Theme;
 use covalence::storage::exporter::{export_shareable_pdf_full, ExportOptions};
@@ -68,6 +71,7 @@ fn make_stroke(id: u64, pts: &[(f32, f32)], color: [u8; 4], width: f32) -> Strok
         id,
         page_index: 0,
         tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
         color,
         base_width: width,
         points: pts
@@ -790,10 +794,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctrl.zoom = 1.05;
         ctrl.selected_strokes = ids;
         let vp = ViewportTransform::new(W, H, ctrl.zoom, ctrl.pan_x, ctrl.pan_y);
-        let anchor = Rect::from_points(
+        let mut anchor = Rect::from_points(
             vp.page_to_screen_in_doc(&doc, 0, Point::new(ub.x, ub.y)),
             vp.page_to_screen_in_doc(&doc, 0, Point::new(ub.right(), ub.bottom())),
         );
+        anchor.y -= 30.0;
+        anchor.h += 30.0;
         let acts = [
             QuickActionKind::Calculate,
             QuickActionKind::ToText,
@@ -804,18 +810,356 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.pen_tool = PenToolKind::Select;
         state.quick_actions_anchor = Some(anchor);
         state.quick_actions = &acts;
+        state.extras.selected_objects_bbox = Some(ub);
         canvas.clear_document_caches();
         canvas.render_frame(&mut buf, W, H, &state);
         let shot = "10_ink_selection_direct_calculate_bar.png";
         bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
 
         let (qa_panel, _) = quick_action_bar_hit_rects(W as f32, H as f32, anchor, &acts).unwrap();
-        let ok = rect_overlap_area(qa_panel, anchor) == 0.0;
+        let rot_hr = selection_handle_rects(ub, ctrl.zoom)[4].1;
+        let rot_screen = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(rot_hr.x, rot_hr.y)),
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(rot_hr.right(), rot_hr.bottom())),
+        );
+        let ok = rect_overlap_area(qa_panel, anchor) == 0.0
+            && rect_overlap_area(qa_panel, rot_screen) == 0.0;
         record_check(
             "10_ink_selection_direct_calculate_bar",
             shot,
             ok,
-            format!("qa_panel={qa_panel:?}, ink_anchor={anchor:?}"),
+            format!("qa_panel={qa_panel:?}, rot_knob={rot_screen:?}"),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 11: Freeform Lasso + Right Inspector SELECT Swap + Transform Handles + Rotation Knob Clearance
+    // -----------------------------------------------------------------------
+    {
+        let mut doc = make_base_doc(PathBuf::from("/tmp/vqa_11.pdf"));
+        let s1 = make_stroke(
+            201,
+            &[(150.0, 210.0), (210.0, 190.0), (270.0, 225.0), (310.0, 200.0)],
+            [29, 78, 216, 255],
+            3.0,
+        );
+        let sh1 = Shape::snap_from_drag_styled(
+            "sh_sel_1".into(),
+            0,
+            QuickShapeTool::Rectangle,
+            Point::new(160.0, 240.0),
+            Point::new(300.0, 315.0),
+            false,
+            [27, 127, 75, 255],
+            2.2,
+            StrokeStyle::Solid,
+            true,
+        );
+        doc.pages[0].strokes.push(s1);
+        doc.pages[0].shapes.push(sh1);
+        doc.bump_revision();
+
+        let mut ctrl = AppController::new(&cfg);
+        ctrl.zoom = 1.05;
+        ctrl.select_mode = SelectMode::Lasso;
+        ctrl.selected_strokes = vec![201];
+        ctrl.selected_shapes = vec!["sh_sel_1".into()];
+        let sel_bb = ctrl.selected_objects_bbox(&doc).unwrap();
+        let vp = ViewportTransform::new(W, H, ctrl.zoom, ctrl.pan_x, ctrl.pan_y);
+        let mut anchor = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(sel_bb.x, sel_bb.y)),
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(sel_bb.right(), sel_bb.bottom())),
+        );
+        anchor.y -= 30.0;
+        anchor.h += 30.0;
+        let acts = [QuickActionKind::ToText, QuickActionKind::ToMath, QuickActionKind::SaveStamp];
+        let lasso_preview = [
+            Point::new(135.0, 185.0),
+            Point::new(325.0, 182.0),
+            Point::new(330.0, 330.0),
+            Point::new(140.0, 328.0),
+        ];
+
+        let mut state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        state.pen_tool = PenToolKind::Select;
+        state.quick_actions_anchor = Some(anchor);
+        state.quick_actions = &acts;
+        state.extras.select_mode = SelectMode::Lasso;
+        state.extras.lasso_points = &lasso_preview;
+        state.extras.selected_objects_bbox = Some(sel_bb);
+        state.extras.right_section_weights = ctrl.right_section_weights;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "11_select_lasso_transform_handles.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (_, _, ri_hits) = right_inspector_hit_rects_for_tool(
+            W as f32,
+            H as f32,
+            false,
+            248.0,
+            false,
+            (248.0, 560.0),
+            ctrl.right_section_weights,
+            cfg.pen_colors.len(),
+            0,
+            1,
+            0,
+            0,
+            &[],
+            &[],
+            0,
+            PenToolKind::Select,
+        );
+        let sel_btns: Vec<Rect> = ri_hits
+            .iter()
+            .filter(|h| {
+                matches!(
+                    h.action,
+                    RightInspectorHit::SelectMode(_)
+                        | RightInspectorHit::SelectFlipH
+                        | RightInspectorHit::SelectFlipV
+                        | RightInspectorHit::SelectDuplicate
+                )
+            })
+            .map(|h| h.rect)
+            .collect();
+        let mut ri_overlap = 0.0_f32;
+        for i in 0..sel_btns.len() {
+            for j in (i + 1)..sel_btns.len() {
+                ri_overlap += rect_overlap_area(sel_btns[i], sel_btns[j]);
+            }
+        }
+        let (qa_panel, _) = quick_action_bar_hit_rects(W as f32, H as f32, anchor, &acts).unwrap();
+        let rot_hr = selection_handle_rects(sel_bb, ctrl.zoom)[4].1;
+        let rot_screen = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(rot_hr.x, rot_hr.y)),
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(rot_hr.right(), rot_hr.bottom())),
+        );
+        let ok = sel_btns.len() == 5
+            && ri_overlap == 0.0
+            && rect_overlap_area(qa_panel, rot_screen) == 0.0;
+        record_check(
+            "11_select_lasso_transform_handles",
+            shot,
+            ok,
+            format!("select_btns={}, ri_overlap={ri_overlap:.1}, qa_rot_overlap={:.1}", sel_btns.len(), rect_overlap_area(qa_panel, rot_screen)),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 12: Stroke Styles (Solid/Dashed/Dotted/Calligraphy), Shape Fill & Pressure Curve Modal
+    // -----------------------------------------------------------------------
+    {
+        let mut doc = make_base_doc(PathBuf::from("/tmp/vqa_12.pdf"));
+        let styles = [
+            (StrokeStyle::Solid, [20, 22, 26, 255], 55.0),
+            (StrokeStyle::Dashed, [29, 78, 216, 255], 90.0),
+            (StrokeStyle::Dotted, [198, 40, 40, 255], 125.0),
+            (StrokeStyle::Calligraphy, [124, 58, 173, 255], 165.0),
+        ];
+        for (i, (st, col, y)) in styles.into_iter().enumerate() {
+            let mut s = make_stroke(
+                300 + i as u64,
+                &[
+                    (80.0, y),
+                    (145.0, y - 10.0),
+                    (215.0, y + 10.0),
+                    (300.0, y - 6.0),
+                ],
+                col,
+                4.5,
+            );
+            s.style = st;
+            doc.pages[0].strokes.push(s);
+        }
+        doc.pages[0].shapes.push(Shape::snap_from_drag_styled(
+            "sh_style_1".into(),
+            0,
+            QuickShapeTool::Rectangle,
+            Point::new(340.0, 45.0),
+            Point::new(490.0, 108.0),
+            false,
+            [27, 127, 75, 255],
+            2.4,
+            StrokeStyle::Dashed,
+            true,
+        ));
+        doc.pages[0].shapes.push(Shape::snap_from_drag_styled(
+            "sh_style_2".into(),
+            0,
+            QuickShapeTool::Ellipse,
+            Point::new(345.0, 120.0),
+            Point::new(485.0, 182.0),
+            false,
+            [217, 95, 2, 255],
+            2.6,
+            StrokeStyle::Dotted,
+            true,
+        ));
+        doc.bump_revision();
+
+        let ctrl = AppController::new(&cfg);
+        let mut state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        state.pen_tool = PenToolKind::Pen;
+        state.extras.active_stroke_style = StrokeStyle::Calligraphy;
+        state.extras.shape_filled = true;
+        state.extras.pressure_curve_open = true;
+        state.extras.pressure_curve = PRESSURE_CURVE_SOFT;
+        state.extras.right_section_weights = ctrl.right_section_weights;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "12_stroke_styles_fill_pressure_popup.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (pc_panel, pc_graph, pc_hits) =
+            pressure_curve_modal_hit_rects(W as f32, H as f32, PRESSURE_CURVE_SOFT);
+        let (lr_panel, _) = left_rail_panel_and_tab_rects(W as f32, H as f32, false);
+        let (rp_panel, _) = right_inspector_panel_and_tab_rects(
+            W as f32,
+            H as f32,
+            false,
+            248.0,
+            false,
+            (248.0, 560.0),
+        );
+        let ok = pc_hits.len() >= 8
+            && pc_graph.w > 200.0
+            && rect_overlap_area(pc_panel, lr_panel) == 0.0
+            && rect_overlap_area(pc_panel, rp_panel) == 0.0;
+        record_check(
+            "12_stroke_styles_fill_pressure_popup",
+            shot,
+            ok,
+            format!("pc_panel={pc_panel:?}, hits={}", pc_hits.len()),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 13: Geometry Tools (Ruler + GEOMETRY Right Inspector Swap + Live Snap Readout)
+    // -----------------------------------------------------------------------
+    {
+        let mut doc = make_base_doc(PathBuf::from("/tmp/vqa_13.pdf"));
+        let mut gt = GeometryToolState::new(GeometryToolKind::Ruler, 0, Point::new(295.0, 290.0));
+        gt.angle_deg = 15.0;
+        let edges = gt.straight_edges();
+        let (ea, eb) = edges[0];
+        let snapped_end = Point::new(ea.x + (eb.x - ea.x) * 0.65, ea.y + (eb.y - ea.y) * 0.65);
+        doc.pages[0].strokes.push(make_stroke(
+            401,
+            &[(ea.x, ea.y), (snapped_end.x, snapped_end.y)],
+            [198, 40, 40, 255],
+            2.8,
+        ));
+        doc.bump_revision();
+
+        let ctrl = AppController::new(&cfg);
+        let vp = ViewportTransform::new(W, H, ctrl.zoom, ctrl.pan_x, ctrl.pan_y);
+        let cur_scr = vp.page_to_screen_in_doc(&doc, 0, snapped_end);
+        let mut state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        state.pen_tool = PenToolKind::Geometry;
+        state.hover_screen_pos = Some(cur_scr);
+        state.extras.geometry_tool = Some(gt);
+        state.extras.geometry_snap_readout = Some("7.8 cm (78 mm)  15.0°");
+        state.extras.right_section_weights = ctrl.right_section_weights;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "13_geometry_tools_ruler_protractor.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (_, _, geo_hits) = right_inspector_hit_rects_for_tool(
+            W as f32,
+            H as f32,
+            false,
+            248.0,
+            false,
+            (248.0, 560.0),
+            ctrl.right_section_weights,
+            cfg.pen_colors.len(),
+            0,
+            1,
+            0,
+            0,
+            &[],
+            &[],
+            0,
+            PenToolKind::Geometry,
+        );
+        let gbtns: Vec<Rect> = geo_hits
+            .iter()
+            .filter(|h| {
+                matches!(
+                    h.action,
+                    RightInspectorHit::GeometryTool(_) | RightInspectorHit::GeometryHide
+                )
+            })
+            .map(|h| h.rect)
+            .collect();
+        let mut ov = 0.0_f32;
+        for i in 0..gbtns.len() {
+            for j in (i + 1)..gbtns.len() {
+                ov += rect_overlap_area(gbtns[i], gbtns[j]);
+            }
+        }
+        record_check(
+            "13_geometry_tools_ruler_protractor",
+            shot,
+            gbtns.len() == 4 && ov == 0.0,
+            format!("geo_btns={}, overlap={ov:.1}", gbtns.len()),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 14: Laser Pointer Tool (Glowing Ephemeral Trails on Canvas)
+    // -----------------------------------------------------------------------
+    {
+        let doc = make_base_doc(PathBuf::from("/tmp/vqa_14.pdf"));
+        let ctrl = AppController::new(&cfg);
+        let trails = vec![
+            LaserTrail {
+                page_index: 0,
+                points: vec![
+                    Point::new(130.0, 210.0),
+                    Point::new(210.0, 175.0),
+                    Point::new(320.0, 200.0),
+                    Point::new(410.0, 165.0),
+                ],
+            },
+            LaserTrail {
+                page_index: 0,
+                points: (0..=28)
+                    .map(|i| {
+                        let a = (i as f32) * std::f32::consts::TAU / 28.0;
+                        Point::new(270.0 + 75.0 * a.cos(), 340.0 + 42.0 * a.sin())
+                    })
+                    .collect(),
+            },
+        ];
+        let mut state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        state.pen_tool = PenToolKind::Laser;
+        state.extras.laser_trails = &trails;
+        state.extras.laser_fade_alpha = 1.0;
+        state.extras.right_section_weights = ctrl.right_section_weights;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "14_laser_pointer_trail.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        // Verify vivid red laser glow pixels rendered on canvas without mutating doc
+        let mut red_glow_px = 0usize;
+        for px in buf.chunks_exact(4) {
+            let b = px[0];
+            let g = px[1];
+            let r = px[2];
+            if r > 220 && g < 140 && b < 140 {
+                red_glow_px += 1;
+            }
+        }
+        record_check(
+            "14_laser_pointer_trail",
+            shot,
+            doc.pages[0].strokes.is_empty() && !doc.dirty && red_glow_px > 250,
+            format!("doc_strokes={}, dirty={}, red_glow_px={red_glow_px}", doc.pages[0].strokes.len(), doc.dirty),
         );
     }
 

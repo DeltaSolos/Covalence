@@ -9,11 +9,13 @@ use tiny_skia::{
 };
 
 use crate::app::stamps::StampIcon;
+use crate::app::{selection_handle_rects, LaserTrail, SelectMode, SelectionHandle};
 use crate::engine::grammar::{check_text, CheckLanguage, IssueKind};
 use crate::model::{
-    Document, FieldId, FieldType, FillableField, FontFamilyHint, PageGuide, PageKind, PageState,
-    Point, ProposalKind, QuickShapeTool, Rect, Shape, ShapeKind, Stroke,
-    StrokeTool,
+    eval_pressure_curve, Document, FieldId, FieldType, FillableField, FontFamilyHint,
+    GeometryToolKind, GeometryToolState, PageGuide, PageKind, PageState, Point, ProposalKind,
+    QuickShapeTool, Rect, Shape, ShapeKind, Stroke, StrokePoint, StrokeStyle, StrokeTool,
+    PRESSURE_CURVE_LINEAR, PT_PER_MM,
 };
 use crate::render::math::draw_latex_field_rendered_styled;
 use crate::render::text::{
@@ -133,6 +135,8 @@ pub enum PenToolKind {
     TextField,
     Shape(QuickShapeTool),
     Select,
+    Geometry,
+    Laser,
 }
 
 impl PenToolKind {
@@ -145,6 +149,8 @@ impl PenToolKind {
             Self::Pan => "Pan / Camera [g]",
             Self::TextField => "Add Text Field [f]",
             Self::Select => "Select / Snip [s]",
+            Self::Geometry => "Geometry Tools [j]",
+            Self::Laser => "Laser Pointer [k]",
             Self::Shape(QuickShapeTool::Line) => "Line [l]",
             Self::Shape(QuickShapeTool::Arrow) => "Arrow [a]",
             Self::Shape(QuickShapeTool::Rectangle) => "Rectangle [r]",
@@ -380,10 +386,18 @@ pub enum RightInspectorHit {
     ResizeCorner,
     SectionSplitter(usize),
     Shape(QuickShapeTool),
+    ToggleShapeFill,
+    GeometryTool(GeometryToolKind),
+    GeometryHide,
     ColorIndex(usize),
     OpenColorPicker,
     Width(f32),
     WidthSlider,
+    StrokeStyle(StrokeStyle),
+    SelectMode(SelectMode),
+    SelectFlipH,
+    SelectFlipV,
+    SelectDuplicate,
     FontDropdownToggle,
     FormatBold,
     FormatItalic,
@@ -612,6 +626,28 @@ pub struct RenderExtras<'a> {
     pub doc_tabs: &'a [DocTabDisplay],
     /// Interactive PDF hyperlink currently hovered (`(page_index, link_index)`).
     pub hovered_link: Option<(usize, usize)>,
+    /// Active selection mode (`Rect` or freeform `Lasso`) when `Select` tool is active.
+    pub select_mode: SelectMode,
+    /// Page-space polygon vertices of an active freeform lasso drag.
+    pub lasso_points: &'a [Point],
+    /// Union bounding box of currently selected strokes/shapes (renders transform handles when `Some`).
+    pub selected_objects_bbox: Option<Rect>,
+    /// Active rotation angle in degrees when dragging the rotation knob.
+    pub active_transform_angle_deg: Option<f32>,
+    /// Active stroke style (`Solid`, `Dashed`, `Dotted`, `Calligraphy`).
+    pub active_stroke_style: StrokeStyle,
+    /// Whether shape fill toggle is enabled in Right Inspector.
+    pub shape_filled: bool,
+    /// Interactive Pressure Curve modal popup state.
+    pub pressure_curve_open: bool,
+    pub pressure_curve: [f32; 4],
+    /// Interactive editor-only Geometry Tool overlay (Ruler / Set Square / Protractor).
+    pub geometry_tool: Option<GeometryToolState>,
+    /// Live measurement readout shown while snapping a stroke along a Geometry Tool edge/arc.
+    pub geometry_snap_readout: Option<&'a str>,
+    /// Ephemeral Laser Pointer trails (never saved or exported).
+    pub laser_trails: &'a [LaserTrail],
+    pub laser_fade_alpha: f32,
 }
 
 impl Default for RenderExtras<'_> {
@@ -677,8 +713,38 @@ impl Default for RenderExtras<'_> {
             save_status: "",
             doc_tabs: &[],
             hovered_link: None,
+            select_mode: SelectMode::Rect,
+            lasso_points: &[],
+            selected_objects_bbox: None,
+            active_transform_angle_deg: None,
+            active_stroke_style: StrokeStyle::Solid,
+            shape_filled: false,
+            pressure_curve_open: false,
+            pressure_curve: PRESSURE_CURVE_LINEAR,
+            geometry_tool: None,
+            geometry_snap_readout: None,
+            laser_trails: &[],
+            laser_fade_alpha: 1.0,
         }
     }
+}
+
+/// Interactive hit actions inside the Pressure Curve modal popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressureCurveHit {
+    Graph,
+    ControlPoint(usize),
+    PresetSoft,
+    PresetLinear,
+    PresetFirm,
+    Done,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PressureCurveHitRect {
+    pub rect: Rect,
+    pub action: PressureCurveHit,
 }
 
 /// Logical screen-space hit rect for one button inside the floating quick-action bar.
@@ -3626,6 +3692,11 @@ impl Canvas for TinySkiaCanvas {
             draw_settings_modal(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
         }
 
+        // 6a. Interactive Pressure Curve modal popup (renders cleanly above `:settings`)
+        if state.extras.pressure_curve_open {
+            draw_pressure_curve_modal(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
+        }
+
         // 6b. Centered `:pages` Page Organizer modal
         if state.extras.pages_open {
             draw_pages_modal(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
@@ -5194,6 +5265,8 @@ fn compute_toolbar_strip_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderSt
         }
         PenToolKind::Pan => 5u8.hash(&mut h),
         PenToolKind::TextField => 7u8.hash(&mut h),
+        PenToolKind::Geometry => 8u8.hash(&mut h),
+        PenToolKind::Laser => 9u8.hash(&mut h),
     }
     state.extras.stamps_open.hash(&mut h);
     state.extras.use_docked_chrome.hash(&mut h);
@@ -5224,6 +5297,26 @@ fn compute_right_bar_strip_key(phys_w: u32, phys_h: u32, sf: f32, state: &Render
     state.pen_width.to_bits().hash(&mut h);
     state.highlighter_width.to_bits().hash(&mut h);
     state.eraser_radius.to_bits().hash(&mut h);
+    match state.pen_tool {
+        PenToolKind::Cursor => 6u8.hash(&mut h),
+        PenToolKind::Pen => 0u8.hash(&mut h),
+        PenToolKind::Highlighter => 1u8.hash(&mut h),
+        PenToolKind::Eraser => 2u8.hash(&mut h),
+        PenToolKind::Select => 3u8.hash(&mut h),
+        PenToolKind::Shape(q) => {
+            4u8.hash(&mut h);
+            (q as u8).hash(&mut h);
+        }
+        PenToolKind::Pan => 5u8.hash(&mut h),
+        PenToolKind::TextField => 7u8.hash(&mut h),
+        PenToolKind::Geometry => 8u8.hash(&mut h),
+        PenToolKind::Laser => 9u8.hash(&mut h),
+    }
+    (state.extras.select_mode as u8).hash(&mut h);
+    state.extras.active_stroke_style.to_u8().hash(&mut h);
+    state.extras.shape_filled.hash(&mut h);
+    state.extras.geometry_tool.map(|g| g.kind).hash(&mut h);
+    state.extras.selected_objects_bbox.is_some().hash(&mut h);
     state.page_index.hash(&mut h);
     state.doc.page_count().hash(&mut h);
     for pg in state
@@ -5390,6 +5483,8 @@ fn compute_chrome_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>
         }
         PenToolKind::Pan => 5u8.hash(&mut h),
         PenToolKind::TextField => 7u8.hash(&mut h),
+        PenToolKind::Geometry => 8u8.hash(&mut h),
+        PenToolKind::Laser => 9u8.hash(&mut h),
     }
     state.pen_color.hash(&mut h);
     state.extras.use_docked_chrome.hash(&mut h);
@@ -5412,6 +5507,17 @@ fn compute_chrome_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>
         state.extras.search_active_index.hash(&mut h);
     }
     state.extras.stamp_editor_open.hash(&mut h);
+    state.extras.pressure_curve_open.hash(&mut h);
+    if state.extras.pressure_curve_open {
+        for c in state.extras.pressure_curve {
+            c.to_bits().hash(&mut h);
+        }
+    }
+    (state.extras.select_mode as u8).hash(&mut h);
+    state.extras.active_stroke_style.to_u8().hash(&mut h);
+    state.extras.shape_filled.hash(&mut h);
+    state.extras.geometry_tool.map(|g| g.kind).hash(&mut h);
+    state.extras.selected_objects_bbox.is_some().hash(&mut h);
     if state.extras.stamp_editor_open {
         state.extras.stamp_editor_name.hash(&mut h);
         state.extras.stamp_editor_icon.hash(&mut h);
@@ -6385,7 +6491,7 @@ fn draw_dynamic_overlays(
         Some(vp.page_to_screen_in_doc(state.doc, state.hover_page_index, hpos))
     });
 
-    let modals_open = state.settings_open || state.help_open;
+    let modals_open = state.settings_open || state.help_open || state.extras.pressure_curve_open;
     let any_popup_open = modals_open
         || state.extras.pages_open
         || state.extras.stamps_open
@@ -6544,7 +6650,7 @@ fn draw_dynamic_overlays(
             }
         }
 
-        // c. Drag-selection rectangle
+        // c. Drag-selection rectangle OR freeform lasso polygon contour
         if let Some(sel_rect) = state.selection_rect {
             if state.hover_page_index < state.doc.pages.len() {
                 let proj = PageProjector::for_page(vp, state.doc, state.hover_page_index, sf);
@@ -6552,6 +6658,155 @@ fn draw_dynamic_overlays(
                 fill_rect(pixmap, sr, theme.selection_fill);
                 stroke_rect(pixmap, sr, theme.selection_border, 1.5 * sf, None);
                 dmg = dmg.union(rect_to_damage(sr, 4.0 * sf, phys_w, phys_h));
+            }
+        }
+        if state.extras.lasso_points.len() >= 2 && state.page_index < state.doc.pages.len() {
+            let proj = PageProjector::for_page(vp, state.doc, state.page_index, sf);
+            let mut pb = PathBuilder::new();
+            let p0 = proj.pt(state.extras.lasso_points[0]);
+            pb.move_to(p0.x, p0.y);
+            let mut min_x = p0.x;
+            let mut max_x = p0.x;
+            let mut min_y = p0.y;
+            let mut max_y = p0.y;
+            for &lp in &state.extras.lasso_points[1..] {
+                let sp = proj.pt(lp);
+                pb.line_to(sp.x, sp.y);
+                min_x = min_x.min(sp.x);
+                max_x = max_x.max(sp.x);
+                min_y = min_y.min(sp.y);
+                max_y = max_y.max(sp.y);
+            }
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let fill_paint = solid_paint(theme.selection_fill);
+                pixmap.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+                let stroke_paint = solid_paint(theme.selection_border);
+                let st = SkiaStroke {
+                    width: 1.6 * sf,
+                    line_cap: LineCap::Butt,
+                    line_join: LineJoin::Miter,
+                    dash: StrokeDash::new(vec![5.0 * sf, 3.5 * sf], 0.0),
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &stroke_paint, &st, Transform::identity(), None);
+                let bb = Rect::from_ltrb(min_x, min_y, max_x, max_y);
+                dmg = dmg.union(rect_to_damage(bb, 6.0 * sf, phys_w, phys_h));
+            }
+        }
+
+        // c1b. Selection Transform Bounding Box + 4 Corner Scale Handles + Top-Center Rotation Knob
+        if !any_popup_open && state.focused_field.is_none() {
+            if let Some(sel_bb) = state.extras.selected_objects_bbox {
+                if state.page_index < state.doc.pages.len() {
+                    let proj = PageProjector::for_page(vp, state.doc, state.page_index, sf);
+                    let sbb = proj.rect(sel_bb);
+                    stroke_rect(
+                        pixmap,
+                        sbb,
+                        theme.accent,
+                        1.35 * sf,
+                        StrokeDash::new(vec![5.0 * sf, 3.5 * sf], 0.0),
+                    );
+                    let handles = selection_handle_rects(sel_bb, state.zoom);
+                    // Vertical stem from top-center of bbox up to rotation knob
+                    let top_mid = Point::new(sbb.x + sbb.w * 0.5, sbb.y);
+                    let rot_hr = proj.rect(handles[4].1);
+                    let rot_mid = Point::new(rot_hr.x + rot_hr.w * 0.5, rot_hr.y + rot_hr.h * 0.5);
+                    draw_sharp_line(
+                        pixmap,
+                        top_mid,
+                        Point::new(rot_mid.x, rot_hr.bottom()),
+                        theme.accent,
+                        1.3 * sf,
+                    );
+                    for (kind, hr_page) in handles {
+                        let hr = proj.rect(hr_page);
+                        if kind == SelectionHandle::Rotate {
+                            // Crisp 0px diamond/square rotation knob
+                            fill_rect(pixmap, hr, theme.window_bg);
+                            stroke_rect(pixmap, hr, theme.accent, 1.5 * sf, None);
+                            let dot = Rect::new(
+                                hr.x + hr.w * 0.32,
+                                hr.y + hr.h * 0.32,
+                                (hr.w * 0.36).max(2.0 * sf),
+                                (hr.h * 0.36).max(2.0 * sf),
+                            );
+                            fill_rect(pixmap, dot, theme.accent);
+                        } else {
+                            fill_rect(pixmap, hr, theme.window_bg);
+                            stroke_rect(pixmap, hr, theme.accent, 1.4 * sf, None);
+                        }
+                    }
+                    // Live rotation angle badge while dragging the rotation knob
+                    if let Some(ang) = state.extras.active_transform_angle_deg {
+                        let txt = format!("{ang:.0}°");
+                        let px = 9.0 * sf;
+                        let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &txt, px);
+                        let (asc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, px);
+                        let bw = tw + 10.0 * sf;
+                        let bh = 16.0 * sf;
+                        let badge = Rect::new(rot_mid.x + 10.0 * sf, rot_mid.y - bh * 0.5, bw, bh);
+                        fill_rect(pixmap, badge, with_alpha(theme.window_bg, 245));
+                        stroke_rect(pixmap, badge, theme.accent, 1.1 * sf, None);
+                        let mut pm = pixmap.as_mut();
+                        draw_text_rgba(
+                            &mut pm,
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            &txt,
+                            badge.x + 5.0 * sf,
+                            badge.y + (badge.h + asc) * 0.5 - sf,
+                            px,
+                            theme.accent,
+                        );
+                    }
+                    let full_bb = Rect::new(
+                        sbb.x - 10.0 * sf,
+                        rot_hr.y - 16.0 * sf,
+                        sbb.w + 80.0 * sf,
+                        (sbb.bottom() - rot_hr.y) + 28.0 * sf,
+                    );
+                    dmg = dmg.union(rect_to_damage(full_bb, 4.0 * sf, phys_w, phys_h));
+                }
+            }
+        }
+
+        // c1c. Interactive Editor-Only Geometry Tool Overlay (Ruler / Set Square / Protractor)
+        if let Some(gt) = state.extras.geometry_tool {
+            if gt.page_index < state.doc.pages.len() {
+                let proj = PageProjector::for_page(vp, state.doc, gt.page_index, sf);
+                if let Some(gt_dmg) = draw_geometry_tool_overlay(
+                    pixmap,
+                    font_atlas,
+                    gt,
+                    state.extras.geometry_snap_readout,
+                    cursor_screen_pos,
+                    proj,
+                    theme,
+                    sf,
+                    phys_w,
+                    phys_h,
+                ) {
+                    dmg = dmg.union(gt_dmg);
+                }
+            }
+        }
+
+        // c1d. Ephemeral Laser Pointer Trails (never saved/exported; 2s idle fade)
+        if !state.extras.laser_trails.is_empty() && state.extras.laser_fade_alpha > 0.005 {
+            if let Some(l_dmg) = draw_laser_trails(
+                pixmap,
+                vp,
+                state.doc,
+                state.extras.laser_trails,
+                state.extras.laser_fade_alpha,
+                theme,
+                sf,
+                phys_w,
+                phys_h,
+            ) {
+                dmg = dmg.union(l_dmg);
             }
         }
 
@@ -7093,7 +7348,7 @@ fn draw_dynamic_overlays(
                 );
                 if rp_panel.contains_point(cp) || rp_tab.contains_point(cp) {
                     hovering_docked_ui = true;
-                    let (_, _, rp_hits) = right_inspector_hit_rects(
+                    let (_, _, rp_hits) = right_inspector_hit_rects_for_tool(
                         logical_w,
                         logical_h,
                         state.extras.right_panel_folded,
@@ -7109,6 +7364,7 @@ fn draw_dynamic_overlays(
                         state.extras.outline,
                         state.extras.marks,
                         state.extras.toc_scroll,
+                        state.pen_tool,
                     );
                     if let Some(hit) = rp_hits.iter().find(|h| h.rect.contains_point(cp)) {
                         if !matches!(
@@ -9919,7 +10175,12 @@ fn draw_highlighter_stroke(
         fill_circle(pixmap, p.x, p.y, w * 0.5, col);
         return;
     }
-    draw_polyline_stroke(pixmap, stroke, proj, w, col);
+    match stroke.style {
+        StrokeStyle::Solid => draw_polyline_stroke(pixmap, stroke, proj, w, col),
+        StrokeStyle::Dashed => draw_dashed_stroke(pixmap, stroke, proj, w, col, sf),
+        StrokeStyle::Dotted => draw_dotted_stroke(pixmap, stroke, proj, w, col, sf),
+        StrokeStyle::Calligraphy => draw_calligraphy_stroke(pixmap, stroke, proj, 1.0, s, 0.0, col),
+    }
 }
 
 fn draw_polyline_stroke(
@@ -9948,6 +10209,136 @@ fn draw_polyline_stroke(
     }
 }
 
+fn draw_dashed_stroke(
+    pixmap: &mut Pixmap,
+    stroke: &Stroke,
+    proj: PageProjector,
+    width_px: f32,
+    color: [u8; 4],
+    sf: f32,
+) {
+    let mut pb = PathBuilder::new();
+    let first = proj.pt(stroke.points[0].pos());
+    pb.move_to(first.x, first.y);
+    for pt in &stroke.points[1..] {
+        let sp = proj.pt(pt.pos());
+        pb.line_to(sp.x, sp.y);
+    }
+    if let Some(path) = pb.finish() {
+        let paint = solid_paint(color);
+        let dash_on = (width_px * 3.5).max(4.5 * sf);
+        let dash_off = (width_px * 2.2).max(3.0 * sf);
+        let st = SkiaStroke {
+            width: width_px,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            dash: StrokeDash::new(vec![dash_on, dash_off], 0.0),
+            ..Default::default()
+        };
+        pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+    }
+}
+
+fn draw_dotted_stroke(
+    pixmap: &mut Pixmap,
+    stroke: &Stroke,
+    proj: PageProjector,
+    width_px: f32,
+    color: [u8; 4],
+    sf: f32,
+) {
+    let r = (width_px * 0.5).max(0.8 * sf);
+    let spacing = (width_px * 2.2).max(3.5 * sf);
+    let mut pb = PathBuilder::new();
+    let first = proj.pt(stroke.points[0].pos());
+    pb.push_circle(first.x, first.y, r);
+    let mut prev = first;
+    let mut carry = 0.0_f32;
+    for pt in &stroke.points[1..] {
+        let cur = proj.pt(pt.pos());
+        let dx = cur.x - prev.x;
+        let dy = cur.y - prev.y;
+        let seg_len = dx.hypot(dy);
+        if seg_len < 1e-4 {
+            continue;
+        }
+        let mut d = spacing - carry;
+        while d <= seg_len {
+            let t = d / seg_len;
+            pb.push_circle(prev.x + dx * t, prev.y + dy * t, r);
+            d += spacing;
+        }
+        carry = seg_len - (d - spacing);
+        prev = cur;
+    }
+    if let Some(path) = pb.finish() {
+        let paint = solid_paint(color);
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// Sweeps a flat 38° angled calligraphy nib along `stroke` for expressive thick/thin pen & highlighter strokes.
+#[allow(clippy::too_many_arguments)]
+fn draw_calligraphy_stroke(
+    pixmap: &mut Pixmap,
+    stroke: &Stroke,
+    proj: PageProjector,
+    pressure_gamma: f32,
+    scale_px: f32,
+    extra_radius: f32,
+    color: [u8; 4],
+) {
+    if stroke.points.is_empty() {
+        return;
+    }
+    // 38° angled flat nib in screen Y-down coordinates (slanting up-right)
+    const NIB_COS: f32 = 0.788_010_8;
+    const NIB_SIN: f32 = -0.615_661_5;
+    let paint = solid_paint(color);
+    let mut pb = PathBuilder::new();
+
+    let pt_hw = |sp: StrokePoint| -> (f32, f32, f32) {
+        let p = proj.pt(sp.pos());
+        let hw = (stroke.width_at(sp, pressure_gamma) * 0.68 * scale_px + extra_radius).max(0.8);
+        (p.x, p.y, hw)
+    };
+
+    if stroke.points.len() == 1 {
+        let (x, y, hw) = pt_hw(stroke.points[0]);
+        let nx = NIB_COS * hw;
+        let ny = NIB_SIN * hw;
+        let px = -NIB_SIN * (hw * 0.22);
+        let py = NIB_COS * (hw * 0.22);
+        pb.move_to(x + nx + px, y + ny + py);
+        pb.line_to(x - nx + px, y - ny + py);
+        pb.line_to(x - nx - px, y - ny - py);
+        pb.line_to(x + nx - px, y + ny - py);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        return;
+    }
+
+    let mut prev = pt_hw(stroke.points[0]);
+    for &sp in &stroke.points[1..] {
+        let cur = pt_hw(sp);
+        let nx0 = NIB_COS * prev.2;
+        let ny0 = NIB_SIN * prev.2;
+        let nx1 = NIB_COS * cur.2;
+        let ny1 = NIB_SIN * cur.2;
+        pb.move_to(prev.0 + nx0, prev.1 + ny0);
+        pb.line_to(cur.0 + nx1, cur.1 + ny1);
+        pb.line_to(cur.0 - nx1, cur.1 - ny1);
+        pb.line_to(prev.0 - nx0, prev.1 - ny0);
+        pb.close();
+        prev = cur;
+    }
+    if let Some(path) = pb.finish() {
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
 fn draw_pen_stroke(
     pixmap: &mut Pixmap,
     stroke: &Stroke,
@@ -9962,20 +10353,51 @@ fn draw_pen_stroke(
     }
     let s = proj.scale();
     let sf = proj.sf;
-
-    if selected {
-        draw_pen_ribbon(
-            pixmap,
-            stroke,
-            proj,
-            pressure_gamma,
-            s,
-            4.0 * sf,
-            theme.selection_border,
-        );
-    }
     let col = ink_mode.map_color(stroke.color, theme);
-    draw_pen_ribbon(pixmap, stroke, proj, pressure_gamma, s, 0.0, col);
+    let base_px = (stroke.base_width * s).max(0.8 * sf);
+
+    match stroke.style {
+        StrokeStyle::Solid => {
+            if selected {
+                draw_pen_ribbon(
+                    pixmap,
+                    stroke,
+                    proj,
+                    pressure_gamma,
+                    s,
+                    4.0 * sf,
+                    theme.selection_border,
+                );
+            }
+            draw_pen_ribbon(pixmap, stroke, proj, pressure_gamma, s, 0.0, col);
+        }
+        StrokeStyle::Dashed => {
+            if selected {
+                draw_dashed_stroke(pixmap, stroke, proj, base_px + 5.0 * sf, theme.selection_border, sf);
+            }
+            draw_dashed_stroke(pixmap, stroke, proj, base_px, col, sf);
+        }
+        StrokeStyle::Dotted => {
+            if selected {
+                draw_dotted_stroke(pixmap, stroke, proj, base_px + 5.0 * sf, theme.selection_border, sf);
+            }
+            draw_dotted_stroke(pixmap, stroke, proj, base_px, col, sf);
+        }
+        StrokeStyle::Calligraphy => {
+            if selected {
+                draw_calligraphy_stroke(
+                    pixmap,
+                    stroke,
+                    proj,
+                    pressure_gamma,
+                    s,
+                    3.0 * sf,
+                    theme.selection_border,
+                );
+            }
+            draw_calligraphy_stroke(pixmap, stroke, proj, pressure_gamma, s, 0.0, col);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10246,7 +10668,15 @@ fn draw_shape(
     let dash = if shape.proposed {
         StrokeDash::new(vec![6.0 * sf, 4.0 * sf], 0.0)
     } else {
-        None
+        match shape.stroke_style.for_shape() {
+            StrokeStyle::Dashed => {
+                StrokeDash::new(vec![(width * 3.5).max(5.0 * sf), (width * 2.2).max(3.5 * sf)], 0.0)
+            }
+            StrokeStyle::Dotted => {
+                StrokeDash::new(vec![(0.6 * sf).max(0.5), (width * 2.2).max(3.5 * sf)], 0.0)
+            }
+            StrokeStyle::Solid | StrokeStyle::Calligraphy => None,
+        }
     };
 
     match &shape.kind {
@@ -11103,7 +11533,8 @@ fn draw_pen_cursor_preview(
         PenToolKind::Pan => return draw_pan_grab_cursor(pixmap, sp, sf, state.theme, phys_w, phys_h),
         PenToolKind::Shape(_)
         | PenToolKind::Select
-        | PenToolKind::TextField => {
+        | PenToolKind::TextField
+        | PenToolKind::Geometry => {
             let arm = 8.0 * sf;
             draw_line(
                 pixmap,
@@ -11138,6 +11569,13 @@ fn draw_pen_cursor_preview(
                 None,
             );
             arm + 4.0 * sf
+        }
+        PenToolKind::Laser => {
+            let r = 4.5 * sf;
+            fill_circle(pixmap, sp.x, sp.y, r * 1.8, [255, 45, 55, 85]);
+            fill_circle(pixmap, sp.x, sp.y, r, [255, 45, 55, 220]);
+            fill_circle(pixmap, sp.x, sp.y, r * 0.45, [255, 245, 245, 255]);
+            r * 2.0 + 3.0 * sf
         }
     };
 
@@ -11990,6 +12428,46 @@ fn draw_palette_tool_icon(
                 col,
                 sw * 1.05,
             );
+        }
+        PenToolKind::Geometry => {
+            // Crisp monochrome wireframe 45-45-90 Set Square with inner cutout & tick marks
+            let outer = [
+                (cx - 7.0 * u, cy - 6.8 * u),
+                (cx + 7.2 * u, cy + 6.8 * u),
+                (cx - 7.0 * u, cy + 6.8 * u),
+            ];
+            stroke_sharp_poly(pixmap, &outer, true, col, sw);
+            let inner = [
+                (cx - 4.4 * u, cy - 0.8 * u),
+                (cx + 1.2 * u, cy + 4.4 * u),
+                (cx - 4.4 * u, cy + 4.4 * u),
+            ];
+            stroke_sharp_poly(pixmap, &inner, true, col, sw * 0.8);
+            for k in 1..=3 {
+                let tx = cx - 7.0 * u + k as f32 * 3.1 * u;
+                draw_sharp_line(
+                    pixmap,
+                    Point::new(tx, cy + 6.8 * u),
+                    Point::new(tx, cy + 5.0 * u),
+                    col,
+                    sw * 0.75,
+                );
+            }
+        }
+        PenToolKind::Laser => {
+            // Angled laser stylus emitting crisp starburst rays at the tip
+            let body = [
+                rot45(-3.2, -1.6),
+                rot45(7.8, -1.6),
+                rot45(7.8, 1.6),
+                rot45(-3.2, 1.6),
+            ];
+            stroke_sharp_poly(pixmap, &body, true, col, sw);
+            let tip = rot45(-5.8, 0.0);
+            for &(rx, ry) in &[(-2.8, 0.0), (-1.8, -2.4), (-1.8, 2.4), (0.0, -2.6), (0.0, 2.6)] {
+                let p = rot45(-5.8 + rx, ry);
+                draw_sharp_line(pixmap, Point::new(tip.0, tip.1), Point::new(p.0, p.1), col, sw * 0.85);
+            }
         }
         PenToolKind::Shape(QuickShapeTool::Line) => {
             let a = Point::new(cx - 6.8 * u, cy + 6.0 * u);
@@ -14760,7 +15238,7 @@ pub fn left_rail_hit_rects(
     let usable_h = panel.h;
     let rail_w = panel.w;
 
-    const TOOLS: [LeftRailAction; 7] = [
+    const TOOLS: [LeftRailAction; 9] = [
         LeftRailAction::Tool(PenToolKind::Cursor),
         LeftRailAction::Tool(PenToolKind::Pan),
         LeftRailAction::Tool(PenToolKind::Pen),
@@ -14768,6 +15246,8 @@ pub fn left_rail_hit_rects(
         LeftRailAction::Tool(PenToolKind::Eraser),
         LeftRailAction::Tool(PenToolKind::Select),
         LeftRailAction::Tool(PenToolKind::TextField),
+        LeftRailAction::Tool(PenToolKind::Geometry),
+        LeftRailAction::Tool(PenToolKind::Laser),
     ];
     const ACTIONS: [LeftRailAction; 10] = [
         LeftRailAction::Save,
@@ -15029,6 +15509,45 @@ pub fn right_inspector_hit_rects(
     marks: &[(char, usize)],
     toc_scroll: usize,
 ) -> (Rect, Rect, Vec<RightInspectorHitRect>) {
+    right_inspector_hit_rects_for_tool(
+        logical_w,
+        logical_h,
+        folded,
+        docked_width,
+        popped_out,
+        float_size,
+        weights,
+        color_count,
+        stamp_count,
+        page_count,
+        pages_scroll,
+        bookmark_count,
+        outline,
+        marks,
+        toc_scroll,
+        PenToolKind::Pen,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn right_inspector_hit_rects_for_tool(
+    logical_w: f32,
+    logical_h: f32,
+    folded: bool,
+    docked_width: f32,
+    popped_out: bool,
+    float_size: (f32, f32),
+    weights: [f32; 7],
+    color_count: usize,
+    stamp_count: usize,
+    page_count: usize,
+    pages_scroll: usize,
+    bookmark_count: usize,
+    outline: &[OutlineDisplayEntry],
+    marks: &[(char, usize)],
+    toc_scroll: usize,
+    pen_tool: PenToolKind,
+) -> (Rect, Rect, Vec<RightInspectorHitRect>) {
     let (panel, tab) = right_inspector_panel_and_tab_rects(
         logical_w,
         logical_h,
@@ -15093,8 +15612,37 @@ pub fn right_inspector_hit_rects(
         }
     }
 
-    // Section 0: SHAPES (12 crisp geometric shapes, dynamically adapting 4..=6 columns!)
-    {
+    // Section 0: GEOMETRY TOOLS (when `PenToolKind::Geometry` active) OR SHAPES + [Fill] toggle
+    if pen_tool == PenToolKind::Geometry {
+        let b = sections[0].body;
+        let gap = 3.0_f32;
+        let cw = (b.w - gap) * 0.5;
+        let ch = ((b.h - gap) * 0.5).clamp(16.0, 28.0);
+        let items = [
+            RightInspectorHit::GeometryTool(GeometryToolKind::Ruler),
+            RightInspectorHit::GeometryTool(GeometryToolKind::SetSquare),
+            RightInspectorHit::GeometryTool(GeometryToolKind::Protractor),
+            RightInspectorHit::GeometryHide,
+        ];
+        for (idx, act) in items.into_iter().enumerate() {
+            let r = idx / 2;
+            let c = idx % 2;
+            hits.push(RightInspectorHitRect {
+                rect: Rect::new(
+                    b.x + c as f32 * (cw + gap),
+                    b.y + r as f32 * (ch + gap),
+                    cw,
+                    ch,
+                ),
+                action: act,
+            });
+        }
+    } else {
+        let sh_hdr = sections[0].header;
+        hits.push(RightInspectorHitRect {
+            rect: Rect::new(sh_hdr.right() - 34.0, sh_hdr.y + 1.0, 34.0, 15.0),
+            action: RightInspectorHit::ToggleShapeFill,
+        });
         let b = sections[0].body;
         let shapes = QuickShapeTool::ALL;
         let gap = 3.0_f32;
@@ -15153,25 +15701,62 @@ pub fn right_inspector_hit_rects(
         });
     }
 
-    // Section 2: WIDTH (5 preset bars + continuous slider)
-    {
+    // Section 2: SELECT options (when `PenToolKind::Select` active) OR WIDTH + Stroke Styles
+    if pen_tool == PenToolKind::Select {
         let b = sections[2].body;
         let gap = 3.0_f32;
-        let preset_h = (b.h * 0.44).clamp(14.0, 22.0);
+        let row_h = ((b.h - gap) * 0.5).clamp(16.0, 24.0);
+        let hw = (b.w - gap) * 0.5;
+        hits.push(RightInspectorHitRect {
+            rect: Rect::new(b.x, b.y, hw, row_h),
+            action: RightInspectorHit::SelectMode(SelectMode::Rect),
+        });
+        hits.push(RightInspectorHitRect {
+            rect: Rect::new(b.x + hw + gap, b.y, hw, row_h),
+            action: RightInspectorHit::SelectMode(SelectMode::Lasso),
+        });
+        let row2_y = b.y + row_h + gap;
+        let row2_h = (b.bottom() - row2_y).clamp(15.0, 24.0);
+        let tw = (b.w - gap * 2.0) / 3.0;
+        for (i, act) in [
+            RightInspectorHit::SelectFlipH,
+            RightInspectorHit::SelectFlipV,
+            RightInspectorHit::SelectDuplicate,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            hits.push(RightInspectorHitRect {
+                rect: Rect::new(b.x + i as f32 * (tw + gap), row2_y, tw, row2_h),
+                action: act,
+            });
+        }
+    } else {
+        let b = sections[2].body;
+        let gap = 3.0_f32;
+        let row_h = ((b.h - gap * 2.0) / 3.0).clamp(13.0, 20.0);
         let n = PEN_PALETTE_WIDTHS.len().max(1);
         let pw = (b.w - gap * (n - 1) as f32) / n as f32;
         for (i, &wpt) in PEN_PALETTE_WIDTHS.iter().enumerate() {
             hits.push(RightInspectorHitRect {
-                rect: Rect::new(b.x + i as f32 * (pw + gap), b.y, pw, preset_h),
+                rect: Rect::new(b.x + i as f32 * (pw + gap), b.y, pw, row_h),
                 action: RightInspectorHit::Width(wpt),
             });
         }
-        let slider_y = b.y + preset_h + gap;
-        let slider_h = (b.bottom() - slider_y).clamp(14.0, 24.0);
+        let slider_y = b.y + row_h + gap;
         hits.push(RightInspectorHitRect {
-            rect: Rect::new(b.x, slider_y, b.w, slider_h),
+            rect: Rect::new(b.x, slider_y, b.w, row_h),
             action: RightInspectorHit::WidthSlider,
         });
+        let style_y = slider_y + row_h + gap;
+        let style_h = (b.bottom() - style_y).clamp(13.0, 20.0);
+        let sw = (b.w - gap * 3.0) / 4.0;
+        for (i, st) in StrokeStyle::ALL.into_iter().enumerate() {
+            hits.push(RightInspectorHitRect {
+                rect: Rect::new(b.x + i as f32 * (sw + gap), style_y, sw, style_h),
+                action: RightInspectorHit::StrokeStyle(st),
+            });
+        }
     }
 
     // Section 3: TEXT (native installed font popdown + Bold/Italic/Underline/Strikethrough + Size stepper)
@@ -15513,6 +16098,15 @@ fn right_inspector_tooltip(
         RightInspectorHit::ResizeCorner => Some("Drag bottom-left corner to scale smoothly".into()),
         RightInspectorHit::SectionSplitter(_) => Some("Drag to resize section height".into()),
         RightInspectorHit::Shape(sh) => Some(PenToolKind::Shape(sh).tooltip().into()),
+        RightInspectorHit::ToggleShapeFill => Some("Toggle translucent shape fill".into()),
+        RightInspectorHit::GeometryTool(k) => Some(format!("Place {} overlay on page", k.label())),
+        RightInspectorHit::GeometryHide => Some("Hide active Geometry Tool overlay".into()),
+        RightInspectorHit::StrokeStyle(st) => Some(format!("Stroke Style: {}", st.label())),
+        RightInspectorHit::SelectMode(SelectMode::Rect) => Some("Rectangular marquee selection".into()),
+        RightInspectorHit::SelectMode(SelectMode::Lasso) => Some("Freeform lasso selection".into()),
+        RightInspectorHit::SelectFlipH => Some("Flip selected objects horizontally".into()),
+        RightInspectorHit::SelectFlipV => Some("Flip selected objects vertically".into()),
+        RightInspectorHit::SelectDuplicate => Some("Duplicate selected objects [Ctrl+D]".into()),
         RightInspectorHit::ColorIndex(idx) => {
             let c = colors.get(idx).copied().unwrap_or([255, 255, 255, 255]);
             if idx < 9 {
@@ -16131,7 +16725,7 @@ fn draw_right_inspector_at(
     off_x: f32,
     off_y: f32,
 ) {
-    let (panel_l, tab_l, hits) = right_inspector_hit_rects(
+    let (panel_l, tab_l, hits) = right_inspector_hit_rects_for_tool(
         logical_w,
         logical_h,
         state.extras.right_panel_folded,
@@ -16147,6 +16741,7 @@ fn draw_right_inspector_at(
         state.extras.outline,
         state.extras.marks,
         state.extras.toc_scroll,
+        state.pen_tool,
     );
     let shift = |r: Rect| Rect::new(r.x + off_x, r.y + off_y, r.w, r.h);
     let theme = state.theme;
@@ -16235,7 +16830,23 @@ fn draw_right_inspector_at(
     );
 
     // Draw section headers & horizontal draggable splitter bars
-    const TITLES: [&str; 7] = ["SHAPES", "COLORS", "WIDTH", "TEXT", "STAMPS", "PAGES", "BOOKMARKS"];
+    let titles: [&str; 7] = [
+        if state.pen_tool == PenToolKind::Geometry {
+            "GEOMETRY"
+        } else {
+            "SHAPES"
+        },
+        "COLORS",
+        if state.pen_tool == PenToolKind::Select {
+            "SELECT"
+        } else {
+            "WIDTH"
+        },
+        "TEXT",
+        "STAMPS",
+        "PAGES",
+        "BOOKMARKS",
+    ];
     let sec_px = 8.4 * sf;
     let (sec_asc, _d, _lh) = font_atlas.line_metrics(FontFamilyHint::Monospace, sec_px);
     for (i, sec) in sections.iter().enumerate() {
@@ -16246,7 +16857,7 @@ fn draw_right_inspector_at(
                 &mut pm,
                 font_atlas,
                 FontFamilyHint::Monospace,
-                TITLES[i],
+                titles[i],
                 sh.x + 2.0 * sf,
                 sh.y + (sh.h + sec_asc) * 0.5 - sf,
                 sec_px,
@@ -16407,6 +17018,210 @@ fn draw_right_inspector_at(
                     None,
                 );
                 draw_palette_tool_icon(pixmap, PenToolKind::Shape(sh), br, selected, theme, sf);
+            }
+            RightInspectorHit::ToggleShapeFill => {
+                let active = state.extras.shape_filled;
+                fill_rect(
+                    pixmap,
+                    br,
+                    if active {
+                        theme.accent
+                    } else {
+                        with_alpha(theme.surface, 185)
+                    },
+                );
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if active { theme.accent } else { theme.border },
+                    0.85 * sf,
+                    None,
+                );
+                let fg = if active { contrast_text(theme.accent) } else { theme.fg_muted };
+                let lpx = 7.8 * sf;
+                let (lasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, lpx);
+                let lw = measure_text_width(font_atlas, FontFamilyHint::Monospace, "Fill", lpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "Fill",
+                    br.x + (br.w - lw) * 0.5,
+                    br.y + (br.h + lasc) * 0.5 - sf,
+                    lpx,
+                    fg,
+                );
+            }
+            RightInspectorHit::GeometryTool(gk) => {
+                let active = state.extras.geometry_tool.is_some_and(|g| g.kind == gk);
+                fill_rect(
+                    pixmap,
+                    br,
+                    if active {
+                        theme.accent
+                    } else {
+                        with_alpha(theme.surface, 190)
+                    },
+                );
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if active { theme.accent } else { theme.border },
+                    0.9 * sf,
+                    None,
+                );
+                let fg = if active { contrast_text(theme.accent) } else { theme.fg };
+                let lbl = gk.short_label();
+                let lpx = 8.6 * sf;
+                let (lasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, lpx);
+                let lw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, lpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - lw) * 0.5,
+                    br.y + (br.h + lasc) * 0.5 - sf,
+                    lpx,
+                    fg,
+                );
+            }
+            RightInspectorHit::GeometryHide => {
+                let has_gt = state.extras.geometry_tool.is_some();
+                fill_rect(pixmap, br, with_alpha(theme.surface, if has_gt { 195 } else { 110 }));
+                stroke_rect(pixmap, br, with_alpha(theme.border, if has_gt { 180 } else { 100 }), 0.85 * sf, None);
+                let fg = if has_gt { theme.fg } else { theme.fg_muted };
+                let lpx = 8.6 * sf;
+                let (lasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, lpx);
+                let lw = measure_text_width(font_atlas, FontFamilyHint::Monospace, "Hide", lpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "Hide",
+                    br.x + (br.w - lw) * 0.5,
+                    br.y + (br.h + lasc) * 0.5 - sf,
+                    lpx,
+                    fg,
+                );
+            }
+            RightInspectorHit::StrokeStyle(st) => {
+                let active = state.extras.active_stroke_style == st;
+                fill_rect(
+                    pixmap,
+                    br,
+                    if active {
+                        theme.accent
+                    } else {
+                        with_alpha(theme.surface, 185)
+                    },
+                );
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if active { theme.accent } else { with_alpha(theme.border, 155) },
+                    0.85 * sf,
+                    None,
+                );
+                let fg = if active { contrast_text(theme.accent) } else { theme.fg };
+                let lbl = st.label();
+                let lpx = 7.8 * sf;
+                let (lasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, lpx);
+                let lw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, lpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - lw) * 0.5,
+                    br.y + (br.h + lasc) * 0.5 - sf,
+                    lpx,
+                    fg,
+                );
+            }
+            RightInspectorHit::SelectMode(sm) => {
+                let active = state.extras.select_mode == sm;
+                fill_rect(
+                    pixmap,
+                    br,
+                    if active {
+                        theme.accent
+                    } else {
+                        with_alpha(theme.surface, 195)
+                    },
+                );
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if active { theme.accent } else { theme.border },
+                    0.9 * sf,
+                    None,
+                );
+                let fg = if active { contrast_text(theme.accent) } else { theme.fg };
+                let lbl = match sm {
+                    SelectMode::Rect => "Rect",
+                    SelectMode::Lasso => "Lasso",
+                };
+                let lpx = 8.6 * sf;
+                let (lasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, lpx);
+                let lw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, lpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - lw) * 0.5,
+                    br.y + (br.h + lasc) * 0.5 - sf,
+                    lpx,
+                    fg,
+                );
+            }
+            RightInspectorHit::SelectFlipH
+            | RightInspectorHit::SelectFlipV
+            | RightInspectorHit::SelectDuplicate => {
+                let has_sel = state.extras.selected_objects_bbox.is_some();
+                fill_rect(
+                    pixmap,
+                    br,
+                    with_alpha(theme.surface, if has_sel { 215 } else { 115 }),
+                );
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if has_sel {
+                        theme.border
+                    } else {
+                        with_alpha(theme.border, 100)
+                    },
+                    0.85 * sf,
+                    None,
+                );
+                let lbl = match hit.action {
+                    RightInspectorHit::SelectFlipH => "Flip H",
+                    RightInspectorHit::SelectFlipV => "Flip V",
+                    RightInspectorHit::SelectDuplicate => "Dup",
+                    _ => "",
+                };
+                let fg = if has_sel { theme.fg } else { theme.fg_muted };
+                let lpx = 8.0 * sf;
+                let (lasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, lpx);
+                let lw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, lpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - lw) * 0.5,
+                    br.y + (br.h + lasc) * 0.5 - sf,
+                    lpx,
+                    fg,
+                );
             }
             RightInspectorHit::ColorIndex(idx) => {
                 let raw_col = state.palette_colors.get(idx).copied().unwrap_or([255, 255, 255, 255]);
@@ -17533,6 +18348,703 @@ fn draw_find_bar(
     }
 }
 
+/// Computes `(panel_rect, graph_rect, hits)` for the centered interactive Pressure Curve modal popup.
+pub fn pressure_curve_modal_hit_rects(
+    logical_w: f32,
+    logical_h: f32,
+    curve: [f32; 4],
+) -> (Rect, Rect, Vec<PressureCurveHitRect>) {
+    let pw = 368.0_f32.min((logical_w - 32.0).max(260.0));
+    let ph = 316.0_f32.min((logical_h - 48.0).max(240.0));
+    let px = ((logical_w - pw) * 0.5).max(8.0);
+    let py = ((logical_h - STATUSLINE_HEIGHT - ph) * 0.5).max(8.0);
+    let panel = Rect::new(px, py, pw, ph);
+
+    let close_rect = Rect::new(panel.right() - 26.0, panel.y + 6.0, 20.0, 20.0);
+    let graph = Rect::new(panel.x + 36.0, panel.y + 38.0, panel.w - 56.0, 152.0);
+
+    let cp_screen = |cx: f32, cy: f32| -> Rect {
+        let sx = graph.x + cx.clamp(0.0, 1.0) * graph.w;
+        let sy = graph.bottom() - cy.clamp(0.0, 1.0) * graph.h;
+        Rect::new(sx - 7.0, sy - 7.0, 14.0, 14.0)
+    };
+
+    let btn_y = panel.bottom() - 34.0;
+    let btn_h = 24.0;
+    let gap = 6.0;
+    let btn_w = (panel.w - 24.0 - gap * 3.0) / 4.0;
+
+    let hits = vec![
+        PressureCurveHitRect {
+            rect: close_rect,
+            action: PressureCurveHit::Close,
+        },
+        PressureCurveHitRect {
+            rect: cp_screen(curve[0], curve[1]),
+            action: PressureCurveHit::ControlPoint(0),
+        },
+        PressureCurveHitRect {
+            rect: cp_screen(curve[2], curve[3]),
+            action: PressureCurveHit::ControlPoint(1),
+        },
+        PressureCurveHitRect {
+            rect: graph,
+            action: PressureCurveHit::Graph,
+        },
+        PressureCurveHitRect {
+            rect: Rect::new(panel.x + 12.0, btn_y, btn_w, btn_h),
+            action: PressureCurveHit::PresetSoft,
+        },
+        PressureCurveHitRect {
+            rect: Rect::new(panel.x + 12.0 + (btn_w + gap), btn_y, btn_w, btn_h),
+            action: PressureCurveHit::PresetLinear,
+        },
+        PressureCurveHitRect {
+            rect: Rect::new(panel.x + 12.0 + 2.0 * (btn_w + gap), btn_y, btn_w, btn_h),
+            action: PressureCurveHit::PresetFirm,
+        },
+        PressureCurveHitRect {
+            rect: Rect::new(panel.x + 12.0 + 3.0 * (btn_w + gap), btn_y, btn_w, btn_h),
+            action: PressureCurveHit::Done,
+        },
+    ];
+    (panel, graph, hits)
+}
+
+/// Renders the sharp `0px` interactive Pressure Curve modal popup (graph, draggable control points,
+/// quick Soft/Linear/Firm presets, live thickness-preview stroke, and Done/Close).
+fn draw_pressure_curve_modal(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    logical_w: f32,
+    logical_h: f32,
+    sf: f32,
+    state: &RenderState<'_>,
+) {
+    let curve = state.extras.pressure_curve;
+    let (panel_l, graph_l, hits) = pressure_curve_modal_hit_rects(logical_w, logical_h, curve);
+    let panel = scale_rect(panel_l, sf);
+    let graph = scale_rect(graph_l, sf);
+    let theme = state.theme;
+
+    fill_rect(pixmap, panel, with_alpha(theme.window_bg, 252));
+    stroke_rect(pixmap, panel, theme.accent, 1.5 * sf, None);
+
+    // Header
+    {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            "PRESSURE CURVE",
+            panel.x + 12.0 * sf,
+            panel.y + 20.0 * sf,
+            10.2 * sf,
+            theme.accent,
+        );
+    }
+
+    // Graph background + 4x4 grid + linear diagonal reference
+    fill_rect(pixmap, graph, theme.surface);
+    stroke_rect(pixmap, graph, theme.border, 1.0 * sf, None);
+    for k in 1..4 {
+        let f = k as f32 * 0.25;
+        let gx = graph.x + graph.w * f;
+        let gy = graph.y + graph.h * f;
+        draw_sharp_line(
+            pixmap,
+            Point::new(gx, graph.y),
+            Point::new(gx, graph.bottom()),
+            with_alpha(theme.border, 95),
+            0.7 * sf,
+        );
+        draw_sharp_line(
+            pixmap,
+            Point::new(graph.x, gy),
+            Point::new(graph.right(), gy),
+            with_alpha(theme.border, 95),
+            0.7 * sf,
+        );
+    }
+    draw_line(
+        pixmap,
+        Point::new(graph.x, graph.bottom()),
+        Point::new(graph.right(), graph.y),
+        with_alpha(theme.fg_muted, 90),
+        0.9 * sf,
+        StrokeDash::new(vec![4.0 * sf, 3.0 * sf], 0.0),
+    );
+
+    // Axis captions
+    {
+        let lbl_px = 7.8 * sf;
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            "1.0",
+            panel.x + 8.0 * sf,
+            graph.y + 8.0 * sf,
+            lbl_px,
+            theme.fg_muted,
+        );
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            "0.0",
+            panel.x + 8.0 * sf,
+            graph.bottom(),
+            lbl_px,
+            theme.fg_muted,
+        );
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            "Input Pressure ->",
+            graph.x + graph.w * 0.5 - 42.0 * sf,
+            graph.bottom() + 13.0 * sf,
+            lbl_px,
+            theme.fg_muted,
+        );
+    }
+
+    // Tangent lines from endpoints to P1 and P2
+    let p0 = Point::new(graph.x, graph.bottom());
+    let p3 = Point::new(graph.right(), graph.y);
+    let p1 = Point::new(
+        graph.x + curve[0].clamp(0.0, 1.0) * graph.w,
+        graph.bottom() - curve[1].clamp(0.0, 1.0) * graph.h,
+    );
+    let p2 = Point::new(
+        graph.x + curve[2].clamp(0.0, 1.0) * graph.w,
+        graph.bottom() - curve[3].clamp(0.0, 1.0) * graph.h,
+    );
+    draw_line(
+        pixmap,
+        p0,
+        p1,
+        with_alpha(theme.accent, 145),
+        1.0 * sf,
+        StrokeDash::new(vec![3.0 * sf, 2.5 * sf], 0.0),
+    );
+    draw_line(
+        pixmap,
+        p3,
+        p2,
+        with_alpha(theme.accent, 145),
+        1.0 * sf,
+        StrokeDash::new(vec![3.0 * sf, 2.5 * sf], 0.0),
+    );
+
+    // Sampled cubic Bézier pressure curve
+    let mut pb = PathBuilder::new();
+    pb.move_to(p0.x, p0.y);
+    for i in 1..=40 {
+        let px_norm = i as f32 / 40.0;
+        let py_norm = eval_pressure_curve(px_norm, curve);
+        pb.line_to(
+            graph.x + px_norm * graph.w,
+            graph.bottom() - py_norm * graph.h,
+        );
+    }
+    if let Some(path) = pb.finish() {
+        let paint = solid_paint(theme.accent);
+        let st = SkiaStroke {
+            width: 2.2 * sf,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+    }
+
+    // Live thickness-preview stroke bar beneath graph (pressure 0..1 -> width)
+    let prev_rect = scale_rect(
+        Rect::new(panel_l.x + 12.0, graph_l.bottom() + 24.0, panel_l.w - 24.0, 38.0),
+        sf,
+    );
+    fill_rect(pixmap, prev_rect, theme.surface);
+    stroke_rect(pixmap, prev_rect, theme.border, 0.9 * sf, None);
+    {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            "LIVE PREVIEW",
+            prev_rect.x + 6.0 * sf,
+            prev_rect.y + 11.0 * sf,
+            7.4 * sf,
+            theme.fg_muted,
+        );
+    }
+    let sx0 = prev_rect.x + 14.0 * sf;
+    let sx1 = prev_rect.right() - 14.0 * sf;
+    let sy = prev_rect.y + prev_rect.h * 0.66;
+    let steps = 36usize;
+    let preview_col = theme.fg;
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32;
+        let t1 = (i + 1) as f32 / steps as f32;
+        let tm = 0.5 * (t0 + t1);
+        let out_p = eval_pressure_curve(tm, curve);
+        let w = (1.0 + out_p * 7.5) * sf;
+        let x0 = sx0 + (sx1 - sx0) * t0;
+        let x1 = sx0 + (sx1 - sx0) * t1;
+        draw_line(pixmap, Point::new(x0, sy), Point::new(x1, sy), preview_col, w, None);
+    }
+
+    // Control point handles + preset / Done / Close buttons
+    let bpx = 9.0 * sf;
+    let (basc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, bpx);
+    for hit in &hits {
+        let br = scale_rect(hit.rect, sf);
+        match hit.action {
+            PressureCurveHit::Graph => {}
+            PressureCurveHit::ControlPoint(_) => {
+                let sq = Rect::new(br.x + 2.0 * sf, br.y + 2.0 * sf, br.w - 4.0 * sf, br.h - 4.0 * sf);
+                fill_rect(pixmap, sq, theme.window_bg);
+                stroke_rect(pixmap, sq, theme.accent, 1.8 * sf, None);
+                fill_rect(
+                    pixmap,
+                    Rect::new(sq.x + sq.w * 0.3, sq.y + sq.h * 0.3, sq.w * 0.4, sq.h * 0.4),
+                    theme.accent,
+                );
+            }
+            PressureCurveHit::Close => {
+                fill_rect(pixmap, br, theme.surface);
+                stroke_rect(pixmap, br, theme.border, 0.9 * sf, None);
+                let cx = br.x + br.w * 0.5;
+                let cy = br.y + br.h * 0.5;
+                let r = 3.5 * sf;
+                draw_sharp_line(pixmap, Point::new(cx - r, cy - r), Point::new(cx + r, cy + r), theme.fg, 1.3 * sf);
+                draw_sharp_line(pixmap, Point::new(cx + r, cy - r), Point::new(cx - r, cy + r), theme.fg, 1.3 * sf);
+            }
+            PressureCurveHit::PresetSoft
+            | PressureCurveHit::PresetLinear
+            | PressureCurveHit::PresetFirm
+            | PressureCurveHit::Done => {
+                let is_done = hit.action == PressureCurveHit::Done;
+                let lbl = match hit.action {
+                    PressureCurveHit::PresetSoft => "Soft",
+                    PressureCurveHit::PresetLinear => "Linear",
+                    PressureCurveHit::PresetFirm => "Firm",
+                    PressureCurveHit::Done => "Done",
+                    _ => "",
+                };
+                fill_rect(pixmap, br, if is_done { theme.accent } else { theme.surface });
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if is_done { theme.accent } else { theme.border },
+                    1.0 * sf,
+                    None,
+                );
+                let fg = if is_done { contrast_text(theme.accent) } else { theme.fg };
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, lbl, bpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    lbl,
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + basc) * 0.5 - sf,
+                    bpx,
+                    fg,
+                );
+            }
+        }
+    }
+}
+
+/// Renders the semi-transparent, `0px` sharp-edged interactive Geometry Tool overlay (Ruler,
+/// Set Square, or Protractor) with cm/mm or degree markings, angle badge, rotation knob, and
+/// live snap readout pill while drawing with Pen or Highlighter. Never exported to PDF!
+#[allow(clippy::too_many_arguments)]
+fn draw_geometry_tool_overlay(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    gt: GeometryToolState,
+    snap_readout: Option<&str>,
+    cursor_screen_pos: Option<Point>,
+    proj: PageProjector,
+    theme: &Theme,
+    sf: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> Option<DamageRect> {
+    let body_fill = with_alpha(theme.surface, 155);
+    let edge_col = theme.accent;
+    let tick_col = with_alpha(theme.fg, 220);
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut track = |p: Point| {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    };
+
+    let mut pt = |lx: f32, ly: f32| -> Point {
+        let sp = proj.pt(gt.local_to_page(lx, ly));
+        track(sp);
+        sp
+    };
+
+    match gt.kind {
+        GeometryToolKind::Ruler => {
+            let hw = gt.size_pt * 0.5;
+            let hh = gt.ruler_thickness() * 0.5;
+            let c0 = pt(-hw, -hh);
+            let c1 = pt(hw, -hh);
+            let c2 = pt(hw, hh);
+            let c3 = pt(-hw, hh);
+            let mut pb = PathBuilder::new();
+            pb.move_to(c0.x, c0.y);
+            pb.line_to(c1.x, c1.y);
+            pb.line_to(c2.x, c2.y);
+            pb.line_to(c3.x, c3.y);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let fp = solid_paint(body_fill);
+                pixmap.fill_path(&path, &fp, FillRule::Winding, Transform::identity(), None);
+                let sp = solid_paint(edge_col);
+                let st = SkiaStroke {
+                    width: 1.4 * sf,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &sp, &st, Transform::identity(), None);
+            }
+            // Millimeter & centimeter tick marks along top edge
+            let total_mm = (gt.size_pt / PT_PER_MM).floor() as i32;
+            let lbl_px = (7.8 * sf).max(6.5 * sf);
+            for mm in 0..=total_mm {
+                let lx = -hw + mm as f32 * PT_PER_MM;
+                let tick_len = if mm % 10 == 0 {
+                    12.0
+                } else if mm % 5 == 0 {
+                    8.0
+                } else {
+                    4.5
+                };
+                let a = pt(lx, -hh);
+                let b = pt(lx, -hh + tick_len);
+                draw_sharp_line(pixmap, a, b, tick_col, if mm % 10 == 0 { 1.1 * sf } else { 0.75 * sf });
+                if mm % 10 == 0 && mm < total_mm {
+                    let cm_lbl = format!("{}", mm / 10);
+                    let lp = pt(lx + 2.5, -hh + 19.0);
+                    let mut pm = pixmap.as_mut();
+                    draw_text_rgba(
+                        &mut pm,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        &cm_lbl,
+                        lp.x,
+                        lp.y,
+                        lbl_px,
+                        tick_col,
+                    );
+                }
+            }
+            // Live angle badge at center of ruler (crisp high-contrast mini pill)
+            let ang_txt = format!("{:.1}°", gt.angle_deg);
+            let ap = pt(0.0, hh - 10.0);
+            let apx = 8.4 * sf;
+            let atw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &ang_txt, apx);
+            let (aasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, apx);
+            let pill = Rect::new(
+                ap.x - atw * 0.5 - 4.0 * sf,
+                ap.y - 7.0 * sf,
+                atw + 8.0 * sf,
+                14.0 * sf,
+            );
+            fill_rect(pixmap, pill, with_alpha(theme.window_bg, 232));
+            stroke_rect(pixmap, pill, with_alpha(theme.accent, 190), 0.9 * sf, None);
+            let mut pm = pixmap.as_mut();
+            draw_text_rgba(
+                &mut pm,
+                font_atlas,
+                FontFamilyHint::Monospace,
+                &ang_txt,
+                pill.x + 4.0 * sf,
+                pill.y + (pill.h + aasc) * 0.5 - sf,
+                apx,
+                theme.fg,
+            );
+        }
+        GeometryToolKind::SetSquare => {
+            let s = gt.size_pt;
+            let ox = -s / 3.0;
+            let oy = s / 3.0;
+            let p0 = pt(ox, oy);
+            let p1 = pt(ox + s, oy);
+            let p2 = pt(ox, oy - s);
+            let mut pb = PathBuilder::new();
+            pb.move_to(p0.x, p0.y);
+            pb.line_to(p1.x, p1.y);
+            pb.line_to(p2.x, p2.y);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let fp = solid_paint(body_fill);
+                pixmap.fill_path(&path, &fp, FillRule::Winding, Transform::identity(), None);
+                let sp = solid_paint(edge_col);
+                let st = SkiaStroke {
+                    width: 1.4 * sf,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &sp, &st, Transform::identity(), None);
+            }
+            // Inner triangular cutout outline
+            let q0 = pt(ox + s * 0.16, oy - s * 0.16);
+            let q1 = pt(ox + s * 0.62, oy - s * 0.16);
+            let q2 = pt(ox + s * 0.16, oy - s * 0.62);
+            stroke_sharp_poly(
+                pixmap,
+                &[(q0.x, q0.y), (q1.x, q1.y), (q2.x, q2.y)],
+                true,
+                with_alpha(edge_col, 160),
+                1.0 * sf,
+            );
+            // cm/mm ticks on horizontal & vertical legs
+            let total_mm = (s / PT_PER_MM).floor() as i32;
+            for mm in 0..=total_mm {
+                if mm % 2 != 0 && mm % 5 != 0 {
+                    continue;
+                }
+                let d = mm as f32 * PT_PER_MM;
+                let tlen = if mm % 10 == 0 { 9.0 } else if mm % 5 == 0 { 6.0 } else { 3.5 };
+                // Horizontal leg
+                let p0 = pt(ox + d, oy);
+                let p1 = pt(ox + d, oy - tlen);
+                draw_sharp_line(pixmap, p0, p1, tick_col, 0.8 * sf);
+                // Vertical leg
+                let q0 = pt(ox, oy - d);
+                let q1 = pt(ox + tlen, oy - d);
+                draw_sharp_line(pixmap, q0, q1, tick_col, 0.8 * sf);
+            }
+            // Degree markings: 90°, 45°, 45° + current angle
+            let deg_px = 8.4 * sf;
+            let p90 = pt(ox + 12.0, oy - 12.0);
+            let p45a = pt(ox + s - 34.0, oy - 12.0);
+            let p45b = pt(ox + 10.0, oy - s + 32.0);
+            let mut pm = pixmap.as_mut();
+            draw_text_rgba(&mut pm, font_atlas, FontFamilyHint::Monospace, "90°", p90.x, p90.y, deg_px, theme.accent);
+            draw_text_rgba(&mut pm, font_atlas, FontFamilyHint::Monospace, "45°", p45a.x, p45a.y, deg_px, tick_col);
+            draw_text_rgba(&mut pm, font_atlas, FontFamilyHint::Monospace, "45°", p45b.x, p45b.y, deg_px, tick_col);
+        }
+        GeometryToolKind::Protractor => {
+            let r = gt.size_pt;
+            let mut pb = PathBuilder::new();
+            let start = pt(r, 0.0);
+            pb.move_to(start.x, start.y);
+            for deg in 1..=180 {
+                let rad = (deg as f32).to_radians();
+                let ap = pt(r * rad.cos(), -r * rad.sin());
+                pb.line_to(ap.x, ap.y);
+            }
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let fp = solid_paint(body_fill);
+                pixmap.fill_path(&path, &fp, FillRule::Winding, Transform::identity(), None);
+                let sp = solid_paint(edge_col);
+                let st = SkiaStroke {
+                    width: 1.4 * sf,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &sp, &st, Transform::identity(), None);
+            }
+            // Center crosshair
+            let ch0 = pt(-10.0, 0.0);
+            let ch1 = pt(10.0, 0.0);
+            let cv0 = pt(0.0, -10.0);
+            let cv1 = pt(0.0, 6.0);
+            draw_sharp_line(pixmap, ch0, ch1, edge_col, 1.1 * sf);
+            draw_sharp_line(pixmap, cv0, cv1, edge_col, 1.1 * sf);
+            // 5°, 10°, 45°, 90° degree ticks along semicircle
+            let lbl_px = 7.8 * sf;
+            for deg in (0..=180).step_by(5) {
+                let rad = (deg as f32).to_radians();
+                let tlen = if deg % 90 == 0 {
+                    15.0
+                } else if deg % 45 == 0 {
+                    12.0
+                } else if deg % 10 == 0 {
+                    8.5
+                } else {
+                    4.5
+                };
+                let outer = pt(r * rad.cos(), -r * rad.sin());
+                let inner = pt((r - tlen) * rad.cos(), -(r - tlen) * rad.sin());
+                draw_sharp_line(
+                    pixmap,
+                    outer,
+                    inner,
+                    if deg % 45 == 0 { edge_col } else { tick_col },
+                    if deg % 45 == 0 { 1.1 * sf } else { 0.75 * sf },
+                );
+                if deg % 45 == 0 {
+                    let lbl = format!("{deg}°");
+                    let lp = pt((r - 24.0) * rad.cos() - 8.0, -(r - 24.0) * rad.sin() + 3.0);
+                    let mut pm = pixmap.as_mut();
+                    draw_text_rgba(
+                        &mut pm,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        &lbl,
+                        lp.x,
+                        lp.y,
+                        lbl_px,
+                        tick_col,
+                    );
+                }
+            }
+        }
+    }
+
+    // Rotation handle knob + short connector line
+    let rot_pos = proj.pt(gt.rotate_handle_pos());
+    track(rot_pos);
+    let hr = 5.5 * sf;
+    let rbox = Rect::new(rot_pos.x - hr, rot_pos.y - hr, hr * 2.0, hr * 2.0);
+    fill_rect(pixmap, rbox, theme.window_bg);
+    stroke_rect(pixmap, rbox, theme.accent, 1.5 * sf, None);
+    fill_rect(
+        pixmap,
+        Rect::new(rot_pos.x - 2.0 * sf, rot_pos.y - 2.0 * sf, 4.0 * sf, 4.0 * sf),
+        theme.accent,
+    );
+
+    // Live snap readout pill near cursor while drawing along a geometry edge or arc
+    if let Some(readout) = snap_readout {
+        let anchor = cursor_screen_pos
+            .map(|cp| Point::new(cp.x * sf + 14.0 * sf, cp.y * sf - 24.0 * sf))
+            .unwrap_or(Point::new(rot_pos.x + 12.0 * sf, rot_pos.y - 16.0 * sf));
+        let px = 9.5 * sf;
+        let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, readout, px);
+        let (asc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, px);
+        let bw = tw + 12.0 * sf;
+        let bh = 18.0 * sf;
+        let pill = Rect::new(
+            anchor.x.clamp(6.0 * sf, (phys_w as f32 - bw - 6.0 * sf).max(6.0 * sf)),
+            anchor.y.clamp(6.0 * sf, (phys_h as f32 - bh - 6.0 * sf).max(6.0 * sf)),
+            bw,
+            bh,
+        );
+        fill_rect(pixmap, pill, with_alpha(theme.window_bg, 248));
+        stroke_rect(pixmap, pill, theme.accent, 1.2 * sf, None);
+        {
+            let mut pm = pixmap.as_mut();
+            draw_text_rgba(
+                &mut pm,
+                font_atlas,
+                FontFamilyHint::Monospace,
+                readout,
+                pill.x + 6.0 * sf,
+                pill.y + (pill.h + asc) * 0.5 - sf,
+                px,
+                theme.accent,
+            );
+        }
+        track(Point::new(pill.x, pill.y));
+        track(Point::new(pill.right(), pill.bottom()));
+    }
+
+    if min_x.is_finite() && max_x.is_finite() {
+        let bb = Rect::from_ltrb(min_x, min_y, max_x, max_y);
+        Some(rect_to_damage(bb, 16.0 * sf, phys_w, phys_h))
+    } else {
+        None
+    }
+}
+
+/// Renders bright glowing ephemeral Laser Pointer trails in dynamic overlays (2s idle fade).
+#[allow(clippy::too_many_arguments)]
+fn draw_laser_trails(
+    pixmap: &mut Pixmap,
+    vp: ViewportTransform,
+    doc: &Document,
+    trails: &[LaserTrail],
+    fade_alpha: f32,
+    _theme: &Theme,
+    sf: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> Option<DamageRect> {
+    let a = fade_alpha.clamp(0.0, 1.0);
+    if a <= 0.005 {
+        return None;
+    }
+    let outer_col = [255, 36, 48, (64.0 * a).round() as u8];
+    let mid_col = [255, 52, 62, (150.0 * a).round() as u8];
+    let core_col = [255, 242, 242, (248.0 * a).round() as u8];
+
+    let mut dmg = DamageRect::empty();
+    for trail in trails {
+        if trail.page_index >= doc.pages.len() || trail.points.is_empty() {
+            continue;
+        }
+        let proj = PageProjector::for_page(vp, doc, trail.page_index, sf);
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut pb = PathBuilder::new();
+        let p0 = proj.pt(trail.points[0]);
+        pb.move_to(p0.x, p0.y);
+        min_x = min_x.min(p0.x);
+        max_x = max_x.max(p0.x);
+        min_y = min_y.min(p0.y);
+        max_y = max_y.max(p0.y);
+        let mut last = p0;
+        for &pt in &trail.points[1..] {
+            let sp = proj.pt(pt);
+            pb.line_to(sp.x, sp.y);
+            min_x = min_x.min(sp.x);
+            max_x = max_x.max(sp.x);
+            min_y = min_y.min(sp.y);
+            max_y = max_y.max(sp.y);
+            last = sp;
+        }
+        if trail.points.len() == 1 {
+            fill_circle(pixmap, p0.x, p0.y, 6.0 * sf, outer_col);
+            fill_circle(pixmap, p0.x, p0.y, 3.2 * sf, mid_col);
+            fill_circle(pixmap, p0.x, p0.y, 1.5 * sf, core_col);
+        } else if let Some(path) = pb.finish() {
+            for (col, w) in [
+                (outer_col, 11.0 * sf),
+                (mid_col, 5.2 * sf),
+                (core_col, 2.1 * sf),
+            ] {
+                let paint = solid_paint(col);
+                let st = SkiaStroke {
+                    width: w,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+            // Bright laser dot at the leading tip
+            fill_circle(pixmap, last.x, last.y, 6.5 * sf, outer_col);
+            fill_circle(pixmap, last.x, last.y, 2.4 * sf, core_col);
+        }
+        let bb = Rect::from_ltrb(min_x, min_y, max_x, max_y);
+        dmg = dmg.union(rect_to_damage(bb, 14.0 * sf, phys_w, phys_h));
+    }
+    if dmg.is_empty() {
+        None
+    } else {
+        Some(dmg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17582,6 +19094,7 @@ mod tests {
             id: 1,
             page_index: 0,
             tool: StrokeTool::Highlighter,
+            style: StrokeStyle::Solid,
             color: [255, 240, 60, 110],
             base_width: 14.0,
             points: vec![
@@ -17593,6 +19106,7 @@ mod tests {
             id: 2,
             page_index: 0,
             tool: StrokeTool::Pen,
+            style: StrokeStyle::Solid,
             color: [20, 20, 24, 255],
             base_width: 2.5,
             points: vec![
@@ -17613,6 +19127,7 @@ mod tests {
             },
             stroke_color: [28, 113, 216, 255],
             stroke_width: 1.8,
+            stroke_style: StrokeStyle::Solid,
             proposed: false,
             rationale: None,
         });
@@ -17631,6 +19146,7 @@ mod tests {
             },
             stroke_color: [30, 30, 35, 255],
             stroke_width: 1.5,
+            stroke_style: StrokeStyle::Solid,
             proposed: true,
             rationale: Some("Plot area".to_string()),
         });
@@ -18012,6 +19528,7 @@ mod tests {
             id: 99,
             page_index: 0,
             tool: StrokeTool::Pen,
+            style: StrokeStyle::Solid,
             color: [224, 27, 36, 255],
             base_width: 3.0,
             points: vec![
@@ -18127,6 +19644,7 @@ mod tests {
             },
             stroke_color: [20, 90, 45, 255],
             stroke_width: 2.0,
+            stroke_style: StrokeStyle::Solid,
             proposed: false,
             rationale: None,
         });
@@ -18144,6 +19662,7 @@ mod tests {
             },
             stroke_color: [200, 40, 40, 255],
             stroke_width: 2.0,
+            stroke_style: StrokeStyle::Solid,
             proposed: true,
             rationale: Some("Open guide".to_string()),
         });

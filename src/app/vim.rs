@@ -1,14 +1,16 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use crate::app::config::{AppConfig, ExpressKeyAction, ThemeMode};
 use crate::app::stamps::{StampIcon, StampTemplate};
 use crate::engine::grammar::CheckLanguage;
 use crate::model::{
-    recognize_or_smooth, Document, FieldId, FieldSource, FieldType, FillableField,
-    MarginExpansion, McpPolicy, PageGuide, PageState, Point, ProposalKind, RecognizedDrawing, Rect,
-    Shape, SideCanvasSide, Stroke, StrokePoint, StrokeTool, UndoAction,
+    eval_pressure_curve, is_scratch_out_gesture, polygon_bbox, recognize_or_smooth, Document,
+    FieldId, FieldSource, FieldType, FillableField, GeometrySnapLock, GeometryToolKind,
+    GeometryToolState, MarginExpansion, McpPolicy, PageGuide, PageState, Point, ProposalKind,
+    RecognizedDrawing, Rect, Shape, SideCanvasSide, Stroke, StrokePoint, StrokeStyle, StrokeTool,
+    UndoAction, PRESSURE_CURVE_FIRM, PRESSURE_CURVE_LINEAR, PRESSURE_CURVE_SOFT,
 };
 use crate::model::shape::QuickShapeTool;
 
@@ -45,6 +47,8 @@ pub enum PenToolKind {
     TextField,
     Shape(QuickShapeTool),
     Select,
+    Geometry,
+    Laser,
 }
 
 impl PenToolKind {
@@ -58,6 +62,8 @@ impl PenToolKind {
             Self::TextField => "Add Field",
             Self::Shape(s) => s.label(),
             Self::Select => "Select / Snip",
+            Self::Geometry => "Geometry",
+            Self::Laser => "Laser",
         }
     }
 
@@ -71,6 +77,8 @@ impl PenToolKind {
             Self::Pan => "Pan / Camera [g]",
             Self::TextField => "Add Text Field [f]",
             Self::Select => "Select / Snip [s]",
+            Self::Geometry => "Geometry Tools [j]",
+            Self::Laser => "Laser Pointer [k]",
             Self::Shape(QuickShapeTool::Line) => "Line [l]",
             Self::Shape(QuickShapeTool::Arrow) => "Arrow [a]",
             Self::Shape(QuickShapeTool::Rectangle) => "Rectangle [r]",
@@ -85,6 +93,89 @@ impl PenToolKind {
             Self::Shape(QuickShapeTool::CoordinateAxes) => "Axes [x]",
         }
     }
+}
+
+/// Active selection gesture mode when `PenToolKind::Select` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectMode {
+    #[default]
+    Rect,
+    Lasso,
+}
+
+/// Interactive transform handle on a selected strokes/shapes bounding box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionHandle {
+    TopLeft,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+    Rotate,
+}
+
+/// Computes the 5 interactive transform handle rects in page coordinates for a selection `bbox`.
+/// Shared between pointer hit-testing and canvas rendering so visuals & hit targets align identically.
+pub fn selection_handle_rects(bbox: Rect, zoom: f32) -> [(SelectionHandle, Rect); 5] {
+    let inv_z = 1.0 / zoom.max(0.35);
+    let hs = 8.0 * inv_z;
+    let half = hs * 0.5;
+    let stem = 22.0 * inv_z;
+    let cx = bbox.x + bbox.w * 0.5;
+    [
+        (
+            SelectionHandle::TopLeft,
+            Rect::new(bbox.x - half, bbox.y - half, hs, hs),
+        ),
+        (
+            SelectionHandle::TopRight,
+            Rect::new(bbox.right() - half, bbox.y - half, hs, hs),
+        ),
+        (
+            SelectionHandle::BottomRight,
+            Rect::new(bbox.right() - half, bbox.bottom() - half, hs, hs),
+        ),
+        (
+            SelectionHandle::BottomLeft,
+            Rect::new(bbox.x - half, bbox.bottom() - half, hs, hs),
+        ),
+        (
+            SelectionHandle::Rotate,
+            Rect::new(cx - half, bbox.y - stem - half, hs, hs),
+        ),
+    ]
+}
+
+/// Live drag state while scaling or rotating selected strokes & shapes.
+#[derive(Debug, Clone)]
+pub struct SelectionTransformState {
+    pub handle: SelectionHandle,
+    pub orig_bbox: Rect,
+    pub center: Point,
+    pub start_page: Point,
+    pub orig_strokes: Vec<Stroke>,
+    pub orig_shapes: Vec<Shape>,
+    pub current_angle_deg: f32,
+}
+
+/// Internal clipboard for selected vector strokes & shapes (works across pages and open document tabs).
+#[derive(Debug, Clone)]
+pub struct ObjectClipboard {
+    pub strokes: Vec<Stroke>,
+    pub shapes: Vec<Shape>,
+    pub center: Point,
+}
+
+/// Ephemeral laser pointer trail rendered only in dynamic overlays (never saved/exported).
+#[derive(Debug, Clone)]
+pub struct LaserTrail {
+    pub page_index: usize,
+    pub points: Vec<Point>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GeometryDragKind {
+    Move { start_center: Point, start_page: Point },
+    Rotate { start_angle_deg: f32, start_ptr_angle: f32 },
 }
 
 /// Interactive button actions for the floating Pen mode palette.
@@ -700,9 +791,42 @@ pub struct AppController {
     pub draft_shape: Option<Shape>,
     pub selection_start: Option<Point>,
     pub selection_rect: Option<Rect>,
+    /// Active selection mode (`Rect` or freeform `Lasso`) when `PenToolKind::Select` is active.
+    pub select_mode: SelectMode,
+    /// Page-space polygon vertices collected during an active freeform lasso drag.
+    pub lasso_points: Vec<Point>,
     pub selected_strokes: Vec<u64>,
     pub selected_shapes: Vec<String>,
     pub selected_fields: Vec<FieldId>,
+    pub selected_placed_images: Vec<String>,
+    /// Active interactive scale / rotate handle drag on selected strokes & shapes.
+    pub active_transform: Option<SelectionTransformState>,
+    /// Internal vector clipboard for selected strokes/shapes (persists across pages & tabs).
+    pub object_clipboard: Option<ObjectClipboard>,
+    /// Active stroke style for Pen, Highlighter, and Shapes (`Solid`, `Dashed`, `Dotted`, `Calligraphy`).
+    pub active_stroke_style: StrokeStyle,
+    /// Whether newly drawn shapes include translucent fill (and batch-toggle target for selected shapes).
+    pub shape_filled: bool,
+    /// Synced from `AppConfig::stylus_gestures` (scratch-out erase & hold-to-snap).
+    pub stylus_gestures: bool,
+    /// Anchor position for event-driven 450 ms hold-to-snap shape detection.
+    pub hold_snap_anchor: Option<Point>,
+    pub hold_snap_triggered: bool,
+    /// Running smoothed point for live Pen & Highlighter stabilizer.
+    stabilizer_pos: Option<Point>,
+    /// Interactive Pressure Curve modal popup state (opened from `:settings`).
+    pub pressure_curve_open: bool,
+    pub pressure_curve_dragging: Option<usize>,
+    /// Interactive editor-only Geometry Tool overlay (Ruler / Set Square / Protractor; never exported).
+    pub geometry_tool: Option<GeometryToolState>,
+    dragging_geometry: Option<GeometryDragKind>,
+    geometry_snap_lock: Option<GeometrySnapLock>,
+    pub geometry_snap_readout: Option<String>,
+    /// Ephemeral Laser Pointer trails rendered in dynamic overlays only (2s idle fade, never saved/exported).
+    pub laser_trails: Vec<LaserTrail>,
+    pub laser_drawing: bool,
+    pub laser_fade_alpha: f32,
+    pub laser_last_activity: Option<Instant>,
     drag_move_anchor: Option<Point>,
     drag_move_total: Point,
     eraser_session_active: bool,
@@ -807,7 +931,7 @@ impl AppController {
             right_panel_width: 228.0,
             right_panel_popped_out: false,
             right_panel_float_size: (248.0, 560.0),
-            right_section_weights: [0.10, 0.26, 0.08, 0.12, 0.12, 0.16, 0.16],
+            right_section_weights: [0.11, 0.22, 0.12, 0.12, 0.11, 0.16, 0.16],
             pages_scroll: 0,
             default_font_family: config.default_font_family.clone(),
             default_font_size_pt: config.default_font_size_pt.clamp(6.0, 72.0),
@@ -850,9 +974,30 @@ impl AppController {
             draft_shape: None,
             selection_start: None,
             selection_rect: None,
+            select_mode: SelectMode::Rect,
+            lasso_points: Vec::new(),
             selected_strokes: Vec::new(),
             selected_shapes: Vec::new(),
             selected_fields: Vec::new(),
+            selected_placed_images: Vec::new(),
+            active_transform: None,
+            object_clipboard: None,
+            active_stroke_style: StrokeStyle::Solid,
+            shape_filled: false,
+            stylus_gestures: config.stylus_gestures,
+            hold_snap_anchor: None,
+            hold_snap_triggered: false,
+            stabilizer_pos: None,
+            pressure_curve_open: false,
+            pressure_curve_dragging: None,
+            geometry_tool: None,
+            dragging_geometry: None,
+            geometry_snap_lock: None,
+            geometry_snap_readout: None,
+            laser_trails: Vec::new(),
+            laser_drawing: false,
+            laser_fade_alpha: 1.0,
+            laser_last_activity: None,
             drag_move_anchor: None,
             drag_move_total: Point::new(0.0, 0.0),
             eraser_session_active: false,
@@ -1239,6 +1384,7 @@ impl AppController {
                 id,
                 page_index,
                 tool: StrokeTool::Highlighter,
+                style: StrokeStyle::Solid,
                 color,
                 base_width: width,
                 points: vec![
@@ -1719,15 +1865,18 @@ impl AppController {
         s
     }
 
-    /// Clears every active selection (text, strokes, shapes, fields, snip, stamp).
+    /// Clears every active selection (text, strokes, shapes, fields, placed images, snip, stamp).
     pub fn clear_all_selections(&mut self) {
         self.text_selection = None;
         self.text_selection_dragging = false;
         self.selected_strokes.clear();
         self.selected_shapes.clear();
         self.selected_fields.clear();
+        self.selected_placed_images.clear();
         self.selection_start = None;
         self.selection_rect = None;
+        self.lasso_points.clear();
+        self.active_transform = None;
         self.insert_selection_anchor = None;
         self.insert_text_dragging = false;
         self.pending_snip = None;
@@ -1806,6 +1955,34 @@ impl AppController {
         // :help modal takes priority while open
         if self.help_open {
             return self.handle_help_key(key);
+        }
+
+        // Interactive Pressure Curve modal popup takes priority over :settings while open
+        if self.pressure_curve_open {
+            return match key {
+                KeyInput::Escape | KeyInput::Enter => {
+                    self.pressure_curve_open = false;
+                    self.pressure_curve_dragging = None;
+                    let _ = config.save_default();
+                    AppCommand::Redraw
+                }
+                KeyInput::Char('1') => {
+                    config.pressure_curve = PRESSURE_CURVE_SOFT;
+                    let _ = config.save_default();
+                    AppCommand::Redraw
+                }
+                KeyInput::Char('2') => {
+                    config.pressure_curve = PRESSURE_CURVE_LINEAR;
+                    let _ = config.save_default();
+                    AppCommand::Redraw
+                }
+                KeyInput::Char('3') => {
+                    config.pressure_curve = PRESSURE_CURVE_FIRM;
+                    let _ = config.save_default();
+                    AppCommand::Redraw
+                }
+                _ => AppCommand::None,
+            };
         }
 
         // :settings modal menu takes priority while open
@@ -2258,7 +2435,22 @@ impl AppController {
         }
     }
 
-    pub const SETTINGS_ROW_COUNT: usize = 25;
+    pub const SETTINGS_ROW_COUNT: usize = 28;
+
+    pub fn pressure_curve_preset_name(curve: [f32; 4]) -> &'static str {
+        let eq = |a: [f32; 4], b: [f32; 4]| {
+            (0..4).all(|i| (a[i] - b[i]).abs() < 0.025)
+        };
+        if eq(curve, PRESSURE_CURVE_LINEAR) {
+            "Linear"
+        } else if eq(curve, PRESSURE_CURVE_SOFT) {
+            "Soft"
+        } else if eq(curve, PRESSURE_CURVE_FIRM) {
+            "Firm"
+        } else {
+            "Custom"
+        }
+    }
 
     /// Returns `(label, value, hint)` rows for the interactive `:settings` menu.
     pub fn settings_rows(&self, doc: &Document, config: &AppConfig) -> Vec<(String, String, String)> {
@@ -2371,6 +2563,21 @@ impl AppController {
                 "Lower = heavier strokes at light pressure".into(),
             ),
             (
+                "Stylus gestures (scratch/hold)".into(),
+                if config.stylus_gestures { "On" } else { "Off" }.into(),
+                "Scratch-out scribble to erase & 450 ms hold-to-snap shapes".into(),
+            ),
+            (
+                "Pen stabilizer".into(),
+                format!("{}%", (config.pen_stabilizer.clamp(0.0, 1.0) * 100.0).round() as i32),
+                "Smooths live Pen & Highlighter strokes (0% = off, 100% = max)".into(),
+            ),
+            (
+                "Edit pressure curve".into(),
+                format!("{} [Edit]", Self::pressure_curve_preset_name(config.pressure_curve)),
+                "Click or press Enter to open interactive Bézier pressure curve graph".into(),
+            ),
+            (
                 "Wacom ExpressKey 1".into(),
                 config.express_keys[0].label().into(),
                 "Click or Enter to cycle pad button 1 action".into(),
@@ -2440,13 +2647,13 @@ impl AppController {
         delta: i32,
     ) -> AppCommand {
         let dir = if delta < 0 { -1 } else { 1 };
-        if row != 22 {
+        if row != 25 {
             self.reset_colors_armed = false;
         }
-        if row != 23 {
+        if row != 26 {
             self.revert_save_armed = false;
         }
-        if row != 24 {
+        if row != 27 {
             self.revert_orig_armed = false;
         }
         match row {
@@ -2607,15 +2814,36 @@ impl AppController {
                     (next * 20.0).round() / 20.0
                 };
             }
-            18..=21 => {
-                let idx = row - 18;
+            18 => {
+                config.stylus_gestures = !config.stylus_gestures;
+                self.stylus_gestures = config.stylus_gestures;
+                let _ = config.save_default();
+            }
+            19 => {
+                let step = if dir > 0 { 0.10 } else { -0.10 };
+                let next = config.pen_stabilizer + step;
+                config.pen_stabilizer = if next > 1.04 {
+                    0.0
+                } else if next < -0.04 {
+                    1.0
+                } else {
+                    (next * 10.0).round() / 10.0
+                };
+                let _ = config.save_default();
+            }
+            20 => {
+                self.pressure_curve_open = true;
+                self.pressure_curve_dragging = None;
+            }
+            21..=24 => {
+                let idx = row - 21;
                 config.express_keys[idx] = if dir < 0 {
                     config.express_keys[idx].prev_cycle()
                 } else {
                     config.express_keys[idx].next_cycle()
                 };
             }
-            22 => {
+            25 => {
                 if !self.reset_colors_armed {
                     self.reset_colors_armed = true;
                     self.set_toast(
@@ -2628,7 +2856,7 @@ impl AppController {
                     self.set_toast("Reset all pen & highlighter colors to defaults");
                 }
             }
-            23 => {
+            26 => {
                 if !self.revert_save_armed {
                     self.revert_save_armed = true;
                     self.set_toast("WARNING: Discards unsaved changes — click/Enter again to confirm");
@@ -2638,7 +2866,7 @@ impl AppController {
                     return AppCommand::RevertLastSave;
                 }
             }
-            24 => {
+            27 => {
                 if !self.revert_orig_armed {
                     self.revert_orig_armed = true;
                     self.set_toast(
@@ -5296,16 +5524,27 @@ impl AppController {
             }
         }
 
-        // Ctrl+D deletes the focused text box cleanly when a field is focused in Pen/Casual mode
+        // Ctrl+D duplicates selected strokes/shapes when objects are selected,
+        // or deletes the focused text box cleanly when a field is focused in Pen/Casual mode.
         if mods.ctrl && matches!(key, KeyInput::Char('d') | KeyInput::Char('D')) {
+            if !self.selected_strokes.is_empty() || !self.selected_shapes.is_empty() {
+                if self.duplicate_selected_objects(doc) {
+                    return AppCommand::Redraw;
+                }
+            }
             if self.delete_focused_field(doc) {
                 self.set_toast("Deleted text box (Ctrl+Z to undo)");
                 return AppCommand::Redraw;
             }
         }
 
-        // Ctrl+C copies active text selection (or focused field value) in Pen/Casual mode
+        // Ctrl+C copies selected strokes/shapes (internal vector clipboard), or active text selection / field
         if mods.ctrl && matches!(key, KeyInput::Char('c') | KeyInput::Char('C')) {
+            if !self.selected_strokes.is_empty() || !self.selected_shapes.is_empty() {
+                if self.copy_selected_objects(doc) {
+                    return AppCommand::Redraw;
+                }
+            }
             if let Some(sel) = &self.text_selection {
                 if !sel.text.is_empty() {
                     let copied = sel.text.clone();
@@ -5326,6 +5565,15 @@ impl AppController {
                 }
             }
             return AppCommand::None;
+        }
+
+        // Ctrl+V pastes internal copied strokes/shapes onto the current page when not editing text
+        if mods.ctrl && matches!(key, KeyInput::Char('v') | KeyInput::Char('V')) {
+            if self.focused_field.is_none() && self.object_clipboard.is_some() {
+                if self.paste_selected_objects(doc) {
+                    return AppCommand::Redraw;
+                }
+            }
         }
         match key {
             KeyInput::Escape => {
@@ -5478,6 +5726,19 @@ impl AppController {
                 self.set_toast("Tool: Select / Snip (drag to select or snip)");
                 AppCommand::Redraw
             }
+            KeyInput::Char('j') if !self.vim_mode => {
+                self.set_pen_tool(PenToolKind::Geometry);
+                if self.geometry_tool.is_none() {
+                    self.activate_geometry_tool(doc, GeometryToolKind::Ruler);
+                }
+                self.set_toast("Tool: Geometry Tools");
+                AppCommand::Redraw
+            }
+            KeyInput::Char('k') if !self.vim_mode => {
+                self.set_pen_tool(PenToolKind::Laser);
+                self.set_toast("Tool: Laser Pointer");
+                AppCommand::Redraw
+            }
             // Quick shape hotkeys
             KeyInput::Char('l') => {
                 self.set_pen_tool(PenToolKind::Shape(QuickShapeTool::Line));
@@ -5515,11 +5776,25 @@ impl AppController {
                 self.handle_palette_hit(config, PaletteHit::ColorIndex(idx))
             }
             KeyInput::Char('[') => {
-                self.step_width(config, -1);
+                if self.geometry_tool.is_some()
+                    && (self.pen_tool == PenToolKind::Geometry || mods.shift)
+                {
+                    let step = if mods.shift { -15.0 } else { -5.0 };
+                    self.rotate_geometry_tool(step, mods.shift);
+                } else {
+                    self.step_width(config, -1);
+                }
                 AppCommand::Redraw
             }
             KeyInput::Char(']') => {
-                self.step_width(config, 1);
+                if self.geometry_tool.is_some()
+                    && (self.pen_tool == PenToolKind::Geometry || mods.shift)
+                {
+                    let step = if mods.shift { 15.0 } else { 5.0 };
+                    self.rotate_geometry_tool(step, mods.shift);
+                } else {
+                    self.step_width(config, 1);
+                }
                 AppCommand::Redraw
             }
             KeyInput::Char('\\') => {
@@ -6900,12 +7175,18 @@ impl AppController {
                 tilt_y,
             } => {
                 self.hover_page_pos = Some(page_pos);
+                self.stylus_gestures = config.stylus_gestures;
                 let effective_tool = if self.stylus_eraser_active {
                     PenToolKind::Eraser
                 } else {
                     self.pen_tool
                 };
-                if self.dragging_margin.is_some() || self.text_selection_dragging {
+                if self.dragging_margin.is_some()
+                    || self.text_selection_dragging
+                    || self.active_transform.is_some()
+                    || self.dragging_geometry.is_some()
+                    || self.drag_move_anchor.is_some()
+                {
                     return self.handle_pointer_motion(
                         doc,
                         config,
@@ -6914,12 +7195,25 @@ impl AppController {
                         Modifiers::default(),
                     );
                 }
-                if let Some(stroke) = &mut self.active_stroke {
-                    let last = stroke.points.last().copied();
-                    if last.map_or(true, |l| l.pos().dist(page_pos) >= 0.6) {
-                        stroke.points.push(StrokePoint::new(
-                            page_pos.x, page_pos.y, pressure, tilt_x, tilt_y,
-                        ));
+                if self.laser_drawing {
+                    self.append_laser_point(page_pos);
+                    return AppCommand::Redraw;
+                }
+                if self.active_stroke.is_some() {
+                    let curved_p = eval_pressure_curve(pressure, config.pressure_curve);
+                    let pos = self.filter_stroke_motion_point(page_pos, config.pen_stabilizer);
+                    if let Some(stroke) = &mut self.active_stroke {
+                        let eff_p = if stroke.tool == StrokeTool::Highlighter {
+                            1.0
+                        } else {
+                            curved_p
+                        };
+                        let last = stroke.points.last().copied();
+                        if last.map_or(true, |l| l.pos().dist(pos) >= 0.6) {
+                            stroke
+                                .points
+                                .push(StrokePoint::new(pos.x, pos.y, eff_p, tilt_x, tilt_y));
+                        }
                     }
                     return AppCommand::Redraw;
                 }
@@ -6935,7 +7229,7 @@ impl AppController {
                 if let Some(start) = self.draft_shape_start {
                     if let PenToolKind::Shape(stool) = effective_tool {
                         let id = format!("sh_{}", doc.alloc_id());
-                        self.draft_shape = Some(Shape::snap_from_drag(
+                        self.draft_shape = Some(Shape::snap_from_drag_styled(
                             id,
                             self.page_index,
                             stool,
@@ -6944,9 +7238,17 @@ impl AppController {
                             false,
                             self.active_pen_color(config),
                             self.active_pen_width(config),
+                            self.active_stroke_style,
+                            self.shape_filled,
                         ));
                         return AppCommand::Redraw;
                     }
+                }
+                if !self.lasso_points.is_empty() && pressure > 0.01 {
+                    if self.lasso_points.last().map_or(true, |l| l.dist(page_pos) >= 2.0) {
+                        self.lasso_points.push(page_pos);
+                    }
+                    return AppCommand::Redraw;
                 }
                 if let Some(start) = self.selection_start {
                     self.selection_rect = Some(Rect::from_points(start, page_pos));
@@ -6970,6 +7272,7 @@ impl AppController {
                 is_eraser_end,
             } => {
                 // Spec §7: Stylus tip down auto-enters Pen mode!
+                self.stylus_gestures = config.stylus_gestures;
                 let effective_tool = if is_eraser_end {
                     PenToolKind::Eraser
                 } else {
@@ -6986,9 +7289,12 @@ impl AppController {
                 self.stylus_eraser_active = is_eraser_end;
                 self.hover_page_pos = Some(page_pos);
 
-                // Always allow grabbing page margin handles directly with stylus too
+                // Always allow grabbing page margin handles, geometry tool (when Geometry active),
+                // or selection handles directly with stylus too
                 if self.hit_test_margin_edge(doc, page_pos).is_some()
                     || effective_tool == PenToolKind::Cursor
+                    || effective_tool == PenToolKind::Select
+                    || effective_tool == PenToolKind::Geometry
                 {
                     return self.handle_pointer_down(
                         doc,
@@ -7000,30 +7306,37 @@ impl AppController {
                 }
 
                 match effective_tool {
-                    PenToolKind::Cursor => {}
+                    PenToolKind::Cursor | PenToolKind::Select | PenToolKind::Geometry => {}
                     PenToolKind::Pen => {
+                        let start_pt = self.begin_stroke_snapping(page_pos);
+                        let curved_p = eval_pressure_curve(pressure, config.pressure_curve);
                         let id = doc.alloc_id();
+                        self.hold_snap_anchor = Some(start_pt);
+                        self.hold_snap_triggered = false;
                         self.active_stroke = Some(Stroke {
                             id,
                             page_index: self.page_index,
                             tool: StrokeTool::Pen,
+                            style: self.active_stroke_style,
                             color: self.active_pen_color(config),
                             base_width: self.active_pen_width(config),
                             points: vec![StrokePoint::new(
-                                page_pos.x, page_pos.y, pressure, tilt_x, tilt_y,
+                                start_pt.x, start_pt.y, curved_p, tilt_x, tilt_y,
                             )],
                         });
                     }
                     PenToolKind::Highlighter => {
+                        let start_pt = self.begin_stroke_snapping(page_pos);
                         let id = doc.alloc_id();
                         self.active_stroke = Some(Stroke {
                             id,
                             page_index: self.page_index,
                             tool: StrokeTool::Highlighter,
+                            style: self.active_stroke_style,
                             color: self.active_hl_color(config),
                             base_width: self.active_hl_width(config),
                             points: vec![StrokePoint::new(
-                                page_pos.x, page_pos.y, 1.0, tilt_x, tilt_y,
+                                start_pt.x, start_pt.y, 1.0, tilt_x, tilt_y,
                             )],
                         });
                     }
@@ -7041,15 +7354,20 @@ impl AppController {
                     PenToolKind::Shape(_) => {
                         self.draft_shape_start = Some(page_pos);
                     }
-                    PenToolKind::Select => {
-                        self.selection_start = Some(page_pos);
-                        self.selection_rect = Some(Rect::new(page_pos.x, page_pos.y, 0.0, 0.0));
+                    PenToolKind::Laser => {
+                        self.start_laser_stroke(page_pos);
                     }
                 }
                 AppCommand::Redraw
             }
             TabletInputEvent::Up => {
-                if self.dragging_margin.is_some() || self.text_selection_dragging {
+                if self.dragging_margin.is_some()
+                    || self.text_selection_dragging
+                    || self.active_transform.is_some()
+                    || self.dragging_geometry.is_some()
+                    || self.drag_move_anchor.is_some()
+                    || self.laser_drawing
+                {
                     self.handle_pointer_up(doc)
                 } else {
                     self.finish_pen_gesture(doc)
@@ -7281,31 +7599,38 @@ impl AppController {
         }
 
         if self.mode == AppMode::Pen && self.pen_tool != PenToolKind::Cursor {
+            self.stylus_gestures = config.stylus_gestures;
             self.focused_field = None;
             self.pinned_popover_field = None;
             match self.pen_tool {
                 PenToolKind::Cursor => {}
                 PenToolKind::Pen => {
+                    let start_pt = self.begin_stroke_snapping(page_pos);
                     let id = doc.alloc_id();
                     self.shape_snap_active = mods.ctrl;
+                    self.hold_snap_anchor = Some(start_pt);
+                    self.hold_snap_triggered = false;
                     self.active_stroke = Some(Stroke {
                         id,
                         page_index: self.page_index,
                         tool: StrokeTool::Pen,
+                        style: self.active_stroke_style,
                         color: self.active_pen_color(config),
                         base_width: self.active_pen_width(config),
-                        points: vec![StrokePoint::new(page_pos.x, page_pos.y, 0.55, 0.0, 0.0)],
+                        points: vec![StrokePoint::new(start_pt.x, start_pt.y, 0.55, 0.0, 0.0)],
                     });
                 }
                 PenToolKind::Highlighter => {
+                    let start_pt = self.begin_stroke_snapping(page_pos);
                     let id = doc.alloc_id();
                     self.active_stroke = Some(Stroke {
                         id,
                         page_index: self.page_index,
                         tool: StrokeTool::Highlighter,
+                        style: self.active_stroke_style,
                         color: self.active_hl_color(config),
                         base_width: self.active_hl_width(config),
-                        points: vec![StrokePoint::new(page_pos.x, page_pos.y, 1.0, 0.0, 0.0)],
+                        points: vec![StrokePoint::new(start_pt.x, start_pt.y, 1.0, 0.0, 0.0)],
                     });
                 }
                 PenToolKind::Eraser => {
@@ -7322,7 +7647,64 @@ impl AppController {
                 PenToolKind::Shape(_) => {
                     self.draft_shape_start = Some(page_pos);
                 }
+                PenToolKind::Geometry => {
+                    if let Some(gt) = self.geometry_tool {
+                        if gt.page_index == self.page_index {
+                            let hit_r = (14.0 / self.zoom.max(0.35)).max(10.0);
+                            if gt.hit_test_rotate_handle(page_pos, hit_r) {
+                                let ptr_ang = (page_pos.y - gt.center.y)
+                                    .atan2(page_pos.x - gt.center.x)
+                                    .to_degrees();
+                                self.dragging_geometry = Some(GeometryDragKind::Rotate {
+                                    start_angle_deg: gt.angle_deg,
+                                    start_ptr_angle: ptr_ang,
+                                });
+                                return AppCommand::Redraw;
+                            }
+                            if gt.hit_test_body(page_pos) {
+                                self.dragging_geometry = Some(GeometryDragKind::Move {
+                                    start_center: gt.center,
+                                    start_page: page_pos,
+                                });
+                                return AppCommand::Redraw;
+                            }
+                        }
+                    }
+                    // Clicking anywhere on page while Geometry tool is active repositions it there
+                    if let Some(gt) = &mut self.geometry_tool {
+                        gt.page_index = self.page_index;
+                        gt.center = page_pos;
+                        self.dragging_geometry = Some(GeometryDragKind::Move {
+                            start_center: page_pos,
+                            start_page: page_pos,
+                        });
+                    } else {
+                        self.geometry_tool = Some(GeometryToolState::new(
+                            GeometryToolKind::Ruler,
+                            self.page_index,
+                            page_pos,
+                        ));
+                    }
+                }
+                PenToolKind::Laser => {
+                    self.start_laser_stroke(page_pos);
+                }
                 PenToolKind::Select => {
+                    // 1. Check interactive scale / rotate handles FIRST when strokes or shapes are selected
+                    if (!self.selected_strokes.is_empty() || !self.selected_shapes.is_empty())
+                        && self.focused_field.is_none()
+                    {
+                        if let Some(sel_box) = self.selected_objects_bbox(doc) {
+                            let hit_pad = (5.0 / self.zoom.max(0.35)).max(4.0);
+                            for (handle, hrect) in selection_handle_rects(sel_box, self.zoom) {
+                                if hrect.inflate(hit_pad).contains_point(page_pos) {
+                                    self.begin_selection_transform(doc, handle, sel_box, page_pos);
+                                    return AppCommand::Redraw;
+                                }
+                            }
+                        }
+                    }
+                    // 2. Drag inside existing selection bbox to move selected objects
                     if let Some(sel_box) = self.selected_objects_bbox(doc) {
                         let pad = (8.0 / self.zoom.max(0.35)).max(6.0);
                         if sel_box.inflate(pad).contains_point(page_pos) {
@@ -7335,12 +7717,23 @@ impl AppController {
                     self.selected_strokes.clear();
                     self.selected_shapes.clear();
                     self.selected_fields.clear();
+                    self.selected_placed_images.clear();
                     self.pending_snip = None;
-                    self.selection_start = Some(page_pos);
-                    self.selection_rect = Some(Rect::new(page_pos.x, page_pos.y, 0.0, 0.0));
+                    self.lasso_points.clear();
+                    match self.select_mode {
+                        SelectMode::Rect => {
+                            self.selection_start = Some(page_pos);
+                            self.selection_rect =
+                                Some(Rect::new(page_pos.x, page_pos.y, 0.0, 0.0));
+                        }
+                        SelectMode::Lasso => {
+                            self.selection_start = None;
+                            self.selection_rect = None;
+                            self.lasso_points.push(page_pos);
+                        }
+                    }
                 }
             }
-            let _ = mods;
             return AppCommand::Redraw;
         }
 
@@ -7484,10 +7877,11 @@ impl AppController {
         AppCommand::None
     }
 
-    fn selected_objects_bbox(&self, doc: &Document) -> Option<Rect> {
+    pub fn selected_objects_bbox(&self, doc: &Document) -> Option<Rect> {
         if self.selected_strokes.is_empty()
             && self.selected_shapes.is_empty()
             && self.selected_fields.is_empty()
+            && self.selected_placed_images.is_empty()
         {
             return None;
         }
@@ -7520,7 +7914,799 @@ impl AppController {
                 });
             }
         }
+        for im in &pg.placed_images {
+            if self.selected_placed_images.contains(&im.id) {
+                acc = Some(match acc {
+                    Some(a) => a.union(&im.rect),
+                    None => im.rect,
+                });
+            }
+        }
         acc
+    }
+
+    /// Snaps the starting point of a Pen/Highlighter stroke onto a visible Geometry Tool's
+    /// straight edge or protractor arc if within 14 pt, initializing `stabilizer_pos`.
+    fn begin_stroke_snapping(&mut self, page_pos: Point) -> Point {
+        self.geometry_snap_lock = None;
+        self.geometry_snap_readout = None;
+        let mut start = page_pos;
+        if let Some(gt) = self.geometry_tool {
+            if gt.page_index == self.page_index {
+                let snap_dist = (14.0 / self.zoom.max(0.45)).clamp(10.0, 22.0);
+                if let Some((snapped, lock)) = gt.try_snap_start(page_pos, snap_dist) {
+                    start = snapped;
+                    self.geometry_snap_lock = Some(lock);
+                    let (_, readout) = GeometryToolState::snap_motion(lock, snapped);
+                    self.geometry_snap_readout = Some(readout);
+                }
+            }
+        }
+        self.stabilizer_pos = Some(start);
+        start
+    }
+
+    /// Filters a live Pen/Highlighter motion point through active Geometry Tool snapping (if locked)
+    /// and/or exponential/pulled-string Pen Stabilizer (`stabilizer` in `0.0..=1.0`).
+    fn filter_stroke_motion_point(&mut self, raw_pos: Point, stabilizer: f32) -> Point {
+        if let Some(lock) = self.geometry_snap_lock {
+            let (snapped, readout) = GeometryToolState::snap_motion(lock, raw_pos);
+            self.geometry_snap_readout = Some(readout);
+            self.stabilizer_pos = Some(snapped);
+            return snapped;
+        }
+        let s = stabilizer.clamp(0.0, 1.0);
+        if s <= 0.01 {
+            self.stabilizer_pos = Some(raw_pos);
+            return raw_pos;
+        }
+        let prev = self.stabilizer_pos.unwrap_or(raw_pos);
+        // Smooth exponential + pulled-string blend: s=0 -> alpha=1.0 (raw), s=1.0 -> alpha=0.14 (silky)
+        let alpha = (1.0 - s * 0.86).clamp(0.14, 1.0);
+        let smoothed = Point::new(
+            prev.x + (raw_pos.x - prev.x) * alpha,
+            prev.y + (raw_pos.y - prev.y) * alpha,
+        );
+        self.stabilizer_pos = Some(smoothed);
+        smoothed
+    }
+
+    /// Attempts to hold-snap the active Pen stroke into a recognized geometric `Shape`
+    /// when the stylus/pointer has been held stationary for ~450 ms (Feature #3).
+    /// Returns `true` if the active stroke was snapped into a live geometric `draft_shape`.
+    pub fn try_hold_snap_active_stroke(&mut self, doc: &mut Document) -> bool {
+        if !self.stylus_gestures || self.hold_snap_triggered {
+            return false;
+        }
+        let Some(stroke) = self.active_stroke.as_ref() else {
+            return false;
+        };
+        if stroke.tool != StrokeTool::Pen || stroke.points.len() < 4 {
+            return false;
+        }
+        let mut arc_len = 0.0_f32;
+        for w in stroke.points.windows(2) {
+            arc_len += w[0].pos().dist(w[1].pos());
+        }
+        if arc_len < 22.0 {
+            return false;
+        }
+        let sh_id = format!("sh_{}", doc.alloc_id());
+        match recognize_or_smooth(stroke, sh_id) {
+            RecognizedDrawing::Shape { mut shape, name } => {
+                if self.shape_filled {
+                    shape.set_fill_enabled(true);
+                }
+                self.active_stroke = None;
+                self.draft_shape = Some(shape);
+                self.hold_snap_triggered = true;
+                self.set_toast(format!("Hold-snapped {}", name));
+                true
+            }
+            RecognizedDrawing::SmoothedStroke(_) => false,
+        }
+    }
+
+    /// Begins an interactive corner-scale or top-center rotation drag on selected strokes & shapes.
+    fn begin_selection_transform(
+        &mut self,
+        doc: &Document,
+        handle: SelectionHandle,
+        orig_bbox: Rect,
+        start_page: Point,
+    ) {
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return;
+        };
+        let orig_strokes: Vec<Stroke> = pg
+            .strokes
+            .iter()
+            .filter(|s| self.selected_strokes.contains(&s.id))
+            .cloned()
+            .collect();
+        let orig_shapes: Vec<Shape> = pg
+            .shapes
+            .iter()
+            .filter(|sh| self.selected_shapes.contains(&sh.id))
+            .cloned()
+            .collect();
+        if orig_strokes.is_empty() && orig_shapes.is_empty() {
+            return;
+        }
+        self.pending_snip = None;
+        self.active_transform = Some(SelectionTransformState {
+            handle,
+            orig_bbox,
+            center: orig_bbox.center(),
+            start_page,
+            orig_strokes,
+            orig_shapes,
+            current_angle_deg: 0.0,
+        });
+    }
+
+    /// Updates live preview of selected strokes & shapes during corner scale or rotation handle drag.
+    fn update_selection_transform(
+        &mut self,
+        doc: &mut Document,
+        page_pos: Point,
+        shift_held: bool,
+    ) {
+        let Some(tf) = self.active_transform.as_mut() else {
+            return;
+        };
+        let Some(pg) = doc.pages.get_mut(self.page_index) else {
+            return;
+        };
+
+        match tf.handle {
+            SelectionHandle::Rotate => {
+                let a0 = (tf.start_page.y - tf.center.y).atan2(tf.start_page.x - tf.center.x);
+                let a1 = (page_pos.y - tf.center.y).atan2(page_pos.x - tf.center.x);
+                let mut deg = (a1 - a0).to_degrees();
+                if shift_held {
+                    deg = (deg / 15.0).round() * 15.0;
+                }
+                tf.current_angle_deg = deg;
+                let rad = deg.to_radians();
+                for orig in &tf.orig_strokes {
+                    if let Some(slot) = pg.strokes.iter_mut().find(|s| s.id == orig.id) {
+                        *slot = orig.clone();
+                        slot.rotate_about(tf.center, rad);
+                    }
+                }
+                for orig in &tf.orig_shapes {
+                    if let Some(slot) = pg.shapes.iter_mut().find(|sh| sh.id == orig.id) {
+                        *slot = orig.clone();
+                        slot.rotate_about(tf.center, rad);
+                    }
+                }
+            }
+            SelectionHandle::TopLeft
+            | SelectionHandle::TopRight
+            | SelectionHandle::BottomRight
+            | SelectionHandle::BottomLeft => {
+                let b = tf.orig_bbox;
+                let (anchor, orig_dx, orig_dy) = match tf.handle {
+                    SelectionHandle::TopLeft => {
+                        (Point::new(b.right(), b.bottom()), -b.w, -b.h)
+                    }
+                    SelectionHandle::TopRight => {
+                        (Point::new(b.x, b.bottom()), b.w, -b.h)
+                    }
+                    SelectionHandle::BottomRight => (Point::new(b.x, b.y), b.w, b.h),
+                    SelectionHandle::BottomLeft => {
+                        (Point::new(b.right(), b.y), -b.w, b.h)
+                    }
+                    SelectionHandle::Rotate => unreachable!(),
+                };
+                let raw_sx = if orig_dx.abs() > 1.0 {
+                    (page_pos.x - anchor.x) / orig_dx
+                } else {
+                    1.0
+                };
+                let raw_sy = if orig_dy.abs() > 1.0 {
+                    (page_pos.y - anchor.y) / orig_dy
+                } else {
+                    1.0
+                };
+                let (sx, sy) = if shift_held {
+                    // Shift allows free non-uniform scaling
+                    (raw_sx.clamp(0.1, 8.0), raw_sy.clamp(0.1, 8.0))
+                } else {
+                    // Proportional scaling by default
+                    let uni = if raw_sx.abs() >= raw_sy.abs() {
+                        raw_sx
+                    } else {
+                        raw_sy
+                    }
+                    .clamp(0.1, 8.0);
+                    (uni, uni)
+                };
+                for orig in &tf.orig_strokes {
+                    if let Some(slot) = pg.strokes.iter_mut().find(|s| s.id == orig.id) {
+                        *slot = orig.clone();
+                        slot.scale_about(anchor, sx, sy);
+                    }
+                }
+                for orig in &tf.orig_shapes {
+                    if let Some(slot) = pg.shapes.iter_mut().find(|sh| sh.id == orig.id) {
+                        *slot = orig.clone();
+                        slot.scale_about(anchor, sx, sy);
+                    }
+                }
+            }
+        }
+        doc.bump_revision();
+    }
+
+    /// Commits an active scale/rotate handle drag as a single undoable step.
+    fn commit_selection_transform(&mut self, doc: &mut Document) {
+        let Some(tf) = self.active_transform.take() else {
+            return;
+        };
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return;
+        };
+        let mut actions = Vec::new();
+        if !tf.orig_strokes.is_empty() {
+            let new_strokes: Vec<Stroke> = tf
+                .orig_strokes
+                .iter()
+                .filter_map(|o| pg.strokes.iter().find(|s| s.id == o.id).cloned())
+                .collect();
+            if new_strokes != tf.orig_strokes {
+                actions.push(UndoAction::ReplaceStrokes {
+                    page_index: self.page_index,
+                    old_strokes: tf.orig_strokes,
+                    new_strokes,
+                });
+            }
+        }
+        if !tf.orig_shapes.is_empty() {
+            let new_shapes: Vec<Shape> = tf
+                .orig_shapes
+                .iter()
+                .filter_map(|o| pg.shapes.iter().find(|sh| sh.id == o.id).cloned())
+                .collect();
+            if new_shapes != tf.orig_shapes {
+                actions.push(UndoAction::ReplaceShapes {
+                    page_index: self.page_index,
+                    old_shapes: tf.orig_shapes,
+                    new_shapes,
+                });
+            }
+        }
+        if actions.len() == 1 {
+            doc.undo_stack.push(actions.pop().unwrap());
+            doc.dirty = true;
+        } else if !actions.is_empty() {
+            doc.undo_stack.push(UndoAction::Batch(actions));
+            doc.dirty = true;
+        }
+    }
+
+    /// Flips all selected strokes & shapes horizontally (`horizontal = true`) or vertically in 1 undo step.
+    pub fn flip_selected_objects(&mut self, doc: &mut Document, horizontal: bool) -> bool {
+        let Some(bbox) = self.selected_objects_bbox(doc) else {
+            return false;
+        };
+        let center = bbox.center();
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        let old_strokes: Vec<Stroke> = pg
+            .strokes
+            .iter()
+            .filter(|s| self.selected_strokes.contains(&s.id))
+            .cloned()
+            .collect();
+        let old_shapes: Vec<Shape> = pg
+            .shapes
+            .iter()
+            .filter(|sh| self.selected_shapes.contains(&sh.id))
+            .cloned()
+            .collect();
+        if old_strokes.is_empty() && old_shapes.is_empty() {
+            return false;
+        }
+        let mut new_strokes = old_strokes.clone();
+        for s in &mut new_strokes {
+            if horizontal {
+                s.flip_h(center.x);
+            } else {
+                s.flip_v(center.y);
+            }
+        }
+        let mut new_shapes = old_shapes.clone();
+        for sh in &mut new_shapes {
+            if horizontal {
+                sh.flip_h(center.x);
+            } else {
+                sh.flip_v(center.y);
+            }
+        }
+        let mut actions = Vec::new();
+        if !old_strokes.is_empty() {
+            actions.push(UndoAction::ReplaceStrokes {
+                page_index: self.page_index,
+                old_strokes,
+                new_strokes,
+            });
+        }
+        if !old_shapes.is_empty() {
+            actions.push(UndoAction::ReplaceShapes {
+                page_index: self.page_index,
+                old_shapes,
+                new_shapes,
+            });
+        }
+        let action = if actions.len() == 1 {
+            actions.pop().unwrap()
+        } else {
+            UndoAction::Batch(actions)
+        };
+        doc.execute(action);
+        self.set_toast(if horizontal {
+            "Flipped selection horizontally"
+        } else {
+            "Flipped selection vertically"
+        });
+        true
+    }
+
+    /// Duplicates all selected strokes & shapes offset by `(+16, +16) pt` in 1 undoable step,
+    /// shifting selection onto the newly created duplicates.
+    pub fn duplicate_selected_objects(&mut self, doc: &mut Document) -> bool {
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        let src_strokes: Vec<Stroke> = pg
+            .strokes
+            .iter()
+            .filter(|s| self.selected_strokes.contains(&s.id))
+            .cloned()
+            .collect();
+        let src_shapes: Vec<Shape> = pg
+            .shapes
+            .iter()
+            .filter(|sh| self.selected_shapes.contains(&sh.id))
+            .cloned()
+            .collect();
+        if src_strokes.is_empty() && src_shapes.is_empty() {
+            return false;
+        }
+        let mut actions = Vec::with_capacity(src_strokes.len() + src_shapes.len());
+        let mut new_s_ids = Vec::with_capacity(src_strokes.len());
+        let mut new_sh_ids = Vec::with_capacity(src_shapes.len());
+        for mut s in src_strokes {
+            s.id = doc.alloc_id();
+            s.page_index = self.page_index;
+            s.translate(16.0, 16.0);
+            new_s_ids.push(s.id);
+            actions.push(UndoAction::AddStroke {
+                page_index: self.page_index,
+                stroke: s,
+            });
+        }
+        for mut sh in src_shapes {
+            sh.id = format!("sh_{}", doc.alloc_id());
+            sh.page_index = self.page_index;
+            sh.translate(16.0, 16.0);
+            new_sh_ids.push(sh.id.clone());
+            actions.push(UndoAction::AddShape {
+                page_index: self.page_index,
+                shape: sh,
+            });
+        }
+        let action = if actions.len() == 1 {
+            actions.pop().unwrap()
+        } else {
+            UndoAction::Batch(actions)
+        };
+        doc.execute(action);
+        self.selected_strokes = new_s_ids;
+        self.selected_shapes = new_sh_ids;
+        self.pending_snip = None;
+        self.set_toast("Duplicated selection (Ctrl+Z to undo)");
+        true
+    }
+
+    /// Copies selected strokes & shapes into the internal cross-page / cross-tab vector clipboard.
+    pub fn copy_selected_objects(&mut self, doc: &Document) -> bool {
+        let Some(bbox) = self.selected_objects_bbox(doc) else {
+            return false;
+        };
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        let strokes: Vec<Stroke> = pg
+            .strokes
+            .iter()
+            .filter(|s| self.selected_strokes.contains(&s.id))
+            .cloned()
+            .collect();
+        let shapes: Vec<Shape> = pg
+            .shapes
+            .iter()
+            .filter(|sh| self.selected_shapes.contains(&sh.id))
+            .cloned()
+            .collect();
+        if strokes.is_empty() && shapes.is_empty() {
+            return false;
+        }
+        let total = strokes.len() + shapes.len();
+        self.object_clipboard = Some(ObjectClipboard {
+            strokes,
+            shapes,
+            center: bbox.center(),
+        });
+        self.set_toast(format!("Copied {} object(s) to clipboard", total));
+        true
+    }
+
+    /// Pastes strokes & shapes from the internal vector clipboard onto the current page in 1 undo step.
+    pub fn paste_selected_objects(&mut self, doc: &mut Document) -> bool {
+        let Some(clip) = self.object_clipboard.clone() else {
+            return false;
+        };
+        if clip.strokes.is_empty() && clip.shapes.is_empty() {
+            return false;
+        }
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        // If pasting onto a different page where original center is out of bounds, center on page;
+        // otherwise offset gently by (+18, +18) pt so the pasted copy is immediately visible!
+        let total = pg.total_rect();
+        let (dx, dy) = if total.contains_point(clip.center) {
+            (18.0, 18.0)
+        } else {
+            let tc = total.center();
+            (tc.x - clip.center.x, tc.y - clip.center.y)
+        };
+        let mut actions = Vec::with_capacity(clip.strokes.len() + clip.shapes.len());
+        let mut new_s_ids = Vec::with_capacity(clip.strokes.len());
+        let mut new_sh_ids = Vec::with_capacity(clip.shapes.len());
+        for mut s in clip.strokes {
+            s.id = doc.alloc_id();
+            s.page_index = self.page_index;
+            s.translate(dx, dy);
+            new_s_ids.push(s.id);
+            actions.push(UndoAction::AddStroke {
+                page_index: self.page_index,
+                stroke: s,
+            });
+        }
+        for mut sh in clip.shapes {
+            sh.id = format!("sh_{}", doc.alloc_id());
+            sh.page_index = self.page_index;
+            sh.translate(dx, dy);
+            new_sh_ids.push(sh.id.clone());
+            actions.push(UndoAction::AddShape {
+                page_index: self.page_index,
+                shape: sh,
+            });
+        }
+        let action = if actions.len() == 1 {
+            actions.pop().unwrap()
+        } else {
+            UndoAction::Batch(actions)
+        };
+        doc.execute(action);
+        self.selected_strokes = new_s_ids;
+        self.selected_shapes = new_sh_ids;
+        self.selected_fields.clear();
+        self.selected_placed_images.clear();
+        self.pending_snip = None;
+        self.set_toast("Pasted objects onto page");
+        true
+    }
+
+    /// Batch-recolors all currently selected strokes & shapes in 1 undoable step.
+    pub fn batch_recolor_selected(&mut self, doc: &mut Document, color: [u8; 4]) -> bool {
+        if self.selected_strokes.is_empty() && self.selected_shapes.is_empty() {
+            return false;
+        }
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        let old_strokes: Vec<Stroke> = pg
+            .strokes
+            .iter()
+            .filter(|s| self.selected_strokes.contains(&s.id))
+            .cloned()
+            .collect();
+        let old_shapes: Vec<Shape> = pg
+            .shapes
+            .iter()
+            .filter(|sh| self.selected_shapes.contains(&sh.id))
+            .cloned()
+            .collect();
+        if old_strokes.is_empty() && old_shapes.is_empty() {
+            return false;
+        }
+        let mut new_strokes = old_strokes.clone();
+        for s in &mut new_strokes {
+            let alpha = if s.tool == StrokeTool::Highlighter {
+                s.color[3].min(130).max(90)
+            } else {
+                255
+            };
+            s.color = [color[0], color[1], color[2], alpha];
+        }
+        let mut new_shapes = old_shapes.clone();
+        for sh in &mut new_shapes {
+            sh.set_color([color[0], color[1], color[2], 255]);
+        }
+        let mut actions = Vec::new();
+        if !old_strokes.is_empty() {
+            actions.push(UndoAction::ReplaceStrokes {
+                page_index: self.page_index,
+                old_strokes,
+                new_strokes,
+            });
+        }
+        if !old_shapes.is_empty() {
+            actions.push(UndoAction::ReplaceShapes {
+                page_index: self.page_index,
+                old_shapes,
+                new_shapes,
+            });
+        }
+        doc.execute(if actions.len() == 1 {
+            actions.pop().unwrap()
+        } else {
+            UndoAction::Batch(actions)
+        });
+        true
+    }
+
+    /// Batch-updates stroke width on all currently selected strokes & shapes in 1 undoable step.
+    pub fn batch_rewidth_selected(&mut self, doc: &mut Document, width: f32) -> bool {
+        if self.selected_strokes.is_empty() && self.selected_shapes.is_empty() {
+            return false;
+        }
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        let old_strokes: Vec<Stroke> = pg
+            .strokes
+            .iter()
+            .filter(|s| self.selected_strokes.contains(&s.id))
+            .cloned()
+            .collect();
+        let old_shapes: Vec<Shape> = pg
+            .shapes
+            .iter()
+            .filter(|sh| self.selected_shapes.contains(&sh.id))
+            .cloned()
+            .collect();
+        if old_strokes.is_empty() && old_shapes.is_empty() {
+            return false;
+        }
+        let w = width.clamp(0.4, 48.0);
+        let mut new_strokes = old_strokes.clone();
+        for s in &mut new_strokes {
+            s.base_width = w;
+        }
+        let mut new_shapes = old_shapes.clone();
+        for sh in &mut new_shapes {
+            sh.stroke_width = w;
+        }
+        let mut actions = Vec::new();
+        if !old_strokes.is_empty() {
+            actions.push(UndoAction::ReplaceStrokes {
+                page_index: self.page_index,
+                old_strokes,
+                new_strokes,
+            });
+        }
+        if !old_shapes.is_empty() {
+            actions.push(UndoAction::ReplaceShapes {
+                page_index: self.page_index,
+                old_shapes,
+                new_shapes,
+            });
+        }
+        doc.execute(if actions.len() == 1 {
+            actions.pop().unwrap()
+        } else {
+            UndoAction::Batch(actions)
+        });
+        true
+    }
+
+    /// Batch-updates `StrokeStyle` on all currently selected strokes & shapes in 1 undoable step.
+    pub fn batch_restyle_selected(&mut self, doc: &mut Document, style: StrokeStyle) -> bool {
+        if self.selected_strokes.is_empty() && self.selected_shapes.is_empty() {
+            return false;
+        }
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        let old_strokes: Vec<Stroke> = pg
+            .strokes
+            .iter()
+            .filter(|s| self.selected_strokes.contains(&s.id))
+            .cloned()
+            .collect();
+        let old_shapes: Vec<Shape> = pg
+            .shapes
+            .iter()
+            .filter(|sh| self.selected_shapes.contains(&sh.id))
+            .cloned()
+            .collect();
+        if old_strokes.is_empty() && old_shapes.is_empty() {
+            return false;
+        }
+        let mut new_strokes = old_strokes.clone();
+        for s in &mut new_strokes {
+            s.style = style;
+        }
+        let mut new_shapes = old_shapes.clone();
+        for sh in &mut new_shapes {
+            sh.stroke_style = style.for_shape();
+        }
+        let mut actions = Vec::new();
+        if !old_strokes.is_empty() {
+            actions.push(UndoAction::ReplaceStrokes {
+                page_index: self.page_index,
+                old_strokes,
+                new_strokes,
+            });
+        }
+        if !old_shapes.is_empty() {
+            actions.push(UndoAction::ReplaceShapes {
+                page_index: self.page_index,
+                old_shapes,
+                new_shapes,
+            });
+        }
+        doc.execute(if actions.len() == 1 {
+            actions.pop().unwrap()
+        } else {
+            UndoAction::Batch(actions)
+        });
+        true
+    }
+
+    /// Batch-toggles translucent fill on all currently selected fillable shapes in 1 undoable step.
+    pub fn batch_toggle_shape_fill_selected(&mut self, doc: &mut Document, filled: bool) -> bool {
+        if self.selected_shapes.is_empty() {
+            return false;
+        }
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        let old_shapes: Vec<Shape> = pg
+            .shapes
+            .iter()
+            .filter(|sh| self.selected_shapes.contains(&sh.id))
+            .cloned()
+            .collect();
+        if old_shapes.is_empty() {
+            return false;
+        }
+        let mut new_shapes = old_shapes.clone();
+        for sh in &mut new_shapes {
+            sh.set_fill_enabled(filled);
+        }
+        doc.execute(UndoAction::ReplaceShapes {
+            page_index: self.page_index,
+            old_shapes,
+            new_shapes,
+        });
+        true
+    }
+
+    /// Activates (or switches) the interactive Geometry Tool overlay centered on the current page.
+    pub fn activate_geometry_tool(&mut self, doc: &Document, kind: GeometryToolKind) {
+        let center = if let Some(prev) = self.geometry_tool {
+            if prev.page_index == self.page_index {
+                prev.center
+            } else {
+                doc.pages
+                    .get(self.page_index)
+                    .map(|p| p.total_rect().center())
+                    .unwrap_or(Point::new(300.0, 400.0))
+            }
+        } else {
+            doc.pages
+                .get(self.page_index)
+                .map(|p| p.total_rect().center())
+                .unwrap_or(Point::new(300.0, 400.0))
+        };
+        self.geometry_tool = Some(GeometryToolState::new(kind, self.page_index, center));
+        self.set_toast(format!(
+            "{} active — drag to position, rotate handle or [/] to angle, draw with Pen/Highlighter to snap",
+            kind.label()
+        ));
+    }
+
+    /// Hides any active Geometry Tool overlay.
+    pub fn hide_geometry_tool(&mut self) {
+        self.geometry_tool = None;
+        self.dragging_geometry = None;
+        self.geometry_snap_lock = None;
+        self.geometry_snap_readout = None;
+    }
+
+    /// Rotates the active Geometry Tool overlay by `delta_deg` degrees (snapping to 15° when `snap_15`).
+    pub fn rotate_geometry_tool(&mut self, delta_deg: f32, snap_15: bool) -> bool {
+        let Some(gt) = self.geometry_tool.as_mut() else {
+            return false;
+        };
+        gt.angle_deg = GeometryToolState::snap_angle(gt.angle_deg + delta_deg, snap_15);
+        let msg = format!("{} {:.1}°", gt.kind.label(), gt.angle_deg);
+        self.set_toast(msg);
+        true
+    }
+
+    /// Starts a new ephemeral Laser Pointer trail on the current page (never mutates `Document`).
+    pub fn start_laser_stroke(&mut self, page_pos: Point) {
+        self.laser_drawing = true;
+        self.laser_fade_alpha = 1.0;
+        self.laser_last_activity = Some(Instant::now());
+        self.laser_trails.push(LaserTrail {
+            page_index: self.page_index,
+            points: vec![page_pos],
+        });
+    }
+
+    /// Appends a point to the active ephemeral Laser Pointer trail.
+    pub fn append_laser_point(&mut self, page_pos: Point) {
+        self.laser_fade_alpha = 1.0;
+        self.laser_last_activity = Some(Instant::now());
+        if let Some(trail) = self.laser_trails.last_mut() {
+            if trail.points.last().map_or(true, |l| l.dist(page_pos) >= 1.2) {
+                trail.points.push(page_pos);
+            }
+        }
+    }
+
+    /// Finishes the active Laser Pointer stroke and records the idle start timestamp for the 2-second fade.
+    pub fn finish_laser_stroke(&mut self) {
+        self.laser_drawing = false;
+        self.laser_last_activity = Some(Instant::now());
+    }
+
+    /// Evaluates the 2-second idle hold + 500 ms smooth fade for active Laser Pointer trails.
+    /// Returns `(still_animating, changed)`:
+    /// - While drawing or < 2.0 s idle: `(false, false)` (caller waits on one-shot 2s timer).
+    /// - Between 2.0 s and 2.5 s idle: smoothly updates `laser_fade_alpha` and returns `(true, true)`.
+    /// - At >= 2.5 s idle: clears `laser_trails`, resets `laser_fade_alpha = 0.0`, returns `(false, true)`.
+    pub fn tick_laser_fade(&mut self, now: Instant) -> (bool, bool) {
+        if self.laser_trails.is_empty() || self.laser_drawing {
+            return (false, false);
+        }
+        let Some(last) = self.laser_last_activity else {
+            self.laser_trails.clear();
+            self.laser_fade_alpha = 0.0;
+            return (false, true);
+        };
+        let elapsed = now.saturating_duration_since(last).as_secs_f32();
+        if elapsed < 2.0 {
+            let changed = (self.laser_fade_alpha - 1.0).abs() > 1e-3;
+            self.laser_fade_alpha = 1.0;
+            return (false, changed);
+        }
+        let fade_t = ((elapsed - 2.0) / 0.5).clamp(0.0, 1.0);
+        if fade_t >= 1.0 {
+            self.laser_trails.clear();
+            self.laser_fade_alpha = 0.0;
+            self.laser_last_activity = None;
+            return (false, true);
+        }
+        self.laser_fade_alpha = 1.0 - fade_t;
+        (true, true)
+    }
+
+    pub fn clear_laser_trails(&mut self) {
+        self.laser_trails.clear();
+        self.laser_drawing = false;
+        self.laser_fade_alpha = 1.0;
+        self.laser_last_activity = None;
     }
 
     pub fn handle_pointer_motion(
@@ -7607,6 +8793,7 @@ impl AppController {
             // an interactive modal/overlay/stamp preview is active.
             if self.active_stamp.is_some()
                 || self.settings_open
+                || self.pressure_curve_open
                 || self.help_open
                 || self.copen_open
                 || self.color_picker_open
@@ -7664,18 +8851,59 @@ impl AppController {
             return AppCommand::None;
         }
 
-        if let Some(stroke) = &mut self.active_stroke {
+        if self.laser_drawing {
+            self.append_laser_point(page_pos);
+            return AppCommand::Redraw;
+        }
+
+        if let Some(gdrag) = self.dragging_geometry {
+            if let Some(gt) = &mut self.geometry_tool {
+                match gdrag {
+                    GeometryDragKind::Move {
+                        start_center,
+                        start_page,
+                    } => {
+                        gt.center = Point::new(
+                            start_center.x + (page_pos.x - start_page.x),
+                            start_center.y + (page_pos.y - start_page.y),
+                        );
+                    }
+                    GeometryDragKind::Rotate {
+                        start_angle_deg,
+                        start_ptr_angle,
+                    } => {
+                        let ptr_ang = (page_pos.y - gt.center.y)
+                            .atan2(page_pos.x - gt.center.x)
+                            .to_degrees();
+                        let raw = start_angle_deg + (ptr_ang - start_ptr_angle);
+                        gt.angle_deg = GeometryToolState::snap_angle(raw, mods.shift);
+                    }
+                }
+            }
+            return AppCommand::Redraw;
+        }
+
+        if self.active_transform.is_some() {
+            self.update_selection_transform(doc, page_pos, mods.shift);
+            return AppCommand::Redraw;
+        }
+
+        if self.active_stroke.is_some() {
             if mods.ctrl {
                 self.shape_snap_active = true;
             }
-            if stroke
-                .points
-                .last()
-                .map_or(true, |l| l.pos().dist(page_pos) >= 0.8)
-            {
-                stroke
-                    .points
-                    .push(StrokePoint::new(page_pos.x, page_pos.y, 0.55, 0.0, 0.0));
+            let pos = self.filter_stroke_motion_point(page_pos, config.pen_stabilizer);
+            if let Some(stroke) = &mut self.active_stroke {
+                if stroke.points.last().map_or(true, |l| l.pos().dist(pos) >= 0.8) {
+                    let eff_p = if stroke.tool == StrokeTool::Highlighter {
+                        1.0
+                    } else {
+                        0.55
+                    };
+                    stroke
+                        .points
+                        .push(StrokePoint::new(pos.x, pos.y, eff_p, 0.0, 0.0));
+                }
             }
             return AppCommand::Redraw;
         }
@@ -7703,7 +8931,7 @@ impl AppController {
         if let Some(start) = self.draft_shape_start {
             if let PenToolKind::Shape(stool) = self.pen_tool {
                 let id = format!("sh_draft");
-                self.draft_shape = Some(Shape::snap_from_drag(
+                self.draft_shape = Some(Shape::snap_from_drag_styled(
                     id,
                     self.page_index,
                     stool,
@@ -7712,6 +8940,8 @@ impl AppController {
                     mods.shift,
                     self.active_pen_color(config),
                     self.active_pen_width(config),
+                    self.active_stroke_style,
+                    self.shape_filled,
                 ));
                 return AppCommand::Redraw;
             }
@@ -7740,8 +8970,20 @@ impl AppController {
                         f.user_modified = true;
                     }
                 }
+                for im in &mut pg.placed_images {
+                    if self.selected_placed_images.contains(&im.id) {
+                        im.rect = im.rect.translate(dx, dy);
+                    }
+                }
             }
             doc.bump_revision();
+            return AppCommand::Redraw;
+        }
+
+        if !self.lasso_points.is_empty() {
+            if self.lasso_points.last().map_or(true, |l| l.dist(page_pos) >= 2.0) {
+                self.lasso_points.push(page_pos);
+            }
             return AppCommand::Redraw;
         }
 
@@ -7831,18 +9073,51 @@ impl AppController {
             return AppCommand::Redraw;
         }
 
+        if self.laser_drawing {
+            self.finish_laser_stroke();
+            return AppCommand::Redraw;
+        }
+
+        if self.dragging_geometry.take().is_some() {
+            return AppCommand::Redraw;
+        }
+
+        if self.active_transform.is_some() {
+            self.commit_selection_transform(doc);
+            return AppCommand::Redraw;
+        }
+
         if self.drag_move_anchor.take().is_some() {
             let total = self.drag_move_total;
             self.drag_move_total = Point::new(0.0, 0.0);
             if total.x.abs() > 0.1 || total.y.abs() > 0.1 {
-                doc.undo_stack.push(UndoAction::MoveObjects {
-                    page_index: self.page_index,
-                    stroke_ids: self.selected_strokes.clone(),
-                    shape_ids: self.selected_shapes.clone(),
-                    field_ids: self.selected_fields.clone(),
-                    dx: total.x,
-                    dy: total.y,
-                });
+                let mut actions = Vec::new();
+                if !self.selected_strokes.is_empty()
+                    || !self.selected_shapes.is_empty()
+                    || !self.selected_fields.is_empty()
+                {
+                    actions.push(UndoAction::MoveObjects {
+                        page_index: self.page_index,
+                        stroke_ids: self.selected_strokes.clone(),
+                        shape_ids: self.selected_shapes.clone(),
+                        field_ids: self.selected_fields.clone(),
+                        dx: total.x,
+                        dy: total.y,
+                    });
+                }
+                if !self.selected_placed_images.is_empty() {
+                    actions.push(UndoAction::MovePlacedImages {
+                        page_index: self.page_index,
+                        image_ids: self.selected_placed_images.clone(),
+                        dx: total.x,
+                        dy: total.y,
+                    });
+                }
+                if actions.len() == 1 {
+                    doc.undo_stack.push(actions.pop().unwrap());
+                } else if !actions.is_empty() {
+                    doc.undo_stack.push(UndoAction::Batch(actions));
+                }
                 doc.dirty = true;
             }
             return AppCommand::Redraw;
@@ -7852,6 +9127,12 @@ impl AppController {
     }
 
     fn finish_pen_gesture(&mut self, doc: &mut Document) -> AppCommand {
+        self.stabilizer_pos = None;
+        self.geometry_snap_lock = None;
+        self.geometry_snap_readout = None;
+        self.hold_snap_anchor = None;
+        self.hold_snap_triggered = false;
+
         if self.eraser_session_active {
             self.eraser_session_active = false;
             doc.commit_erase_session();
@@ -7860,10 +9141,23 @@ impl AppController {
         let do_shape_snap = self.shape_snap_active;
         self.shape_snap_active = false;
         if let Some(stroke) = self.active_stroke.take() {
+            // Stylus/Pen Gesture #3: Scratch-out scribble to erase overlapped strokes & shapes!
+            if self.stylus_gestures
+                && !do_shape_snap
+                && stroke.tool == StrokeTool::Pen
+                && is_scratch_out_gesture(&stroke)
+                && doc.erase_overlapping_scratch_out(stroke.page_index, &stroke)
+            {
+                self.set_toast("Scratch-out erased (Ctrl+Z to undo)");
+                return AppCommand::Redraw;
+            }
             if do_shape_snap && stroke.tool == StrokeTool::Pen {
                 let sh_id = format!("sh_{}", doc.alloc_id());
                 match recognize_or_smooth(&stroke, sh_id) {
-                    RecognizedDrawing::Shape { shape, name } => {
+                    RecognizedDrawing::Shape { mut shape, name } => {
+                        if self.shape_filled {
+                            shape.set_fill_enabled(true);
+                        }
                         doc.execute(UndoAction::AddShape {
                             page_index: stroke.page_index,
                             shape,
@@ -7943,6 +9237,41 @@ impl AppController {
         self.snip_start = None;
         let _ = self.snip_draft_rect.take();
 
+        // Freeform Lasso selection release!
+        if !self.lasso_points.is_empty() {
+            let poly = std::mem::take(&mut self.lasso_points);
+            if poly.len() >= 3 {
+                if let Some(sel_bb) = polygon_bbox(&poly) {
+                    if sel_bb.w > 2.0 || sel_bb.h > 2.0 {
+                        let (s_ids, sh_ids, f_ids, im_ids) =
+                            doc.select_objects_in_lasso(self.page_index, &poly);
+                        self.selected_strokes = s_ids;
+                        self.selected_shapes = sh_ids;
+                        self.selected_fields = f_ids;
+                        self.selected_placed_images = im_ids;
+                        if !self.selected_strokes.is_empty() || !self.selected_shapes.is_empty() {
+                            self.text_selection = None;
+                        }
+                        if sel_bb.w >= 8.0 && sel_bb.h >= 8.0 {
+                            self.pending_snip = Some((self.page_index, sel_bb));
+                            return AppCommand::CaptureSnip {
+                                page_index: self.page_index,
+                                rect: sel_bb,
+                            };
+                        }
+                        if !self.selected_strokes.is_empty() || !self.selected_shapes.is_empty() {
+                            self.set_toast(format!(
+                                "Lasso selected {} stroke(s), {} shape(s)",
+                                self.selected_strokes.len(),
+                                self.selected_shapes.len()
+                            ));
+                        }
+                    }
+                }
+            }
+            return AppCommand::Redraw;
+        }
+
         self.selection_start = None;
         if let Some(sel) = self.selection_rect.take() {
             if sel.w > 2.0 || sel.h > 2.0 {
@@ -7955,6 +9284,12 @@ impl AppController {
                         .into_iter()
                         .filter(|f| f.rect.containment_in(&sel) >= 0.90)
                         .map(|f| f.id.clone())
+                        .collect();
+                    self.selected_placed_images = pg
+                        .placed_images
+                        .iter()
+                        .filter(|im| im.rect.containment_in(&sel) >= 0.90)
+                        .map(|im| im.id.clone())
                         .collect();
                 }
                 // If user selected ink/shapes, prefer ink quick actions ([To Text | To Math | +Stamp])

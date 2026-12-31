@@ -943,6 +943,7 @@ fn tool_propose_shapes(doc: &mut Document, args: &Value) -> Result<Value, String
             kind,
             stroke_color,
             stroke_width,
+            stroke_style: crate::model::StrokeStyle::Solid,
             proposed: true,
             rationale,
         });
