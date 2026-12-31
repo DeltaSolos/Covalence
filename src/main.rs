@@ -10,7 +10,8 @@ use covalence::mcp::{
 };
 use covalence::model::{McpPolicy, PageKind};
 use covalence::storage::{
-    export_shareable_pdf_full, parse_export_page_range, save_sidecar, ExportOptions,
+    create_blank_notebook_pdf, default_notebook_path, export_shareable_pdf_full,
+    parse_export_page_range, save_sidecar, ExportOptions, NotebookPageSize,
 };
 use covalence::wayland::{open_document, run_gui_with_session};
 
@@ -19,8 +20,9 @@ fn print_usage() {
         "covalence {} — minimal-dependency native Wayland PDF editor\n\
          \n\
          USAGE:\n\
-           covalence [--new-window] [--restore] <doc1.pdf> [doc2.pdf ...]\n\
-                                                          Open PDF(s) as tabs (routes to live instance by default)\n\
+           covalence [--new-window] [--restore] [doc1.pdf doc2.pdf ...]\n\
+                                                          Open PDF(s) as tabs, or launch Welcome Screen when no files given\n\
+           covalence --new-note [path.pdf]                Create & open a standalone blank notebook\n\
            covalence --mcp [document.pdf] [--allow-mcp]   Run local-only MCP server on stdio\n\
            covalence --scan <document.pdf>                Run hybrid OCR/CV scan & cache sidecar\n\
            covalence --export <document.pdf> [--pages 1-5,8] [--clean] [-o out.pdf] [--force]\n\
@@ -35,15 +37,12 @@ fn main() -> ExitCode {
     let config = AppConfig::load_default();
 
     if args.is_empty() {
-        if config.restore_session && SessionState::load_default().is_some() {
-            if let Err(e) = run_gui_with_session(&[], config, true) {
-                eprintln!("covalence error: {e}");
-                return ExitCode::FAILURE;
-            }
-            return ExitCode::SUCCESS;
+        let restore = config.restore_session && SessionState::load_default().is_some();
+        if let Err(e) = run_gui_with_session(&[], config, restore) {
+            eprintln!("covalence error: {e}");
+            return ExitCode::FAILURE;
         }
-        print_usage();
-        return ExitCode::from(2);
+        return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
@@ -52,6 +51,34 @@ fn main() -> ExitCode {
 
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("covalence {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    // Standalone notebook creation (`covalence --new-note [path.pdf]`)
+    if args[0] == "--new-note" {
+        let dest = if let Some(p) = args.get(1) {
+            PathBuf::from(p)
+        } else {
+            let dir = dirs::document_dir()
+                .filter(|d| d.is_dir())
+                .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            default_notebook_path(&dir, None)
+        };
+        let (w, h) = NotebookPageSize::A4.dimensions_pt();
+        let created = match create_blank_notebook_pdf(&dest, w, h, config.default_margin_guide) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("failed to create notebook: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if try_forward_open_tabs(&default_socket_path(), &[created.clone()]) {
+            return ExitCode::SUCCESS;
+        }
+        if let Err(e) = run_gui_with_session(&[created], config, false) {
+            eprintln!("covalence error: {e}");
+            return ExitCode::FAILURE;
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -252,10 +279,6 @@ fn main() -> ExitCode {
     if !new_window && !pdf_paths.is_empty() && try_forward_open_tabs(&default_socket_path(), &pdf_paths)
     {
         return ExitCode::SUCCESS;
-    }
-    if pdf_paths.is_empty() && !force_restore && !config.restore_session {
-        print_usage();
-        return ExitCode::from(2);
     }
     if let Err(e) = run_gui_with_session(&pdf_paths, config, force_restore) {
         eprintln!("covalence error: {e}");

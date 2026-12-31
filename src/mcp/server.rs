@@ -377,6 +377,9 @@ fn dispatch_headless(
             d.language = sc.language;
             d.proposals = sc.proposals;
             d.bookmarks = sc.bookmarks;
+            d.layers = sc.layers;
+            d.active_layer_id = sc.active_layer_id;
+            d.ensure_default_layer();
             d.sync_id_counter();
             d
         } else {

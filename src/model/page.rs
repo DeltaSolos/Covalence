@@ -3,26 +3,47 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::model::field::{cmp_reading_order, FieldId, FieldSource, FillableField};
-use crate::model::geometry::{MarginExpansion, Rect};
+use crate::model::geometry::{MarginExpansion, PageCrop, Rect};
 use crate::model::shape::Shape;
 use crate::model::stroke::Stroke;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PageGuide {
     Blank,
     DotGrid,
     Ruled,
     Graph,
+    Cornell,
+    HexGrid,
+    Isometric,
+    Millimeter,
 }
 
 impl PageGuide {
+    pub const ALL: [Self; 8] = [
+        Self::Blank,
+        Self::DotGrid,
+        Self::Ruled,
+        Self::Graph,
+        Self::Cornell,
+        Self::HexGrid,
+        Self::Isometric,
+        Self::Millimeter,
+    ];
+
+    pub const CLASSIC: [Self; 4] = [Self::Blank, Self::DotGrid, Self::Ruled, Self::Graph];
+
     pub fn to_u8(self) -> u8 {
         match self {
             Self::Blank => 0,
             Self::DotGrid => 1,
             Self::Ruled => 2,
             Self::Graph => 3,
+            Self::Cornell => 4,
+            Self::HexGrid => 5,
+            Self::Isometric => 6,
+            Self::Millimeter => 7,
         }
     }
 
@@ -31,7 +52,63 @@ impl PageGuide {
             1 => Self::DotGrid,
             2 => Self::Ruled,
             3 => Self::Graph,
+            4 => Self::Cornell,
+            5 => Self::HexGrid,
+            6 => Self::Isometric,
+            7 => Self::Millimeter,
             _ => Self::Blank,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blank => "Blank",
+            Self::DotGrid => "Dot Grid",
+            Self::Ruled => "Ruled",
+            Self::Graph => "Graph",
+            Self::Cornell => "Cornell",
+            Self::HexGrid => "Hex Grid",
+            Self::Isometric => "Isometric",
+            Self::Millimeter => "Millimeter",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Blank => "Blank",
+            Self::DotGrid => "Dots",
+            Self::Ruled => "Ruled",
+            Self::Graph => "Graph",
+            Self::Cornell => "Cornell",
+            Self::HexGrid => "Hex",
+            Self::Isometric => "Iso",
+            Self::Millimeter => "mm",
+        }
+    }
+
+    pub fn next_cycle(self) -> Self {
+        match self {
+            Self::Blank => Self::DotGrid,
+            Self::DotGrid => Self::Ruled,
+            Self::Ruled => Self::Graph,
+            Self::Graph => Self::Cornell,
+            Self::Cornell => Self::HexGrid,
+            Self::HexGrid => Self::Isometric,
+            Self::Isometric => Self::Millimeter,
+            Self::Millimeter => Self::Blank,
+        }
+    }
+
+    pub fn prev_cycle(self) -> Self {
+        match self {
+            Self::Blank => Self::Millimeter,
+            Self::DotGrid => Self::Blank,
+            Self::Ruled => Self::DotGrid,
+            Self::Graph => Self::Ruled,
+            Self::Cornell => Self::Graph,
+            Self::HexGrid => Self::Cornell,
+            Self::Isometric => Self::HexGrid,
+            Self::Millimeter => Self::Isometric,
         }
     }
 
@@ -41,6 +118,10 @@ impl PageGuide {
             "dot" | "dots" | "dotgrid" | "dot-grid" | "dot_grid" => Some(Self::DotGrid),
             "ruled" | "lined" | "lines" => Some(Self::Ruled),
             "graph" | "grid" => Some(Self::Graph),
+            "cornell" => Some(Self::Cornell),
+            "hex" | "hexgrid" | "hex-grid" | "hex_grid" | "organic" => Some(Self::HexGrid),
+            "iso" | "isometric" => Some(Self::Isometric),
+            "mm" | "millimeter" | "millimetre" | "engineering" => Some(Self::Millimeter),
             _ => None,
         }
     }
@@ -91,6 +172,8 @@ pub struct PlacedImage {
     pub width_px: u32,
     pub height_px: u32,
     pub png_bytes: Vec<u8>,
+    #[serde(default)]
+    pub layer_id: u32,
 }
 
 /// Destination of an interactive PDF `/Link` annotation.
@@ -117,7 +200,10 @@ pub struct PageState {
     pub base_width: f32,
     pub base_height: f32,
     pub margins: MarginExpansion,
-    /// Guide pattern rendered in expanded margins around this page (Blank / DotGrid / Ruled / Graph).
+    /// Non-destructive manual PDF page crop (inward edge drag) in PDF points.
+    #[serde(default)]
+    pub crop: PageCrop,
+    /// Guide pattern rendered in expanded margins around this page.
     #[serde(default = "default_page_guide")]
     pub margin_guide: PageGuide,
     /// Per-page clockwise rotation in degrees (`0`, `90`, `180`, `270`).
@@ -155,6 +241,7 @@ impl PageState {
             base_width: width,
             base_height: height,
             margins: MarginExpansion::ZERO,
+            crop: PageCrop::ZERO,
             margin_guide: PageGuide::Blank,
             rotation_deg: 0,
             is_dynamic_note: false,
@@ -177,6 +264,7 @@ impl PageState {
             base_width: width,
             base_height: height,
             margins: MarginExpansion::ZERO,
+            crop: PageCrop::ZERO,
             margin_guide: guide,
             rotation_deg: 0,
             is_dynamic_note: false,
@@ -208,10 +296,11 @@ impl PageState {
     pub fn dynamic_note_field_rect(&self) -> Rect {
         let pad_x = 28.0_f32;
         let pad_y = 14.0_f32;
-        let left = -self.margins.left + pad_x;
-        let top = -self.margins.top + pad_y;
-        let right = (self.effective_base_width() + self.margins.right - pad_x).max(left + 60.0);
-        let bottom = (self.effective_base_height() + self.margins.bottom - pad_y).max(top + 24.0);
+        let total = self.total_rect();
+        let left = total.x + pad_x;
+        let top = total.y + pad_y;
+        let right = (total.right() - pad_x).max(left + 60.0);
+        let bottom = (total.bottom() - pad_y).max(top + 24.0);
         Rect::from_ltrb(left, top, right, bottom)
     }
 
@@ -296,17 +385,62 @@ impl PageState {
         }
     }
 
+    /// Visible PDF rectangle after applying non-destructive `PageCrop` (in page coordinates).
+    #[inline]
+    pub fn visible_pdf_rect(&self) -> Rect {
+        let ew = self.effective_base_width();
+        let eh = self.effective_base_height();
+        let x0 = self.crop.left.clamp(0.0, ew);
+        let y0 = self.crop.top.clamp(0.0, eh);
+        let x1 = (ew - self.crop.right).clamp(x0 + 1.0, ew.max(x0 + 1.0));
+        let y1 = (eh - self.crop.bottom).clamp(y0 + 1.0, eh.max(y0 + 1.0));
+        Rect::from_ltrb(x0, y0, x1, y1)
+    }
+
+    #[inline]
+    pub fn visible_pdf_width(&self) -> f32 {
+        self.visible_pdf_rect().w
+    }
+
+    #[inline]
+    pub fn visible_pdf_height(&self) -> f32 {
+        self.visible_pdf_rect().h
+    }
+
+    /// Normalized `[u0, v0, u1, v1]` crop rectangle in `[0.0..=1.0]` relative to effective base dimensions,
+    /// or `None` when the page is uncropped.
+    #[inline]
+    pub fn crop_uv(&self) -> Option<[f32; 4]> {
+        if self.crop.is_zero() {
+            return None;
+        }
+        let ew = self.effective_base_width().max(1.0);
+        let eh = self.effective_base_height().max(1.0);
+        let vr = self.visible_pdf_rect();
+        Some([
+            (vr.x / ew).clamp(0.0, 1.0),
+            (vr.y / eh).clamp(0.0, 1.0),
+            (vr.right() / ew).clamp(0.0, 1.0),
+            (vr.bottom() / eh).clamp(0.0, 1.0),
+        ])
+    }
+
     pub fn total_width(&self) -> f32 {
-        self.margins.total_width(self.effective_base_width())
+        self.visible_pdf_width() + self.margins.left + self.margins.right
     }
 
     pub fn total_height(&self) -> f32 {
-        self.margins.total_height(self.effective_base_height())
+        self.visible_pdf_height() + self.margins.top + self.margins.bottom
     }
 
     pub fn total_rect(&self) -> Rect {
-        self.margins
-            .total_rect(self.effective_base_width(), self.effective_base_height())
+        let vr = self.visible_pdf_rect();
+        Rect::new(
+            vr.x - self.margins.left,
+            vr.y - self.margins.top,
+            vr.w + self.margins.left + self.margins.right,
+            vr.h + self.margins.top + self.margins.bottom,
+        )
     }
 
     /// Active (non-deleted) fields sorted in reading order.
@@ -459,23 +593,24 @@ impl PageState {
     /// Auto-expand white page margins if `rect` extends past the current visual canvas bounds.
     /// Returns `Some(new_margins)` if expansion occurred.
     pub fn expand_to_fit(&mut self, rect: Rect, padding: f32) -> Option<MarginExpansion> {
+        let vr = self.visible_pdf_rect();
         let mut m = self.margins;
         let mut changed = false;
 
-        if rect.x < -m.left {
-            m.left = (-rect.x + padding).max(0.0);
+        if rect.x < vr.x - m.left {
+            m.left = (vr.x - rect.x + padding).max(0.0);
             changed = true;
         }
-        if rect.y < -m.top {
-            m.top = (-rect.y + padding).max(0.0);
+        if rect.y < vr.y - m.top {
+            m.top = (vr.y - rect.y + padding).max(0.0);
             changed = true;
         }
-        if rect.right() > self.base_width + m.right {
-            m.right = (rect.right() - self.base_width + padding).max(0.0);
+        if rect.right() > vr.right() + m.right {
+            m.right = (rect.right() - vr.right() + padding).max(0.0);
             changed = true;
         }
-        if rect.bottom() > self.base_height + m.bottom {
-            m.bottom = (rect.bottom() - self.base_height + padding).max(0.0);
+        if rect.bottom() > vr.bottom() + m.bottom {
+            m.bottom = (rect.bottom() - vr.bottom() + padding).max(0.0);
             changed = true;
         }
         if changed {

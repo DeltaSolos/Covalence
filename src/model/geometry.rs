@@ -196,6 +196,74 @@ impl MarginExpansion {
     }
 }
 
+/// Independent 4-side non-destructive PDF page crop in PDF points (non-negative).
+/// Visible PDF slice is `[left .. eff_base_w - right]` × `[top .. eff_base_h - bottom]`,
+/// always preserving at least `MIN_VISIBLE_PT` (`72.0 pt`) in width & height when possible.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct PageCrop {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl PageCrop {
+    pub const ZERO: Self = Self {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
+
+    pub const MIN_VISIBLE_PT: f32 = 72.0;
+
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.top <= 0.0 && self.right <= 0.0 && self.bottom <= 0.0 && self.left <= 0.0
+    }
+
+    /// Clamps crop amounts non-negatively so the remaining visible PDF slice has at least
+    /// `MIN_VISIBLE_PT` (`72.0 pt`, or `base_w`/`base_h` if smaller than `72.0`) in both axes.
+    pub fn clamp_for_base(&mut self, base_w: f32, base_h: f32) {
+        self.top = self.top.max(0.0);
+        self.right = self.right.max(0.0);
+        self.bottom = self.bottom.max(0.0);
+        self.left = self.left.max(0.0);
+        let min_w = Self::MIN_VISIBLE_PT.min(base_w.max(1.0));
+        let min_h = Self::MIN_VISIBLE_PT.min(base_h.max(1.0));
+        let max_x_crop = (base_w - min_w).max(0.0);
+        let max_y_crop = (base_h - min_h).max(0.0);
+        if self.left + self.right > max_x_crop {
+            let excess = (self.left + self.right) - max_x_crop;
+            if self.right >= self.left {
+                self.right = (self.right - excess).max(0.0);
+                if self.left + self.right > max_x_crop {
+                    self.left = (max_x_crop - self.right).max(0.0);
+                }
+            } else {
+                self.left = (self.left - excess).max(0.0);
+                if self.left + self.right > max_x_crop {
+                    self.right = (max_x_crop - self.left).max(0.0);
+                }
+            }
+        }
+        if self.top + self.bottom > max_y_crop {
+            let excess = (self.top + self.bottom) - max_y_crop;
+            if self.bottom >= self.top {
+                self.bottom = (self.bottom - excess).max(0.0);
+                if self.top + self.bottom > max_y_crop {
+                    self.top = (max_y_crop - self.bottom).max(0.0);
+                }
+            } else {
+                self.top = (self.top - excess).max(0.0);
+                if self.top + self.bottom > max_y_crop {
+                    self.bottom = (max_y_crop - self.top).max(0.0);
+                }
+            }
+        }
+    }
+}
+
 /// Ray-casting point-in-polygon test in page coordinates.
 #[inline]
 pub fn point_in_polygon(p: Point, poly: &[Point]) -> bool {

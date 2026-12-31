@@ -188,7 +188,7 @@ pub fn tool_definitions_json() -> Value {
                     },
                     "guide": {
                         "type": "string",
-                        "enum": ["blank", "dot_grid", "ruled", "graph"],
+                        "enum": ["blank", "dot_grid", "ruled", "graph", "cornell", "hex_grid", "isometric", "millimeter"],
                         "description": "Optional canvas guide pattern (default: blank)."
                     }
                 },
@@ -946,6 +946,7 @@ fn tool_propose_shapes(doc: &mut Document, args: &Value) -> Result<Value, String
             stroke_style: crate::model::StrokeStyle::Solid,
             proposed: true,
             rationale,
+            layer_id: 0,
         });
     }
 
@@ -1006,7 +1007,7 @@ fn tool_insert_blank_page(doc: &mut Document, args: &Value) -> Result<Value, Str
                 .as_str()
                 .ok_or_else(|| "guide must be a string".to_string())?;
             PageGuide::from_str_opt(s).ok_or_else(|| {
-                format!("unknown guide '{s}' (valid: blank, dot_grid, ruled, graph)")
+                format!("unknown guide '{s}' (valid: blank, dot_grid, ruled, graph, cornell, hex_grid, isometric, millimeter)")
             })?
         }
     };
@@ -1844,6 +1845,10 @@ fn guide_name(guide: PageGuide) -> &'static str {
         PageGuide::DotGrid => "dot_grid",
         PageGuide::Ruled => "ruled",
         PageGuide::Graph => "graph",
+        PageGuide::Cornell => "cornell",
+        PageGuide::HexGrid => "hex_grid",
+        PageGuide::Isometric => "isometric",
+        PageGuide::Millimeter => "millimeter",
     }
 }
 
@@ -2351,12 +2356,21 @@ mod tests {
             &json!({ "after_page": 99 }),
         )
         .is_err());
-        assert!(execute_tool_on_doc(
+        let r_hex = execute_tool_on_doc(
             &mut doc,
             None,
             None,
             "insert_blank_page",
             &json!({ "after_page": 1, "guide": "hex" }),
+        )
+        .unwrap();
+        assert_eq!(r_hex["guide"], "hex_grid");
+        assert!(execute_tool_on_doc(
+            &mut doc,
+            None,
+            None,
+            "insert_blank_page",
+            &json!({ "after_page": 1, "guide": "bogus_grid" }),
         )
         .is_err());
     }

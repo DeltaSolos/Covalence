@@ -253,6 +253,9 @@ pub struct AppConfig {
     /// Automatically restore previously open document tabs & viewport positions on relaunch.
     #[serde(default)]
     pub restore_session: bool,
+    /// Smart size-aware multi-page spread layout (default `false` = single-column vertical scroll).
+    #[serde(default)]
+    pub smart_spread: bool,
     /// Optional `:ask` OpenAI-compatible HTTP endpoint configuration (Spec §9).
     #[serde(default)]
     pub ask: AskConfig,
@@ -617,6 +620,7 @@ impl Default for AppConfig {
             pen_stabilizer: 0.0,
             pressure_curve: default_pressure_curve(),
             restore_session: false,
+            smart_spread: false,
             ask: AskConfig::default(),
         }
     }

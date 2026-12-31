@@ -532,6 +532,7 @@ fn make_dense_strokes(count: usize, pts_per_stroke: usize) -> Vec<Stroke> {
             color: [20, 40, 180, if i % 9 == 0 { 110 } else { 255 }],
             base_width: if i % 9 == 0 { 14.0 } else { 2.0 },
             points: pts,
+            layer_id: 0,
         });
     }
     strokes
@@ -578,6 +579,7 @@ fn make_rich_test_doc(pdf_path: &Path, num_extra_pages: usize) -> Document {
             stroke_style: covalence::model::StrokeStyle::Solid,
             proposed: false,
             rationale: None,
+            layer_id: 0,
         })
         .collect();
 
@@ -667,6 +669,7 @@ fn make_rich_test_doc(pdf_path: &Path, num_extra_pages: usize) -> Document {
         width_px: 300,
         height_px: 200,
         png_bytes: make_sample_png(300, 200),
+        layer_id: 0,
     });
 
     for p in 1..=num_extra_pages {
@@ -804,6 +807,7 @@ fn make_handwritten_digit_strokes() -> Vec<Stroke> {
             StrokePoint::new(100.0, 132.0, 0.6, 0.0, 0.0),
             StrokePoint::new(125.0, 132.0, 0.6, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
     let s2 = Stroke {
         id: 2,
@@ -816,6 +820,7 @@ fn make_handwritten_digit_strokes() -> Vec<Stroke> {
             StrokePoint::new(145.0, 116.0, 0.6, 0.0, 0.0),
             StrokePoint::new(165.0, 116.0, 0.6, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
     let s3 = Stroke {
         id: 3,
@@ -828,6 +833,7 @@ fn make_handwritten_digit_strokes() -> Vec<Stroke> {
             StrokePoint::new(155.0, 105.0, 0.6, 0.0, 0.0),
             StrokePoint::new(155.0, 127.0, 0.6, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
     let s4 = Stroke {
         id: 4,
@@ -843,6 +849,7 @@ fn make_handwritten_digit_strokes() -> Vec<Stroke> {
             StrokePoint::new(206.0, 126.0, 0.6, 0.0, 0.0),
             StrokePoint::new(184.0, 132.0, 0.6, 0.0, 0.0),
         ],
+        layer_id: 0,
     };
     vec![s1, s2, s3, s4]
 }
@@ -1028,6 +1035,7 @@ fn main() {
         color: [20, 40, 200, 255],
         base_width: 2.5,
         points: vec![],
+        layer_id: 0,
     };
     let mut pen_i = 0usize;
     results.push(measure("canvas", "live_active_pen_stroke_1080p", 40, "growing 40..240pt stroke", || {

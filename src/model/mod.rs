@@ -8,7 +8,7 @@ pub mod shape_recognize;
 pub mod stroke;
 pub mod undo;
 
-pub use document::{Bookmark, Document, McpPolicy, SideCanvasConfig, SideCanvasSide};
+pub use document::{AnnotationLayer, Bookmark, Document, McpPolicy, SideCanvasConfig, SideCanvasSide};
 pub use field::{
     cmp_reading_order, field_control_rects, field_control_rects_full, FieldId, FieldSource,
     FieldType, FillableField, FontFamilyHint, FontHint, MathPlotSpec, ResolvedCharStyle,
@@ -16,7 +16,7 @@ pub use field::{
 };
 pub use geometry::{
     point_in_polygon, polygon_bbox, GeometrySnapLock, GeometryToolKind, GeometryToolState,
-    MarginExpansion, Point, Rect, PT_PER_CM, PT_PER_MM,
+    MarginExpansion, PageCrop, Point, Rect, PT_PER_CM, PT_PER_MM,
 };
 pub use page::{
     DetectedImage, OcrWord, PageGuide, PageKind, PageState, PdfLink, PdfLinkTarget, PlacedImage,

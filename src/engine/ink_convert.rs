@@ -4001,6 +4001,7 @@ mod tests {
                 .iter()
                 .map(|&(x, y)| StrokePoint::new(x, y, 0.75, 0.0, 0.0))
                 .collect(),
+            layer_id: 0,
         }
     }
 
@@ -4334,6 +4335,7 @@ mod tests {
                         color: [0, 0, 0, 255],
                         base_width: 2.0,
                         points: pts,
+                        layer_id: 0,
                     });
                 }
             }
