@@ -3501,14 +3501,14 @@ fn request5_photoshop_ui_find_stamps_offline_ink_and_split() {
     mini_pix.fill(tiny_skia::Color::from_rgba8(245, 248, 255, 255));
     let snip_png = mini_pix.encode_png().unwrap();
     let bw0 = doc.pages[0].base_width;
-    doc.pages[0].placed_images.push(PlacedImage {
-        id: "img_req5".into(),
-        rect: Rect::new(bw0 + 16.0, 16.0, 168.0, 84.0),
-        png_bytes: snip_png,
-        width_px: 160,
-        height_px: 80,
-        layer_id: 0,
-    });
+    doc.pages[0].placed_images.push(PlacedImage::new(
+        "img_req5".into(),
+        Rect::new(bw0 + 16.0, 16.0, 168.0, 84.0),
+        160,
+        80,
+        snip_png,
+        0,
+    ));
     doc.bump_revision();
     assert!((doc.pages[0].total_width() - (doc.pages[0].base_width + 200.0)).abs() < 1.0);
 
@@ -6689,7 +6689,7 @@ fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
         id: doc.alloc_id(),
         page_index: 0,
         tool: StrokeTool::Pen,
-        style: StrokeStyle::Solid,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 40, 180, 255],
         base_width: 2.5,
         points: vec![
@@ -6702,7 +6702,7 @@ fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
         id: doc.alloc_id(),
         page_index: 0,
         tool: StrokeTool::Pen,
-        style: StrokeStyle::Solid,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 40, 180, 255],
         base_width: 2.5,
         points: vec![
@@ -6739,14 +6739,14 @@ fn phase1_lasso_transforms_gestures_styles_geometry_and_laser() {
     doc.pages[0].strokes.push(s_out.clone());
     doc.pages[0].shapes.push(sh_in.clone());
     doc.pages[0].fields.push(f_in);
-    doc.pages[0].placed_images.push(PlacedImage {
-        id: "img_in".into(),
-        rect: Rect::new(185.0, 130.0, 30.0, 30.0),
-        width_px: 10,
-        height_px: 10,
-        png_bytes: Vec::new(),
-        layer_id: 0,
-    });
+    doc.pages[0].placed_images.push(PlacedImage::new(
+        "img_in".into(),
+        Rect::new(185.0, 130.0, 30.0, 30.0),
+        10,
+        10,
+        Vec::new(),
+        0,
+    ));
     doc.bump_revision();
 
     let mut ctrl = AppController::new(&cfg);
@@ -7191,7 +7191,7 @@ fn phase2_unified_plot_and_extended_cas() {
     use covalence::model::{
         field_control_rects_full, Document, FieldSource, FieldType, FillableField, FontFamilyHint,
         FontHint, MathPlotSpec, PageGuide, PageState, Point, Rect, Stroke, StrokePoint,
-        StrokeStyle, StrokeTool, UndoAction,
+        StrokeTool, UndoAction,
     };
     use covalence::render::{
         handwritten_source_preview_rect, left_rail_panel_and_tab_rects, quick_action_bar_hit_rects,
@@ -7247,7 +7247,7 @@ fn phase2_unified_plot_and_extended_cas() {
             id: doc.alloc_id(),
             page_index: 0,
             tool: StrokeTool::Pen,
-            style: StrokeStyle::Solid,
+            style: covalence::model::StrokeStyle::Solid,
             color: [22, 52, 130, 255],
             base_width: 2.2,
             points: vec![
@@ -7261,7 +7261,7 @@ fn phase2_unified_plot_and_extended_cas() {
             id: doc.alloc_id(),
             page_index: 0,
             tool: StrokeTool::Pen,
-            style: StrokeStyle::Solid,
+            style: covalence::model::StrokeStyle::Solid,
             color: [22, 52, 130, 255],
             base_width: 2.2,
             points: vec![
@@ -8199,7 +8199,7 @@ fn phase3_multi_layer_annotations_visibility_lock_export_and_sidecar_compat() {
         id: base_sid,
         page_index: 0,
         tool: StrokeTool::Pen,
-        style: StrokeStyle::Solid,
+        style: covalence::model::StrokeStyle::Solid,
         color: [28, 113, 216, 255],
         base_width: 4.0,
         points: vec![
@@ -8224,7 +8224,7 @@ fn phase3_multi_layer_annotations_visibility_lock_export_and_sidecar_compat() {
         id: sol_stroke_id,
         page_index: 0,
         tool: StrokeTool::Pen,
-        style: StrokeStyle::Solid,
+        style: covalence::model::StrokeStyle::Solid,
         color: [214, 42, 52, 255],
         base_width: 4.0,
         points: vec![
@@ -8256,7 +8256,7 @@ fn phase3_multi_layer_annotations_visibility_lock_export_and_sidecar_compat() {
         id: draft_sid,
         page_index: 0,
         tool: StrokeTool::Pen,
-        style: StrokeStyle::Solid,
+        style: covalence::model::StrokeStyle::Solid,
         color: [20, 235, 60, 255],
         base_width: 14.0,
         points: vec![
@@ -8418,4 +8418,299 @@ fn phase3_multi_layer_annotations_visibility_lock_export_and_sidecar_compat() {
     assert!(doc.undo());
     assert_eq!(doc.layers.len(), 3);
     assert!(doc.pages[0].strokes.iter().any(|s| s.id == sol_stroke_id && s.layer_id == sol_id));
+}
+
+#[test]
+fn phase4_media_svg_crop_rotate_opacity_sidecar_and_pdf_export() {
+    use covalence::engine::{decode_image_bytes, parse_uri_list_paths};
+    use covalence::model::UndoAction;
+    use covalence::storage::{create_blank_notebook_pdf, export_shareable_pdf_full, ExportOptions};
+
+    let tmp = TempDir::new().unwrap();
+    let pdf_path = tmp.path().join("media_test.pdf");
+    create_blank_notebook_pdf(&pdf_path, 595.0, 842.0, PageGuide::Blank).unwrap();
+    let cfg = AppConfig::default();
+    let (mut doc, _eng) = open_document(&pdf_path, &cfg).unwrap();
+    let mut ctrl = AppController::new(&cfg);
+
+    // 1. Pure-Rust SVG decode & auto-selected placement
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 100">
+        <rect x="6" y="6" width="148" height="88" rx="10" fill="#1d4ed8" stroke="#0f172a" stroke-width="4" />
+        <circle cx="80" cy="50" r="28" fill="#f59e0b" />
+        <path d="M 56 50 L 76 68 L 108 34" fill="none" stroke="white" stroke-width="6" stroke-linecap="round" />
+    </svg>"##;
+    let decoded = decode_image_bytes(svg.as_bytes(), Some("image/svg+xml")).unwrap();
+    assert!(decoded.width_px >= 256 && decoded.height_px >= 160);
+    let img_id = ctrl
+        .place_decoded_image(&mut doc, 0, Point::new(260.0, 260.0), decoded)
+        .expect("SVG placed");
+    assert_eq!(ctrl.pen_tool, covalence::app::PenToolKind::Select);
+    assert_eq!(ctrl.selected_placed_images, vec![img_id.clone()]);
+
+    // 2. Opacity adjustment (-15%) + crop_uv + rotation + 1-step Undo
+    assert!(ctrl.adjust_selected_image_opacity(&mut doc, -0.25));
+    {
+        let im = doc.pages[0]
+            .placed_images
+            .iter()
+            .find(|i| i.id == img_id)
+            .unwrap();
+        assert!((im.opacity - 0.75).abs() < 0.02);
+    }
+    // Apply rotation + crop via ReplacePlacedImages
+    let old_im = doc.pages[0].placed_images[0].clone();
+    let mut new_im = old_im.clone();
+    new_im.rotation_deg = 15.0;
+    new_im.crop_uv = [0.1, 0.1, 0.9, 0.85];
+    doc.execute(UndoAction::ReplacePlacedImages {
+        page_index: 0,
+        old_images: vec![old_im],
+        new_images: vec![new_im],
+    });
+    assert!(doc.pages[0].placed_images[0].is_cropped());
+    assert!((doc.pages[0].placed_images[0].rotation_deg - 15.0).abs() < 0.01);
+
+    // 3. Sidecar v5 IMG4 round-trip preserves rotation_deg, opacity & crop_uv
+    save_sidecar(&doc, true).unwrap();
+    let loaded = load_sidecar(&doc.sidecar_path).unwrap();
+    assert_eq!(loaded.pages[0].placed_images.len(), 1);
+    let li = &loaded.pages[0].placed_images[0];
+    assert!((li.rotation_deg - 15.0).abs() < 0.01);
+    assert!((li.opacity - 0.75).abs() < 0.02);
+    assert!((li.crop_uv[0] - 0.1).abs() < 0.01);
+    assert!((li.crop_uv[3] - 0.85).abs() < 0.01);
+
+    // 4. WYSIWYG PDF export embeds /ExtGState opacity + rotated cm matrix + Image XObject
+    let out_pdf = tmp.path().join("media_exported.pdf");
+    export_shareable_pdf_full(&mut doc, &out_pdf, &ExportOptions::default(), None).unwrap();
+    let lo = lopdf::Document::load(&out_pdf).unwrap();
+    let p0_id = *lo.get_pages().get(&1).unwrap();
+    let content = String::from_utf8_lossy(&lo.get_page_content(p0_id).unwrap()).to_string();
+    assert!(content.contains("/CovImgGS0 gs"), "opacity ExtGState missing in PDF stream");
+    assert!(content.contains("/CovImg0 Do"), "placed image Do missing in PDF stream");
+
+    // 5. Reset Crop + 1-step Undo restores crop
+    assert!(ctrl.reset_selected_image_crop(&mut doc));
+    assert!(!doc.pages[0].placed_images[0].is_cropped());
+    assert!(doc.undo());
+    assert!(doc.pages[0].placed_images[0].is_cropped());
+
+    // 6. URI-list parsing helper for Wayland DnD / clipboard
+    let uris = parse_uri_list_paths("file:///tmp/my%20figure.svg\r\n");
+    assert_eq!(uris, vec![PathBuf::from("/tmp/my figure.svg")]);
+}
+
+#[test]
+fn phase4_recent_files_fuzzy_switcher_and_folder_search() {
+    use covalence::app::{
+        build_quick_switcher_files, filter_quick_switcher_files, fuzzy_score,
+        search_folder_documents, RecentFilesStore,
+    };
+    use covalence::storage::create_blank_notebook_pdf;
+
+    let tmp = TempDir::new().unwrap();
+    let sub = tmp.path().join("chemistry");
+    std::fs::create_dir_all(&sub).unwrap();
+    let pdf1 = tmp.path().join("quantum_mechanics.pdf");
+    let pdf2 = sub.join("organic_synthesis.pdf");
+    create_blank_notebook_pdf(&pdf1, 595.0, 842.0, PageGuide::Ruled).unwrap();
+    create_blank_notebook_pdf(&pdf2, 595.0, 842.0, PageGuide::HexGrid).unwrap();
+
+    // Populate sidecars with searchable OCR + manual note text
+    let cfg = AppConfig::default();
+    let (mut doc1, _) = open_document(&pdf1, &cfg).unwrap();
+    doc1.pages[0].scanned = true;
+    doc1.pages[0].ocr_words.push(OcrWord {
+        text: "Hamiltonian".into(),
+        rect: Rect::new(40.0, 80.0, 90.0, 14.0),
+        confidence: 98.0,
+        font_size: Some(12.0),
+        font_name: None,
+    });
+    save_sidecar(&doc1, true).unwrap();
+
+    let (mut doc2, _) = open_document(&pdf2, &cfg).unwrap();
+    doc2.pages[0].scanned = true;
+    let mut note = FillableField::new(
+        0,
+        Rect::new(40.0, 100.0, 300.0, 28.0),
+        FieldType::MultiLineText,
+        FieldSource::Manual,
+    );
+    note.value = "Compare molecular Hamiltonian eigenstates".into();
+    doc2.pages[0].fields.push(note);
+    save_sidecar(&doc2, true).unwrap();
+
+    // Recent files persistence + fuzzy ranking
+    let recent_path = tmp.path().join("recent.toml");
+    let mut store = RecentFilesStore::default();
+    store.record_open(&pdf1, Some("Quantum Mechanics"), 1);
+    store.record_open(&pdf2, Some("Organic Synthesis"), 1);
+    store.save_to(&recent_path).unwrap();
+    let loaded = RecentFilesStore::load_from(&recent_path);
+    assert_eq!(loaded.entries.len(), 2);
+
+    let items = build_quick_switcher_files(&loaded, Some(tmp.path()), &[pdf1.clone()]);
+    let filtered = filter_quick_switcher_files(&items, "quant");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].file_name, "quantum_mechanics.pdf");
+    assert!(filtered[0].is_open_tab);
+    assert!(fuzzy_score("orgsyn", "organic_synthesis.pdf").is_some());
+
+    // Cross-document folder search across root + 1-level subdir
+    let hits = search_folder_documents(tmp.path(), "hamiltonian", 50, 20);
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|h| h.file_name == "quantum_mechanics.pdf"));
+    assert!(hits.iter().any(|h| h.file_name == "organic_synthesis.pdf"));
+}
+
+#[test]
+fn phase4_visual_and_text_pdf_diff_mode() {
+    use covalence::engine::{DiffSession, DiffViewMode};
+    use covalence::storage::create_blank_notebook_pdf;
+
+    let tmp = TempDir::new().unwrap();
+    let pdf_a = tmp.path().join("contract_v1.pdf");
+    let pdf_b = tmp.path().join("contract_v2.pdf");
+    create_blank_notebook_pdf(&pdf_a, 595.0, 842.0, PageGuide::Blank).unwrap();
+    create_blank_notebook_pdf(&pdf_b, 595.0, 842.0, PageGuide::Blank).unwrap();
+
+    let cfg = AppConfig::default();
+    let (mut doc_a, eng_a) = open_document(&pdf_a, &cfg).unwrap();
+    let (mut doc_b, eng_b) = open_document(&pdf_b, &cfg).unwrap();
+    doc_a.pages[0].ocr_words = vec![
+        OcrWord {
+            text: "Payment".into(),
+            rect: Rect::new(40.0, 60.0, 60.0, 14.0),
+            confidence: 99.0,
+            font_size: Some(12.0),
+            font_name: None,
+        },
+        OcrWord {
+            text: "30".into(),
+            rect: Rect::new(110.0, 60.0, 20.0, 14.0),
+            confidence: 99.0,
+            font_size: Some(12.0),
+            font_name: None,
+        },
+        OcrWord {
+            text: "days".into(),
+            rect: Rect::new(136.0, 60.0, 34.0, 14.0),
+            confidence: 99.0,
+            font_size: Some(12.0),
+            font_name: None,
+        },
+    ];
+    doc_b.pages[0].ocr_words = vec![
+        OcrWord {
+            text: "Payment".into(),
+            rect: Rect::new(40.0, 60.0, 60.0, 14.0),
+            confidence: 99.0,
+            font_size: Some(12.0),
+            font_name: None,
+        },
+        OcrWord {
+            text: "15".into(),
+            rect: Rect::new(110.0, 60.0, 20.0, 14.0),
+            confidence: 99.0,
+            font_size: Some(12.0),
+            font_name: None,
+        },
+        OcrWord {
+            text: "business".into(),
+            rect: Rect::new(136.0, 60.0, 62.0, 14.0),
+            confidence: 99.0,
+            font_size: Some(12.0),
+            font_name: None,
+        },
+        OcrWord {
+            text: "days".into(),
+            rect: Rect::new(204.0, 60.0, 34.0, 14.0),
+            confidence: 99.0,
+            font_size: Some(12.0),
+            font_name: None,
+        },
+    ];
+
+    let mut session = DiffSession::new(&doc_a, Some(&eng_a), doc_b, eng_b, pdf_b);
+    assert_eq!(session.total_removed(), 1);
+    assert_eq!(session.total_added(), 2);
+    assert_eq!(session.changed_pages, vec![0]);
+    assert_eq!(session.changed_position(), (1, 1));
+
+    let vd = session
+        .ensure_visual_diff(&doc_a, Some(&eng_a), 0, 96.0)
+        .expect("visual diff computed");
+    assert!(vd.width > 100 && vd.height > 100);
+    session.view_mode = DiffViewMode::Overlay;
+    assert!(session.jump_next_change());
+    assert!(session.jump_prev_change());
+
+    // Exiting diff clears bounded caches immediately
+    session.clear_caches();
+    assert!(session.get_cached_visual(0).is_none());
+}
+
+#[test]
+fn phase4_vector_signatures_auto_selected_transforms_and_undo() {
+    use covalence::app::{SavedSignature, SignatureLibrary};
+    use covalence::storage::create_blank_notebook_pdf;
+
+    let tmp = TempDir::new().unwrap();
+    let pdf_path = tmp.path().join("sign_test.pdf");
+    create_blank_notebook_pdf(&pdf_path, 595.0, 842.0, PageGuide::Blank).unwrap();
+    let cfg = AppConfig::default();
+    let (mut doc, _) = open_document(&pdf_path, &cfg).unwrap();
+    let mut ctrl = AppController::new(&cfg);
+
+    let pad_stroke = Stroke {
+        id: 1,
+        page_index: 0,
+        tool: StrokeTool::Pen,
+        style: covalence::model::StrokeStyle::Solid,
+        color: [15, 41, 74, 255],
+        base_width: 2.5,
+        points: vec![
+            StrokePoint::new(10.0, 60.0, 0.35, 0.0, 0.0),
+            StrokePoint::new(70.0, 20.0, 0.85, 0.0, 0.0),
+            StrokePoint::new(130.0, 58.0, 0.55, 0.0, 0.0),
+            StrokePoint::new(190.0, 32.0, 0.72, 0.0, 0.0),
+        ],
+        layer_id: 0,
+    };
+    let sig = SavedSignature::from_strokes("A. Turing", &[pad_stroke]).unwrap();
+    let mut lib = SignatureLibrary::default();
+    lib.add(sig.clone());
+    let sig_file = tmp.path().join("signatures.toml");
+    lib.save_to(&sig_file).unwrap();
+    let reloaded = SignatureLibrary::load_from(&sig_file);
+    assert_eq!(reloaded.signatures.len(), 1);
+
+    // Placing a signature IMMEDIATELY switches to Select tool & auto-selects all strokes!
+    let placed_ids = ctrl.place_signature_strokes(
+        &mut doc,
+        0,
+        Point::new(280.0, 360.0),
+        &reloaded.signatures[0],
+    );
+    assert_eq!(placed_ids.len(), 1);
+    assert_eq!(ctrl.pen_tool, covalence::app::PenToolKind::Select);
+    assert_eq!(ctrl.selected_strokes, placed_ids);
+
+    // Full #2 transform handles: Flip H + batch recolor + 1-step undo of placement
+    let orig_bbox = ctrl.selected_objects_bbox(&doc).unwrap();
+    assert!(orig_bbox.w > 30.0 && orig_bbox.h > 8.0);
+    assert!(ctrl.flip_selected_objects(&mut doc, true));
+    assert!(ctrl.batch_recolor_selected(&mut doc, [29, 78, 216, 255]));
+    assert_eq!(doc.pages[0].strokes[0].color, [29, 78, 216, 255]);
+    assert!(doc.undo()); // undo recolor
+    assert!(doc.undo()); // undo flip
+    assert!(doc.undo()); // undo entire signature placement in 1 step!
+    assert!(doc.pages[0].strokes.is_empty());
+
+    // [+ Today's Date] also places auto-selected vector strokes
+    let date_ids = ctrl.place_today_date_strokes(&mut doc, 0, Point::new(280.0, 420.0), [20, 22, 26, 255]);
+    assert!(date_ids.len() >= 10);
+    assert_eq!(ctrl.pen_tool, covalence::app::PenToolKind::Select);
+    assert_eq!(ctrl.selected_strokes, date_ids);
 }

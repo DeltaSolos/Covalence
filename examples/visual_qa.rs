@@ -16,10 +16,19 @@ use std::time::Instant;
 
 use covalence::app::config::AppConfig;
 use covalence::app::launcher::{LauncherState, LauncherView};
-use covalence::app::vim::{selection_handle_rects, AppController, LaserTrail, SelectMode};
+use covalence::app::recent::{FolderSearchHit, QuickSwitcherFileItem};
+use covalence::app::signatures::SavedSignature;
+use covalence::app::vim::{
+    image_crop_handle_rects, selection_handle_rects, AppController, LaserTrail, QuickSwitcherTab,
+    SelectMode,
+};
+use covalence::engine::diff::{
+    compute_visual_pixel_diff, compute_word_text_diff, DiffViewMode,
+};
 use covalence::engine::ink_convert::{
     calculate_handwritten_ink_answer, convert_strokes_to_field, ink_ends_with_equals,
 };
+use covalence::engine::media::decode_image_bytes;
 use covalence::engine::ocr::HybridOcrBackend;
 use covalence::engine::pdf::{PdfEngine, PdfiumEngine};
 use covalence::model::document::Document;
@@ -30,17 +39,18 @@ use covalence::model::field::{
 use covalence::model::geometry::{
     GeometryToolKind, GeometryToolState, MarginExpansion, PageCrop, Point, Rect,
 };
-use covalence::model::page::{PageGuide, PageState};
+use covalence::model::page::{OcrWord, PageGuide, PageState};
 use covalence::model::shape::{QuickShapeTool, Shape};
 use covalence::model::stroke::{Stroke, StrokePoint, StrokeStyle, StrokeTool, PRESSURE_CURVE_SOFT};
 use covalence::model::undo::UndoAction;
 use covalence::render::canvas::{
-    crop_choice_popover_hit_rects, handwritten_source_preview_rect, layers_panel_hit_rects,
-    left_rail_panel_and_tab_rects, page_hover_thumbnail_rect, pressure_curve_modal_hit_rects,
-    quick_action_bar_hit_rects, right_inspector_hit_rects_for_tool,
-    right_inspector_panel_and_tab_rects, welcome_launcher_hit_rects, Canvas, PenToolKind,
-    QuickActionKind, RenderExtras, RenderMode, RenderState, RightInspectorHit, TinySkiaCanvas,
-    ViewportTransform, STATUSLINE_HEIGHT,
+    crop_choice_popover_hit_rects, diff_toolbar_hit_rects, handwritten_source_preview_rect,
+    layers_panel_hit_rects, left_rail_panel_and_tab_rects, page_hover_thumbnail_rect,
+    pressure_curve_modal_hit_rects, quick_action_bar_hit_rects, quick_switcher_hit_rects,
+    right_inspector_hit_rects_for_tool, right_inspector_panel_and_tab_rects,
+    signature_pad_modal_hit_rects, welcome_launcher_hit_rects, Canvas, DiffRenderInput,
+    PenToolKind, QuickActionKind, RenderExtras, RenderMode, RenderState, RightInspectorHit,
+    TinySkiaCanvas, ViewportTransform, STATUSLINE_HEIGHT,
 };
 use covalence::render::theme::Theme;
 use covalence::storage::exporter::{export_shareable_pdf_full, ExportOptions};
@@ -1893,6 +1903,444 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!(
                 "hits={}, lp∩lr={ov_lr:.1}, lp∩ri={ov_ri:.1}, lp∩st={ov_st:.1}, leaked_green={leaked_green}",
                 lp_hits.len()
+            ),
+        );
+    }
+
+    // =========================================================================
+    // CHECK 21: #12 Placed SVG/PNG Image with Crop Handles, Rotation & Opacity
+    // =========================================================================
+    {
+        let mut doc = make_base_doc(PathBuf::from("phase4_placed_svg.pdf"));
+        let mut ctrl = AppController::new(&cfg);
+        ctrl.zoom = 1.05;
+
+        // Place 1: Crisp vector SVG diagram rotated -12° at 85% opacity (unselected reference)
+        let svg_badge = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 130">
+            <rect x="6" y="6" width="208" height="118" rx="12" fill="#eff6ff" stroke="#1d4ed8" stroke-width="5"/>
+            <circle cx="62" cy="65" r="34" fill="#2563eb" opacity="0.9"/>
+            <path d="M 48 65 L 59 77 L 80 52" fill="none" stroke="white" stroke-width="6" stroke-linecap="round"/>
+            <rect x="112" y="34" width="82" height="16" rx="4" fill="#1e293b"/>
+            <rect x="112" y="60" width="66" height="12" rx="3" fill="#64748b"/>
+            <rect x="112" y="82" width="52" height="12" rx="3" fill="#94a3b8"/>
+        </svg>"##;
+        let dec1 = decode_image_bytes(svg_badge.as_bytes(), Some("image/svg+xml"))
+            .expect("decode svg1");
+        let id1 = ctrl
+            .place_decoded_image(&mut doc, 0, Point::new(190.0, 440.0), dec1)
+            .expect("place svg1");
+        if let Some(im) = doc.pages[0].placed_images.iter_mut().find(|i| i.id == id1) {
+            im.rotation_deg = -12.0;
+            im.opacity = 0.80;
+        }
+
+        // Place 2: Cropped & selected SVG chart with Crop Mode ON + Quick Action Bar
+        let svg_chart = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160">
+            <rect x="4" y="4" width="232" height="152" fill="#ffffff" stroke="#cbd5e1" stroke-width="3"/>
+            <rect x="30" y="90" width="32" height="50" fill="#2563eb"/>
+            <rect x="78" y="54" width="32" height="86" fill="#0d9488"/>
+            <rect x="126" y="34" width="32" height="106" fill="#d97706"/>
+            <rect x="174" y="68" width="32" height="72" fill="#dc2626"/>
+            <path d="M 22 140 L 220 140 M 22 140 L 22 20" stroke="#0f172a" stroke-width="3"/>
+        </svg>"##;
+        let dec2 = decode_image_bytes(svg_chart.as_bytes(), Some("image/svg+xml"))
+            .expect("decode svg2");
+        let id2 = ctrl
+            .place_decoded_image(&mut doc, 0, Point::new(310.0, 210.0), dec2)
+            .expect("place svg2");
+        if let Some(im) = doc.pages[0].placed_images.iter_mut().find(|i| i.id == id2) {
+            im.crop_uv = [0.06, 0.08, 0.94, 0.94];
+            im.opacity = 0.85;
+        }
+        ctrl.image_crop_mode = true;
+        doc.bump_revision();
+
+        let vp = ViewportTransform::new_logical(W as f32, H as f32, ctrl.zoom, ctrl.pan_x, ctrl.pan_y);
+        let sel_bb = ctrl.selected_objects_bbox(&doc).unwrap();
+        let tl = vp.page_to_screen_in_doc(&doc, 0, Point::new(sel_bb.x, sel_bb.y));
+        let br = vp.page_to_screen_in_doc(&doc, 0, Point::new(sel_bb.right(), sel_bb.bottom()));
+        let mut qa_anchor = Rect::from_points(tl, br);
+        qa_anchor.y -= 30.0;
+        qa_anchor.h += 30.0;
+        let qa_acts = [
+            QuickActionKind::ImageOpacityDec,
+            QuickActionKind::ImageOpacityLabel,
+            QuickActionKind::ImageOpacityInc,
+            QuickActionKind::ImageCropToggle,
+            QuickActionKind::ImageCropReset,
+            QuickActionKind::ImageDelete,
+        ];
+
+        let mut state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        state.pen_tool = PenToolKind::Select;
+        state.quick_actions_anchor = Some(qa_anchor);
+        state.quick_actions = &qa_acts;
+        state.extras.selected_objects_bbox = Some(sel_bb);
+        state.extras.image_crop_mode = true;
+        state.extras.selected_image_opacity_pct = 85;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut buf, W, H, &state);
+        let shot = "21_placed_image_svg_crop_rotate_opacity.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (qa_panel, qa_hits) =
+            quick_action_bar_hit_rects(W as f32, H as f32, qa_anchor, &qa_acts).unwrap();
+        let rot_hr = selection_handle_rects(sel_bb, ctrl.zoom)[4].1;
+        let rot_scr = Rect::from_points(
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(rot_hr.x, rot_hr.y)),
+            vp.page_to_screen_in_doc(&doc, 0, Point::new(rot_hr.right(), rot_hr.bottom())),
+        );
+        let crop_hrs = image_crop_handle_rects(sel_bb, ctrl.zoom);
+        let (lr, _) = left_rail_panel_and_tab_rects(W as f32, H as f32, false);
+        let (ri, _) = right_inspector_panel_and_tab_rects(W as f32, H as f32, false, 248.0, false, (280.0, 480.0));
+        let ov_rot = rect_overlap_area(qa_panel, rot_scr);
+        let ov_lr = rect_overlap_area(qa_panel, lr);
+        let ov_ri = rect_overlap_area(qa_panel, ri);
+        let ok = qa_hits.len() == 6 && crop_hrs.len() == 4 && ov_rot == 0.0 && ov_lr == 0.0 && ov_ri == 0.0;
+        record_check(
+            "21_placed_image_svg_crop_rotate_opacity",
+            shot,
+            ok,
+            format!(
+                "qa_hits={}, crop_handles={}, qa∩rot={ov_rot:.1}, qa∩lr={ov_lr:.1}, qa∩ri={ov_ri:.1}",
+                qa_hits.len(),
+                crop_hrs.len()
+            ),
+        );
+    }
+
+    // =========================================================================
+    // CHECK 22: #15 Fuzzy Quick Switcher (left) & Cross-Document Folder Search (right)
+    // =========================================================================
+    {
+        let doc = make_base_doc(PathBuf::from("phase4_switcher.pdf"));
+        let ctrl = AppController::new(&cfg);
+        let files = vec![
+            QuickSwitcherFileItem {
+                path: PathBuf::from("/docs/physics/thermodynamics_ch4.pdf"),
+                file_name: "thermodynamics_ch4.pdf".into(),
+                parent_hint: "physics".into(),
+                page_count: 18,
+                is_open_tab: true,
+                is_recent: true,
+            },
+            QuickSwitcherFileItem {
+                path: PathBuf::from("/docs/physics/thermo_lab_report.pdf"),
+                file_name: "thermo_lab_report.pdf".into(),
+                parent_hint: "physics".into(),
+                page_count: 6,
+                is_open_tab: false,
+                is_recent: true,
+            },
+            QuickSwitcherFileItem {
+                path: PathBuf::from("/docs/notes/statistical_thermo.pdf"),
+                file_name: "statistical_thermo.pdf".into(),
+                parent_hint: "notes".into(),
+                page_count: 24,
+                is_open_tab: false,
+                is_recent: false,
+            },
+        ];
+        let hits = vec![
+            FolderSearchHit {
+                path: PathBuf::from("/docs/physics/thermodynamics_ch4.pdf"),
+                file_name: "thermodynamics_ch4.pdf".into(),
+                page_index: 3,
+                snippet: "...Carnot efficiency eta = 1 - T_c / T_h for reversible cycles...".into(),
+                rect: None,
+            },
+            FolderSearchHit {
+                path: PathBuf::from("/docs/physics/thermo_lab_report.pdf"),
+                file_name: "thermo_lab_report.pdf".into(),
+                page_index: 1,
+                snippet: "Measured Carnot efficiency matched theory within 1.8% error.".into(),
+                rect: None,
+            },
+        ];
+
+        // Composite left half (Files fuzzy tab) and right half (Folder Search tab) side-by-side
+        let half_w = W / 2;
+        let mut left_buf = vec![0u8; (half_w * H * 4) as usize];
+        let mut right_buf = vec![0u8; (half_w * H * 4) as usize];
+
+        let mut st_files = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        st_files.toolbar_folded = true;
+        st_files.extras.show_left_rail = false;
+        st_files.extras.show_right_bar = false;
+        st_files.extras.use_docked_chrome = true;
+        st_files.extras.right_panel_folded = true;
+        st_files.extras.quick_switcher_open = true;
+        st_files.extras.quick_switcher_tab = QuickSwitcherTab::Files;
+        st_files.extras.quick_switcher_query = "thermo";
+        st_files.extras.quick_switcher_selected = 0;
+        st_files.extras.quick_switcher_files = &files;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut left_buf, half_w, H, &st_files);
+
+        let mut st_grep = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        st_grep.toolbar_folded = true;
+        st_grep.extras.show_left_rail = false;
+        st_grep.extras.show_right_bar = false;
+        st_grep.extras.use_docked_chrome = true;
+        st_grep.extras.right_panel_folded = true;
+        st_grep.extras.quick_switcher_open = true;
+        st_grep.extras.quick_switcher_tab = QuickSwitcherTab::FolderSearch;
+        st_grep.extras.quick_switcher_query = "Carnot";
+        st_grep.extras.quick_switcher_selected = 0;
+        st_grep.extras.folder_search_hits = &hits;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut right_buf, half_w, H, &st_grep);
+
+        for y in 0..H as usize {
+            let l_row = y * (half_w as usize) * 4;
+            let d_row = y * (W as usize) * 4;
+            buf[d_row..d_row + (half_w as usize) * 4]
+                .copy_from_slice(&left_buf[l_row..l_row + (half_w as usize) * 4]);
+            buf[d_row + (half_w as usize) * 4..d_row + (W as usize) * 4]
+                .copy_from_slice(&right_buf[l_row..l_row + (half_w as usize) * 4]);
+        }
+        let shot = "22_quick_switcher_and_folder_search.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (m1, h1) = quick_switcher_hit_rects(W as f32, H as f32, files.len(), 0, false);
+        let (m2, h2) = quick_switcher_hit_rects(W as f32, H as f32, hits.len(), 0, true);
+        let status_r = Rect::new(0.0, H as f32 - STATUSLINE_HEIGHT, W as f32, STATUSLINE_HEIGHT);
+        let ok = h1.len() == 6
+            && h2.len() == 5
+            && rect_overlap_area(m1, status_r) == 0.0
+            && rect_overlap_area(m2, status_r) == 0.0;
+        record_check(
+            "22_quick_switcher_and_folder_search",
+            shot,
+            ok,
+            format!("files_hits={}, grep_hits={}, zero_statusline_overlap={ok}", h1.len(), h2.len()),
+        );
+    }
+
+    // =========================================================================
+    // CHECK 23: #18 PDF Visual & Text Diff Mode (Top Toolbar + Overlay + Text Diff)
+    // =========================================================================
+    {
+        let doc = make_base_doc(PathBuf::from("contract_v1.pdf"));
+        let ctrl = AppController::new(&cfg);
+
+        // Build crisp synthetic page A & page B bitmaps with distinct removed & added blocks
+        let (dw, dh) = (320u32, 440u32);
+        let mut left_rgba = vec![252u8; (dw * dh * 4) as usize];
+        let mut right_rgba = vec![252u8; (dw * dh * 4) as usize];
+        let fill_blk = |rgba: &mut [u8], x0: u32, y0: u32, x1: u32, y1: u32, rgb: [u8; 3]| {
+            for y in y0..y1.min(dh) {
+                for x in x0..x1.min(dw) {
+                    let i = ((y * dw + x) * 4) as usize;
+                    rgba[i] = rgb[0];
+                    rgba[i + 1] = rgb[1];
+                    rgba[i + 2] = rgb[2];
+                    rgba[i + 3] = 255;
+                }
+            }
+        };
+        // Unchanged header + body lines
+        for row in [36u32, 62, 168, 192, 240, 264] {
+            fill_blk(&mut left_rgba, 28, row, 284, row + 10, [34, 40, 52]);
+            fill_blk(&mut right_rgba, 28, row, 284, row + 10, [34, 40, 52]);
+        }
+        // Removed clause only in A
+        fill_blk(&mut left_rgba, 28, 108, 220, 128, [26, 32, 44]);
+        // Added clause only in B
+        fill_blk(&mut right_rgba, 28, 316, 256, 340, [26, 32, 44]);
+
+        let vd = compute_visual_pixel_diff(&left_rgba, dw, dh, &right_rgba, dw, dh);
+        let lw = vec![
+            OcrWord {
+                text: "Term".into(),
+                rect: Rect::new(50.0, 195.0, 60.0, 24.0),
+                confidence: 99.0,
+                font_size: Some(12.0),
+                font_name: None,
+            },
+            OcrWord {
+                text: "30-days".into(),
+                rect: Rect::new(52.0, 206.0, 357.0, 38.0),
+                confidence: 99.0,
+                font_size: Some(12.0),
+                font_name: None,
+            },
+        ];
+        let rw = vec![
+            OcrWord {
+                text: "Term".into(),
+                rect: Rect::new(50.0, 195.0, 60.0, 24.0),
+                confidence: 99.0,
+                font_size: Some(12.0),
+                font_name: None,
+            },
+            OcrWord {
+                text: "15-business-days".into(),
+                rect: Rect::new(52.0, 604.0, 424.0, 46.0),
+                confidence: 99.0,
+                font_size: Some(12.0),
+                font_name: None,
+            },
+        ];
+        let td = compute_word_text_diff(0, &lw, &rw);
+
+        let state = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        let diff_in = DiffRenderInput {
+            view_mode: DiffViewMode::TextDiff,
+            left_name: "contract_v1.pdf",
+            right_name: "contract_v2.pdf",
+            page_index: 0,
+            page_count: 3,
+            total_added: 4,
+            total_removed: 2,
+            changed_pos: (1, 2),
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            left_page_size_pt: (595.0, 842.0),
+            right_page_size_pt: (595.0, 842.0),
+            visual_diff: Some(&vd),
+            text_diff: Some(&td),
+        };
+        canvas.render_diff_frame(&mut buf, W, H, &state, &diff_in);
+        let shot = "23_pdf_visual_and_text_diff_mode.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (lr, _) = left_rail_panel_and_tab_rects(W as f32, H as f32, false);
+        let (ri, _) = right_inspector_panel_and_tab_rects(W as f32, H as f32, false, 248.0, false, (280.0, 480.0));
+        let (tb_r, tb_hits) = diff_toolbar_hit_rects(W as f32, lr.right(), ri.x);
+        let status_r = Rect::new(0.0, H as f32 - STATUSLINE_HEIGHT, W as f32, STATUSLINE_HEIGHT);
+        let ov_lr = rect_overlap_area(tb_r, lr);
+        let ov_ri = rect_overlap_area(tb_r, ri);
+        let ov_st = rect_overlap_area(tb_r, status_r);
+        let ok = tb_hits.len() == 6
+            && vd.change_boxes.len() >= 2
+            && td.removed_rects.len() == 1
+            && td.added_rects.len() == 1
+            && ov_lr == 0.0
+            && ov_ri == 0.0
+            && ov_st == 0.0;
+        record_check(
+            "23_pdf_visual_and_text_diff_mode",
+            shot,
+            ok,
+            format!(
+                "tb_hits={}, boxes={}, tb∩lr={ov_lr:.1}, tb∩ri={ov_ri:.1}, tb∩st={ov_st:.1}",
+                tb_hits.len(),
+                vd.change_boxes.len()
+            ),
+        );
+    }
+
+    // =========================================================================
+    // CHECK 24: #20 Signing Pad Modal + Auto-Selected Transformable Vector Signature
+    // =========================================================================
+    {
+        let mut doc = make_base_doc(PathBuf::from("phase4_signature.pdf"));
+        let mut ctrl = AppController::new(&cfg);
+        ctrl.zoom = 1.0;
+
+        // Expressive cursive vector signature stroke with varying stylus pressure
+        let sig_stroke_1 = Stroke {
+            id: 1,
+            page_index: 0,
+            tool: StrokeTool::Pen,
+            style: StrokeStyle::Solid,
+            color: [15, 41, 74, 255],
+            base_width: 2.6,
+            points: vec![
+                StrokePoint::new(42.0, 96.0, 0.30, 0.0, 0.0),
+                StrokePoint::new(66.0, 40.0, 0.78, 0.0, 0.0),
+                StrokePoint::new(92.0, 96.0, 0.55, 0.0, 0.0),
+                StrokePoint::new(118.0, 62.0, 0.90, 0.0, 0.0),
+                StrokePoint::new(152.0, 94.0, 0.45, 0.0, 0.0),
+                StrokePoint::new(196.0, 56.0, 0.85, 0.0, 0.0),
+                StrokePoint::new(244.0, 86.0, 0.50, 0.0, 0.0),
+                StrokePoint::new(310.0, 74.0, 0.35, 0.0, 0.0),
+            ],
+            layer_id: 0,
+        };
+        let sig_stroke_2 = Stroke {
+            id: 2,
+            page_index: 0,
+            tool: StrokeTool::Pen,
+            style: StrokeStyle::Solid,
+            color: [15, 41, 74, 255],
+            base_width: 2.0,
+            points: vec![
+                StrokePoint::new(56.0, 108.0, 0.40, 0.0, 0.0),
+                StrokePoint::new(292.0, 98.0, 0.65, 0.0, 0.0),
+            ],
+            layer_id: 0,
+        };
+        let saved_sig =
+            SavedSignature::from_strokes("E. Vance", &[sig_stroke_1.clone(), sig_stroke_2.clone()])
+                .unwrap();
+
+        // Left half: Signing Pad modal with live strokes + saved signature gallery preview
+        let half_w = W / 2;
+        let mut left_buf = vec![0u8; (half_w * H * 4) as usize];
+        let mut right_buf = vec![0u8; (half_w * H * 4) as usize];
+
+        let mut st_pad = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        st_pad.toolbar_folded = true;
+        st_pad.extras.use_docked_chrome = true;
+        st_pad.extras.show_left_rail = false;
+        st_pad.extras.show_right_bar = false;
+        st_pad.extras.right_panel_folded = true;
+        st_pad.extras.signature_pad_open = true;
+        let pad_strokes = [sig_stroke_1, sig_stroke_2];
+        let saved_list = [saved_sig.clone()];
+        let stamp_disp = [covalence::render::StampDisplayItem {
+            name: saved_sig.name.clone(),
+            icon: covalence::app::stamps::StampIcon::Pen,
+        }];
+        st_pad.extras.signature_pad_strokes = &pad_strokes;
+        st_pad.extras.signature_pad_color = [15, 41, 74, 255];
+        st_pad.extras.signature_pad_name = "E. Vance";
+        st_pad.extras.saved_signatures = &saved_list;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut left_buf, half_w, H, &st_pad);
+
+        // Right half: Placed signature AUTO-SELECTED in Select tool with full #2 transform handles!
+        let placed_ids = ctrl.place_signature_strokes(&mut doc, 0, Point::new(260.0, 260.0), &saved_sig);
+        let sel_bb = ctrl.selected_objects_bbox(&doc).unwrap();
+        let mut st_placed = default_render_state(&doc, &ctrl, &cfg, &dark_theme, &[]);
+        st_placed.pen_tool = PenToolKind::Select;
+        st_placed.selected_strokes = &placed_ids;
+        st_placed.extras.selected_objects_bbox = Some(sel_bb);
+        st_placed.extras.saved_signatures = &saved_list;
+        st_placed.extras.stamps = &stamp_disp;
+        canvas.clear_document_caches();
+        canvas.render_frame(&mut right_buf, half_w, H, &st_placed);
+
+        for y in 0..H as usize {
+            let l_row = y * (half_w as usize) * 4;
+            let d_row = y * (W as usize) * 4;
+            buf[d_row..d_row + (half_w as usize) * 4]
+                .copy_from_slice(&left_buf[l_row..l_row + (half_w as usize) * 4]);
+            buf[d_row + (half_w as usize) * 4..d_row + (W as usize) * 4]
+                .copy_from_slice(&right_buf[l_row..l_row + (half_w as usize) * 4]);
+        }
+        let shot = "24_signature_pad_and_auto_selected_signature.png";
+        bgra_to_png(&buf, W, H, true, &out_dir.join(shot))?;
+
+        let (pad_modal, _pad_canvas, pad_hits) =
+            signature_pad_modal_hit_rects(half_w as f32, H as f32, saved_list.len());
+        let status_r = Rect::new(0.0, H as f32 - STATUSLINE_HEIGHT, half_w as f32, STATUSLINE_HEIGHT);
+        let ok = placed_ids.len() == 2
+            && ctrl.pen_tool == covalence::app::PenToolKind::Select
+            && pad_hits.len() >= 10
+            && rect_overlap_area(pad_modal, status_r) == 0.0;
+        record_check(
+            "24_signature_pad_and_auto_selected_signature",
+            shot,
+            ok,
+            format!(
+                "placed_strokes={}, pad_hits={}, auto_select_tool={:?}",
+                placed_ids.len(),
+                pad_hits.len(),
+                ctrl.pen_tool
             ),
         );
     }

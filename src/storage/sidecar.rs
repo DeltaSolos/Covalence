@@ -340,6 +340,37 @@ fn encode_payload(doc: &Document, w: &mut Vec<u8>) -> Result<(), SidecarError> {
         }
     }
 
+    // Backwards-compatible Format v5 image transform extension (`IMG4`):
+    // Persists per-PlacedImage `rotation_deg`, `opacity`, and `crop_uv` sparsely when non-default.
+    let mut img_transforms = Vec::new();
+    for (pidx, p) in doc.pages.iter().enumerate() {
+        for (i, im) in p.placed_images.iter().enumerate() {
+            if im.has_non_default_transform() {
+                img_transforms.push((
+                    pidx as u32,
+                    i as u32,
+                    im.rotation_deg,
+                    im.opacity.clamp(0.05, 1.0),
+                    im.normalized_crop_uv(),
+                ));
+            }
+        }
+    }
+    if !img_transforms.is_empty() {
+        w.extend_from_slice(b"IMG4");
+        write_varu32(w, img_transforms.len() as u32);
+        for (pidx, idx, rot, op, cuv) in img_transforms {
+            write_varu32(w, pidx);
+            write_varu32(w, idx);
+            write_f32(w, rot);
+            write_f32(w, op);
+            write_f32(w, cuv[0]);
+            write_f32(w, cuv[1]);
+            write_f32(w, cuv[2]);
+            write_f32(w, cuv[3]);
+        }
+    }
+
     Ok(())
 }
 
@@ -495,6 +526,27 @@ fn decode_payload(r: &mut ByteReader<'_>, version: u16) -> Result<SidecarData, S
                 .and_then(|p| p.placed_images.get_mut(idx))
             {
                 im.layer_id = lid;
+            }
+        }
+    }
+
+    if version >= 5 && r.remaining() >= 4 && r.peek_bytes(4) == Some(b"IMG4") {
+        let _ = r.read_bytes(4)?;
+        let count = r.read_varu32()? as usize;
+        for _ in 0..count {
+            let pidx = r.read_varu32()? as usize;
+            let idx = r.read_varu32()? as usize;
+            let rot = r.read_f32()?;
+            let op = r.read_f32()?.clamp(0.05, 1.0);
+            let cuv = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            if let Some(im) = pages
+                .get_mut(pidx)
+                .and_then(|p| p.placed_images.get_mut(idx))
+            {
+                im.rotation_deg = if rot.is_finite() { rot } else { 0.0 };
+                im.opacity = if op.is_finite() { op.clamp(0.05, 1.0) } else { 1.0 };
+                im.crop_uv = cuv;
+                im.crop_uv = im.normalized_crop_uv();
             }
         }
     }
@@ -838,14 +890,14 @@ fn decode_page(r: &mut ByteReader<'_>, version: u16) -> Result<PageState, Sideca
             let height_px = r.read_varu32()?;
             let len = r.read_varu32()? as usize;
             let png_bytes = r.read_bytes(len)?.to_vec();
-            pis.push(PlacedImage {
+            pis.push(PlacedImage::new(
                 id,
                 rect,
                 width_px,
                 height_px,
                 png_bytes,
-                layer_id: 0,
-            });
+                0,
+            ));
         }
         let hw_count = r.read_varu32()? as usize;
         for _ in 0..hw_count {

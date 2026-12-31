@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::app::config::SessionState;
+use crate::app::recent::RecentFilesStore;
 use crate::model::PageGuide;
 use crate::storage::{create_blank_notebook_pdf, default_notebook_path, NotebookPageSize};
 
@@ -42,16 +43,25 @@ impl LauncherState {
         let docs_dir = dirs::document_dir()
             .filter(|d| d.is_dir())
             .unwrap_or_else(|| cwd.clone());
-        let recent_pdfs = SessionState::load_default()
-            .map(|s| {
-                s.tabs
-                    .into_iter()
-                    .map(|t| t.pdf_path)
-                    .filter(|p| p.is_file())
-                    .take(6)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut recent_pdfs: Vec<PathBuf> = RecentFilesStore::load_default()
+            .entries
+            .into_iter()
+            .map(|e| e.path)
+            .filter(|p| p.is_file())
+            .take(6)
+            .collect();
+        if recent_pdfs.is_empty() {
+            recent_pdfs = SessionState::load_default()
+                .map(|s| {
+                    s.tabs
+                        .into_iter()
+                        .map(|t| t.pdf_path)
+                        .filter(|p| p.is_file())
+                        .take(6)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         let mut st = Self {
             view: LauncherView::Home,
             current_dir: docs_dir.clone(),

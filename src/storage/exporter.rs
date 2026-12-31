@@ -636,7 +636,15 @@ fn bake_original_page(
     if !dark_orig_embedded {
         let _ = writeln!(post, "Q");
     }
-    write_placed_images_into_stream(pdf, page, opts, &mut post, &mut xobj_entries);
+    let mut extra_gs_entries: Vec<(String, ObjectId)> = Vec::new();
+    write_placed_images_into_stream(
+        pdf,
+        page,
+        opts,
+        &mut post,
+        &mut xobj_entries,
+        &mut extra_gs_entries,
+    );
     if dark_orig_embedded {
         write_highlighters(&mut post, page, opts, dark_theme);
     }
@@ -674,6 +682,7 @@ fn bake_original_page(
         gs_hl_id,
         gs_fill_id,
         &xobj_entries,
+        &extra_gs_entries,
     )?;
 
     // Append clickable PDF Text annotations over `...` badges for any overflowed fields
@@ -753,7 +762,15 @@ fn bake_blank_page(
             None,
         );
     }
-    write_placed_images_into_stream(pdf, page, opts, &mut stream_str, &mut xobj_entries);
+    let mut extra_gs_entries: Vec<(String, ObjectId)> = Vec::new();
+    write_placed_images_into_stream(
+        pdf,
+        page,
+        opts,
+        &mut stream_str,
+        &mut xobj_entries,
+        &mut extra_gs_entries,
+    );
     write_highlighters(&mut stream_str, page, opts, dark_theme);
     let overflow_notes = write_accepted_fields(
         pdf,
@@ -775,16 +792,20 @@ fn bake_blank_page(
         Object::Real(total_w),
         Object::Real(total_h),
     ]);
+    let mut gs_dict = dictionary! {
+        "CovHL" => Object::Reference(gs_hl_id),
+        "CovFillGS" => Object::Reference(gs_fill_id),
+    };
+    for (name, id) in extra_gs_entries {
+        gs_dict.set(name.as_bytes(), Object::Reference(id));
+    }
     let mut res_dict = dictionary! {
         "Font" => dictionary! {
             "CovSans" => Object::Reference(font_sans_id),
             "CovSerif" => Object::Reference(font_serif_id),
             "CovMono" => Object::Reference(font_mono_id),
         },
-        "ExtGState" => dictionary! {
-            "CovHL" => Object::Reference(gs_hl_id),
-            "CovFillGS" => Object::Reference(gs_fill_id),
-        },
+        "ExtGState" => Object::Dictionary(gs_dict),
     };
     if !xobj_entries.is_empty() {
         let mut xdict = lopdf::Dictionary::new();
@@ -915,6 +936,7 @@ fn ensure_page_resources(
     gs_hl_id: ObjectId,
     gs_fill_id: ObjectId,
     xobj_entries: &[(String, ObjectId)],
+    extra_gs_entries: &[(String, ObjectId)],
 ) -> Result<(), ExportError> {
     let res_ref = pdf
         .get_dictionary(page_id)
@@ -953,6 +975,9 @@ fn ensure_page_resources(
     };
     gs_dict.set("CovHL", Object::Reference(gs_hl_id));
     gs_dict.set("CovFillGS", Object::Reference(gs_fill_id));
+    for (name, id) in extra_gs_entries {
+        gs_dict.set(name.as_bytes(), Object::Reference(*id));
+    }
     res_dict.set("ExtGState", Object::Dictionary(gs_dict));
 
     // Merge /XObject
@@ -2565,12 +2590,89 @@ fn write_single_shape(
     out.push_str("Q\n");
 }
 
+fn add_rgba_pixmap_xobject_full(pdf: &mut PdfDoc, pm: &Pixmap) -> ObjectId {
+    let cw = pm.width();
+    let ch = pm.height();
+    let n = (cw as usize) * (ch as usize);
+    let mut rgb = Vec::with_capacity(n * 3);
+    let mut alpha = Vec::with_capacity(n);
+    for px in pm.data().chunks_exact(4) {
+        let a = px[3];
+        alpha.push(a);
+        if a == 0 {
+            rgb.extend_from_slice(&[0, 0, 0]);
+        } else if a == 255 {
+            rgb.extend_from_slice(&px[..3]);
+        } else {
+            let scale = UNPREMUL_Q16[a as usize];
+            rgb.push((((px[0] as u32) * scale + 32768) >> 16).min(255) as u8);
+            rgb.push((((px[1] as u32) * scale + 32768) >> 16).min(255) as u8);
+            rgb.push((((px[2] as u32) * scale + 32768) >> 16).min(255) as u8);
+        }
+    }
+    let mut smask_stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => cw as i64,
+            "Height" => ch as i64,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8i64,
+        },
+        alpha,
+    );
+    let _ = smask_stream.compress();
+    let smask_id = pdf.add_object(smask_stream);
+
+    let mut img_stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => cw as i64,
+            "Height" => ch as i64,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8i64,
+            "SMask" => Object::Reference(smask_id),
+        },
+        rgb,
+    );
+    let _ = img_stream.compress();
+    pdf.add_object(img_stream)
+}
+
+fn crop_pixmap_uv(pm: &Pixmap, crop_uv: [f32; 4]) -> Option<Pixmap> {
+    let pw = pm.width();
+    let ph = pm.height();
+    let x0 = ((crop_uv[0] * pw as f32).floor() as u32).min(pw.saturating_sub(1));
+    let y0 = ((crop_uv[1] * ph as f32).floor() as u32).min(ph.saturating_sub(1));
+    let x1 = ((crop_uv[2] * pw as f32).ceil() as u32).clamp(x0 + 1, pw);
+    let y1 = ((crop_uv[3] * ph as f32).ceil() as u32).clamp(y0 + 1, ph);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if x0 == 0 && y0 == 0 && cw == pw && ch == ph {
+        return None;
+    }
+    let mut out = Pixmap::new(cw, ch)?;
+    let src = pm.data();
+    let dst = out.data_mut();
+    let src_stride = (pw as usize) * 4;
+    let dst_stride = (cw as usize) * 4;
+    let x_off = (x0 as usize) * 4;
+    for y in 0..ch as usize {
+        let s0 = (y0 as usize + y) * src_stride + x_off;
+        let d0 = y * dst_stride;
+        dst[d0..d0 + dst_stride].copy_from_slice(&src[s0..s0 + dst_stride]);
+    }
+    Some(out)
+}
+
 fn write_placed_images_into_stream(
     pdf: &mut PdfDoc,
     page: &PageState,
     opts: &ExportOptions,
     out: &mut String,
     xobj_entries: &mut Vec<(String, ObjectId)>,
+    extra_gs_entries: &mut Vec<(String, ObjectId)>,
 ) {
     let bg = if opts.invert_dark {
         opts.dark_paper_bg
@@ -2581,18 +2683,58 @@ fn write_placed_images_into_stream(
         let Ok(mut pm) = Pixmap::decode_png(&pi.png_bytes) else {
             continue;
         };
+        let cuv = pi.normalized_crop_uv();
+        if let Some(cropped) = crop_pixmap_uv(&pm, cuv) {
+            pm = cropped;
+        }
         if opts.invert_dark {
             invert_pixmap_for_dark_theme(&mut pm, opts.dark_paper_bg, opts.dark_paper_fg);
         }
-        let img_id = add_rgb_pixmap_xobject_owned(pdf, pm, bg);
+        let has_alpha = pm.data().chunks_exact(4).any(|px| px[3] < 255);
+        let img_id = if has_alpha {
+            add_rgba_pixmap_xobject_full(pdf, &pm)
+        } else {
+            add_rgb_pixmap_xobject_owned(pdf, pm, bg)
+        };
         let name = format!("CovImg{idx}");
         let (x0, y_top) = to_pdf_xy(page, pi.rect.x, pi.rect.y);
         let y_bot = y_top - pi.rect.h;
-        let _ = writeln!(
-            out,
-            "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /{} Do Q",
-            pi.rect.w, pi.rect.h, x0, y_bot, name
-        );
+        let opacity = pi.opacity.clamp(0.05, 1.0);
+        let gs_prefix = if opacity < 0.998 {
+            let gs_name = format!("CovImgGS{idx}");
+            let gs_id = pdf.add_object(dictionary! {
+                "Type" => "ExtGState",
+                "ca" => opacity,
+                "CA" => opacity,
+            });
+            extra_gs_entries.push((gs_name.clone(), gs_id));
+            format!("/{gs_name} gs ")
+        } else {
+            String::new()
+        };
+        if pi.rotation_deg.abs() > 0.01 {
+            let cx = x0 + pi.rect.w * 0.5;
+            let cy = y_bot + pi.rect.h * 0.5;
+            let theta = (-pi.rotation_deg).to_radians();
+            let (sin_t, cos_t) = theta.sin_cos();
+            let a = pi.rect.w * cos_t;
+            let b = pi.rect.w * sin_t;
+            let c = -pi.rect.h * sin_t;
+            let d = pi.rect.h * cos_t;
+            let e = cx - 0.5 * (a + c);
+            let f = cy - 0.5 * (b + d);
+            let _ = writeln!(
+                out,
+                "q {}{:.4} {:.4} {:.4} {:.4} {:.3} {:.3} cm /{} Do Q",
+                gs_prefix, a, b, c, d, e, f, name
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "q {}{:.2} 0 0 {:.2} {:.2} {:.2} cm /{} Do Q",
+                gs_prefix, pi.rect.w, pi.rect.h, x0, y_bot, name
+            );
+        }
         xobj_entries.push((name, img_id));
     }
 }

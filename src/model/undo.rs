@@ -115,6 +115,12 @@ pub enum UndoAction {
         dx: f32,
         dy: f32,
     },
+    /// Replaces placed images in-place (used for scale, rotate, crop_uv, opacity, reset crop).
+    ReplacePlacedImages {
+        page_index: usize,
+        old_images: Vec<PlacedImage>,
+        new_images: Vec<PlacedImage>,
+    },
     SetMargins {
         changes: Vec<(usize, MarginExpansion, MarginExpansion)>,
     },

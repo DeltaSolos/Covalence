@@ -8,8 +8,14 @@ use tiny_skia::{
     StrokeDash, Transform,
 };
 
+use crate::app::recent::{FolderSearchHit, QuickSwitcherFileItem};
+use crate::app::signatures::SavedSignature;
 use crate::app::stamps::StampIcon;
-use crate::app::{selection_handle_rects, LaserTrail, SelectMode, SelectionHandle};
+use crate::app::{
+    image_crop_handle_rects, selection_handle_rects, LaserTrail, QuickSwitcherTab, SelectMode,
+    SelectionHandle,
+};
+use crate::engine::diff::{DiffChangeKind, DiffViewMode, PageTextDiff, VisualPageDiff};
 use crate::engine::grammar::{check_text, CheckLanguage, IssueKind};
 use crate::model::{
     eval_pressure_curve, Document, FieldId, FieldType, FillableField, FontFamilyHint,
@@ -209,6 +215,12 @@ pub enum QuickActionKind {
     FormatUnderline,
     FormatStrike,
     TextColor(usize),
+    ImageOpacityDec,
+    ImageOpacityLabel,
+    ImageOpacityInc,
+    ImageCropToggle,
+    ImageCropReset,
+    ImageDelete,
 }
 
 impl QuickActionKind {
@@ -237,6 +249,12 @@ impl QuickActionKind {
             Self::FormatUnderline => "U",
             Self::FormatStrike => "S",
             Self::TextColor(_) => "",
+            Self::ImageOpacityDec => "-",
+            Self::ImageOpacityLabel => "100%",
+            Self::ImageOpacityInc => "+",
+            Self::ImageCropToggle => "Crop",
+            Self::ImageCropReset => "Reset Crop",
+            Self::ImageDelete => "Delete",
         }
     }
 
@@ -419,6 +437,7 @@ pub enum RightInspectorHit {
     FontSizeInc,
     StampPick(usize),
     StampAdd,
+    SignatureOpen,
     StampEdit(usize),
     StampDelete(usize),
     PageJump(usize),
@@ -673,6 +692,25 @@ pub struct RenderExtras<'a> {
     pub layers_panel_open: bool,
     pub renaming_layer_id: Option<u32>,
     pub renaming_layer_text: &'a str,
+    /// Placed image selection state (#12): crop mode & opacity % label for Quick Actions.
+    pub image_crop_mode: bool,
+    pub selected_image_opacity_pct: u8,
+    /// Fuzzy Recent-Files Switcher & Cross-Document Folder Search modal (#15).
+    pub quick_switcher_open: bool,
+    pub quick_switcher_tab: QuickSwitcherTab,
+    pub quick_switcher_query: &'a str,
+    pub quick_switcher_selected: usize,
+    pub quick_switcher_scroll: usize,
+    pub quick_switcher_files: &'a [QuickSwitcherFileItem],
+    pub folder_search_hits: &'a [FolderSearchHit],
+    pub folder_search_in_progress: bool,
+    /// Vector Signing Pad modal & saved signatures library (#20).
+    pub signature_pad_open: bool,
+    pub signature_pad_strokes: &'a [Stroke],
+    pub signature_pad_active_stroke: Option<&'a Stroke>,
+    pub signature_pad_color: [u8; 4],
+    pub signature_pad_name: &'a str,
+    pub saved_signatures: &'a [SavedSignature],
 }
 
 impl Default for RenderExtras<'_> {
@@ -757,6 +795,22 @@ impl Default for RenderExtras<'_> {
             layers_panel_open: false,
             renaming_layer_id: None,
             renaming_layer_text: "",
+            image_crop_mode: false,
+            selected_image_opacity_pct: 100,
+            quick_switcher_open: false,
+            quick_switcher_tab: QuickSwitcherTab::Files,
+            quick_switcher_query: "",
+            quick_switcher_selected: 0,
+            quick_switcher_scroll: 0,
+            quick_switcher_files: &[],
+            folder_search_hits: &[],
+            folder_search_in_progress: false,
+            signature_pad_open: false,
+            signature_pad_strokes: &[],
+            signature_pad_active_stroke: None,
+            signature_pad_color: [20, 22, 26, 255],
+            signature_pad_name: "",
+            saved_signatures: &[],
         }
     }
 }
@@ -2313,6 +2367,12 @@ pub fn quick_action_bar_hit_rects(
             QuickActionKind::FormatUnderline => 22.0,
             QuickActionKind::FormatStrike => 22.0,
             QuickActionKind::TextColor(_) => 18.0,
+            QuickActionKind::ImageOpacityDec => 22.0,
+            QuickActionKind::ImageOpacityLabel => 42.0,
+            QuickActionKind::ImageOpacityInc => 22.0,
+            QuickActionKind::ImageCropToggle => 44.0,
+            QuickActionKind::ImageCropReset => 72.0,
+            QuickActionKind::ImageDelete => 50.0,
         }
     };
 
@@ -3362,6 +3422,8 @@ impl Canvas for TinySkiaCanvas {
             && !state.extras.close_confirm_open
             && !state.extras.bookmark_editor_open
             && !state.extras.layers_panel_open
+            && !state.extras.quick_switcher_open
+            && !state.extras.signature_pad_open
             && state.extras.crop_choice_popover.is_none()
             && state.extras.pending_crop_outward_preview.is_none()
             && state.extras.hovered_inspector_page.is_none()
@@ -3965,7 +4027,7 @@ impl Canvas for TinySkiaCanvas {
                     state.page_tiles,
                 );
 
-                // Embedded Snip / Placed PNG images on the page (including auto-expanded right margin!)
+                // Embedded Snip / Placed PNG/JPEG/SVG images on the page (rotation, crop_uv, opacity & Dark Invert!)
                 draw_placed_images(
                     page_scene_pixmap,
                     decoded_placed_images,
@@ -3974,6 +4036,8 @@ impl Canvas for TinySkiaCanvas {
                     page,
                     proj,
                     None,
+                    state.extras.invert_paper,
+                    theme,
                 );
 
                 // Browser-style translucent text selection highlight (over PDF tile so text stays crisp)
@@ -4232,6 +4296,16 @@ impl Canvas for TinySkiaCanvas {
             draw_layers_panel(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
         }
 
+        // 6h. Centered Fuzzy Quick Switcher & Cross-Document Folder Search modal (#15)
+        if state.extras.quick_switcher_open {
+            draw_quick_switcher_modal(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
+        }
+
+        // 6i. Centered Vector Signing Pad & Saved Signatures modal (#20)
+        if state.extras.signature_pad_open {
+            draw_signature_pad_modal(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
+        }
+
         // 7. Centered scrollable `:help` modal overlay
         if state.help_open {
             draw_help_modal(base_pixmap, font_atlas, logical_w, logical_h, sf, state);
@@ -4387,6 +4461,8 @@ impl TinySkiaCanvas {
             page,
             proj,
             clip_page_rect,
+            state.extras.invert_paper,
+            theme,
         );
         if state.text_selection_page == Some(page_idx) && !state.text_selection_rects.is_empty() {
             let sel_col = with_alpha(theme.accent, 88);
@@ -5713,6 +5789,19 @@ fn compute_page_base_key(page_idx: usize, sf: f32, state: &RenderState<'_>) -> u
     if let Some(pg) = state.doc.pages.get(page_idx) {
         pg.rotation_deg.hash(&mut h);
         pg.placed_images.len().hash(&mut h);
+        for im in &pg.placed_images {
+            im.id.hash(&mut h);
+            im.rect.x.to_bits().hash(&mut h);
+            im.rect.y.to_bits().hash(&mut h);
+            im.rect.w.to_bits().hash(&mut h);
+            im.rect.h.to_bits().hash(&mut h);
+            im.rotation_deg.to_bits().hash(&mut h);
+            im.opacity.to_bits().hash(&mut h);
+            for uv in im.crop_uv {
+                uv.to_bits().hash(&mut h);
+            }
+            im.layer_id.hash(&mut h);
+        }
         pg.crop.left.to_bits().hash(&mut h);
         pg.crop.right.to_bits().hash(&mut h);
         pg.crop.top.to_bits().hash(&mut h);
@@ -6114,6 +6203,28 @@ fn compute_chrome_key(phys_w: u32, phys_h: u32, sf: f32, state: &RenderState<'_>
         }
         state.extras.renaming_layer_id.hash(&mut h);
         state.extras.renaming_layer_text.hash(&mut h);
+    }
+    state.extras.quick_switcher_open.hash(&mut h);
+    if state.extras.quick_switcher_open {
+        state.extras.quick_switcher_tab.hash(&mut h);
+        state.extras.quick_switcher_query.hash(&mut h);
+        state.extras.quick_switcher_selected.hash(&mut h);
+        state.extras.quick_switcher_scroll.hash(&mut h);
+        state.extras.quick_switcher_files.len().hash(&mut h);
+        state.extras.folder_search_hits.len().hash(&mut h);
+        state.extras.folder_search_in_progress.hash(&mut h);
+    }
+    state.extras.signature_pad_open.hash(&mut h);
+    if state.extras.signature_pad_open {
+        state.extras.signature_pad_strokes.len().hash(&mut h);
+        state
+            .extras
+            .signature_pad_active_stroke
+            .map(|s| s.points.len())
+            .hash(&mut h);
+        state.extras.signature_pad_color.hash(&mut h);
+        state.extras.signature_pad_name.hash(&mut h);
+        state.extras.saved_signatures.len().hash(&mut h);
     }
 
     state.selected_strokes.hash(&mut h);
@@ -6969,7 +7080,9 @@ pub fn invert_pixmap_for_dark_theme(pm: &mut Pixmap, dark_bg: [u8; 4], dark_fg: 
     }
 }
 
-/// Renders PNG images placed on the page (e.g. Region Snip -> Place Right) using a bounded decode cache.
+/// Renders placed images (PNG/JPEG/WebP/BMP/SVG) on the page with rotation, `crop_uv`,
+/// `opacity`, and Dark Invert support using a bounded decode cache.
+#[allow(clippy::too_many_arguments)]
 fn draw_placed_images(
     pixmap: &mut Pixmap,
     cache: &mut Vec<((usize, String), Pixmap)>,
@@ -6978,6 +7091,8 @@ fn draw_placed_images(
     page: &PageState,
     proj: PageProjector,
     clip_page_rect: Option<Rect>,
+    invert_paper: bool,
+    theme: &Theme,
 ) {
     if page.placed_images.is_empty() {
         return;
@@ -6988,12 +7103,25 @@ fn draw_placed_images(
             continue;
         }
         if let Some(cr) = clip_page_rect {
-            if !img.rect.intersects(&cr) {
+            let expand = if img.rotation_deg.abs() > 0.01 {
+                img.rect.w.max(img.rect.h) * 0.5
+            } else {
+                0.0
+            };
+            if !img.rect.inflate(expand).intersects(&cr) {
                 continue;
             }
         }
         let sr = proj.rect(img.rect);
-        if sr.w < 1.0 || sr.h < 1.0 || !sr.intersects(&pm_rect) {
+        if sr.w < 1.0 || sr.h < 1.0 {
+            continue;
+        }
+        let pad_rot = if img.rotation_deg.abs() > 0.01 {
+            sr.w.max(sr.h) * 0.5
+        } else {
+            0.0
+        };
+        if !sr.inflate(pad_rot).intersects(&pm_rect) {
             continue;
         }
         let pos = if let Some(p) = cache
@@ -7016,19 +7144,74 @@ fn draw_placed_images(
             })
         };
         if let Some(idx) = pos {
-            let src = &cache[idx].1;
-            let sx = sr.w / src.width().max(1) as f32;
-            let sy = sr.h / src.height().max(1) as f32;
+            let src_full = &cache[idx].1;
+            let cuv = img.normalized_crop_uv();
+            let cropped_buf: Option<Pixmap> = if img.is_cropped() {
+                crop_pixmap_by_uv(src_full, cuv)
+            } else {
+                None
+            };
+            let base_ref: &Pixmap = cropped_buf.as_ref().unwrap_or(src_full);
+            let dark_buf: Option<Pixmap> = if invert_paper {
+                let mut inv = base_ref.clone();
+                invert_pixmap_for_dark_theme(&mut inv, theme.window_bg, theme.fg);
+                Some(inv)
+            } else {
+                None
+            };
+            let draw_src: &Pixmap = dark_buf.as_ref().unwrap_or(base_ref);
+            let sx = sr.w / draw_src.width().max(1) as f32;
+            let sy = sr.h / draw_src.height().max(1) as f32;
             let paint = PixmapPaint {
-                opacity: 1.0,
+                opacity: img.opacity.clamp(0.05, 1.0),
                 quality: FilterQuality::Bilinear,
                 blend_mode: BlendMode::SourceOver,
             };
-            let xf = Transform::from_scale(sx, sy).post_translate(sr.x, sr.y);
-            pixmap.draw_pixmap(0, 0, src.as_ref(), &paint, xf, None);
-            stroke_rect(pixmap, sr, [120, 130, 145, 160], 0.9 * proj.sf, None);
+            let mut xf = Transform::from_scale(sx, sy).post_translate(sr.x, sr.y);
+            if img.rotation_deg.abs() > 0.01 {
+                let c = sr.center();
+                xf = xf.post_rotate_at(img.rotation_deg, c.x, c.y);
+            }
+            pixmap.draw_pixmap(0, 0, draw_src.as_ref(), &paint, xf, None);
+            if img.rotation_deg.abs() <= 0.01 {
+                stroke_rect(
+                    pixmap,
+                    sr,
+                    [
+                        120,
+                        130,
+                        145,
+                        (110.0 * img.opacity.clamp(0.05, 1.0)).round() as u8,
+                    ],
+                    0.8 * proj.sf,
+                    None,
+                );
+            }
         }
     }
+}
+
+fn crop_pixmap_by_uv(pm: &Pixmap, cuv: [f32; 4]) -> Option<Pixmap> {
+    let pw = pm.width();
+    let ph = pm.height();
+    let x0 = ((cuv[0] * pw as f32).floor() as u32).min(pw.saturating_sub(1));
+    let y0 = ((cuv[1] * ph as f32).floor() as u32).min(ph.saturating_sub(1));
+    let x1 = ((cuv[2] * pw as f32).ceil() as u32).clamp(x0 + 1, pw);
+    let y1 = ((cuv[3] * ph as f32).ceil() as u32).clamp(y0 + 1, ph);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut out = Pixmap::new(cw, ch)?;
+    let src = pm.data();
+    let dst = out.data_mut();
+    let src_stride = (pw as usize) * 4;
+    let dst_stride = (cw as usize) * 4;
+    let x_off = (x0 as usize) * 4;
+    for y in 0..ch as usize {
+        let s0 = (y0 as usize + y) * src_stride + x_off;
+        let d0 = y * dst_stride;
+        dst[d0..d0 + dst_stride].copy_from_slice(&src[s0..s0 + dst_stride]);
+    }
+    Some(out)
 }
 
 fn decode_png_to_pixmap(bytes: &[u8]) -> Option<Pixmap> {
@@ -7060,7 +7243,11 @@ fn draw_dynamic_overlays(
         Some(vp.page_to_screen_in_doc(state.doc, state.hover_page_index, hpos))
     });
 
-    let modals_open = state.settings_open || state.help_open || state.extras.pressure_curve_open;
+    let modals_open = state.settings_open
+        || state.help_open
+        || state.extras.pressure_curve_open
+        || state.extras.quick_switcher_open
+        || state.extras.signature_pad_open;
     let any_popup_open = modals_open
         || state.extras.pages_open
         || state.extras.stamps_open
@@ -7307,6 +7494,14 @@ fn draw_dynamic_overlays(
                         } else {
                             fill_rect(pixmap, hr, theme.window_bg);
                             stroke_rect(pixmap, hr, theme.accent, 1.4 * sf, None);
+                        }
+                    }
+                    // 4 crisp edge crop bars when image crop mode is active (#12)
+                    if state.extras.image_crop_mode {
+                        for (_ckind, chr_page) in image_crop_handle_rects(sel_bb, state.zoom) {
+                            let chr = proj.rect(chr_page);
+                            fill_rect(pixmap, chr, theme.accent);
+                            stroke_rect(pixmap, chr, theme.window_bg, 1.0 * sf, None);
                         }
                     }
                     // Live rotation angle badge while dragging the rotation knob
@@ -10152,10 +10347,15 @@ fn draw_quick_action_bar(
             QuickActionKind::FormatUnderline => state.extras.active_text_underline,
             QuickActionKind::FormatStrike => state.extras.active_text_strikethrough,
             QuickActionKind::FontDropdown => state.extras.font_dropdown_open,
+            QuickActionKind::ImageCropToggle => state.extras.image_crop_mode,
             _ => false,
         };
+        let is_danger = hit.action == QuickActionKind::ImageDelete;
         if hovered || is_active_fmt {
-            fill_rect(pixmap, br, theme.accent);
+            fill_rect(pixmap, br, if is_danger { theme.error } else { theme.accent });
+        } else if is_danger {
+            fill_rect(pixmap, br, with_alpha(theme.error, 36));
+            stroke_rect(pixmap, br, with_alpha(theme.error, 180), 0.9 * sf, None);
         } else if is_ai {
             fill_rect(pixmap, br, with_alpha(theme.accent, 42));
             stroke_rect(pixmap, br, with_alpha(theme.accent, 180), 0.9 * sf, None);
@@ -10164,7 +10364,9 @@ fn draw_quick_action_bar(
             stroke_rect(pixmap, br, with_alpha(theme.border, 175), 0.8 * sf, None);
         }
         let fg = if hovered || is_active_fmt {
-            contrast_text(theme.accent)
+            contrast_text(if is_danger { theme.error } else { theme.accent })
+        } else if is_danger {
+            theme.error
         } else if is_ai {
             theme.accent
         } else {
@@ -10181,6 +10383,9 @@ fn draw_quick_action_bar(
                 (br.w - 16.0 * sf).max(14.0 * sf),
             );
             dyn_lbl = format!("{short} v");
+            &dyn_lbl
+        } else if hit.action == QuickActionKind::ImageOpacityLabel {
+            dyn_lbl = format!("{}%", state.extras.selected_image_opacity_pct);
             &dyn_lbl
         } else {
             hit.action.label()
@@ -16813,9 +17018,13 @@ pub fn right_inspector_hit_rects_for_tool(
         });
     }
 
-    // Section 4: STAMPS (header has `[+]` add button; user custom stamps with inline `[Edit]` & `[x]`)
+    // Section 4: STAMPS (header has `[Sign]` + `[+]` buttons; saved signatures + user stamps)
     {
         let sh = sections[4].header;
+        hits.push(RightInspectorHitRect {
+            rect: Rect::new(sh.right() - 54.0, sh.y + 1.0, 33.0, 16.0),
+            action: RightInspectorHit::SignatureOpen,
+        });
         hits.push(RightInspectorHitRect {
             rect: Rect::new(sh.right() - 18.0, sh.y + 1.0, 18.0, 16.0),
             action: RightInspectorHit::StampAdd,
@@ -17153,6 +17362,7 @@ fn right_inspector_tooltip(
             .map(|s| format!("Delete stamp '{}'", s.name)),
         RightInspectorHit::PageJump(i) => Some(format!("Jump to Page {}", i + 1)),
         RightInspectorHit::PageRotateCcw(i) => Some(format!("Rotate Page {} -90 deg", i + 1)),
+        RightInspectorHit::SignatureOpen => Some("Open Signing Pad & saved signatures (:sign)".into()),
         RightInspectorHit::PageRotateCw(i) => Some(format!("Rotate Page {} +90 deg", i + 1)),
         RightInspectorHit::PageInsertAfter(i) => Some(format!("Insert Blank Page after p.{}", i + 1)),
         RightInspectorHit::PageDelete(i) => Some(format!("Delete Blank Page {}", i + 1)),
@@ -18474,6 +18684,24 @@ fn draw_right_inspector_at(
                     br.y + (br.h + basc) * 0.5 - sf,
                     bpx,
                     fg,
+                );
+            }
+            RightInspectorHit::SignatureOpen => {
+                fill_rect(pixmap, br, with_alpha(theme.surface, 200));
+                stroke_rect(pixmap, br, theme.border, 0.85 * sf, None);
+                let lpx = 7.8 * sf;
+                let (lasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Sans, lpx);
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, "Sign", lpx);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Sans,
+                    "Sign",
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + lasc) * 0.5 - sf,
+                    lpx,
+                    theme.accent,
                 );
             }
             RightInspectorHit::StampAdd => {
@@ -21813,6 +22041,1300 @@ impl TinySkiaCanvas {
 
         rgba_to_bgra_slice(&mut buf[..needed], pm.data());
         DamageRect::full(phys_w, phys_h)
+    }
+
+    /// Renders full PDF Diff Mode (#18): crisp 0px top diff toolbar (between Left Rail and Right
+    /// Inspector, never overlapping chrome or bottom statusline), paired Side-by-Side / Overlay /
+    /// Text Diff viewports with clustered red/green change boxes and translucent word highlights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_diff_frame(
+        &mut self,
+        buf: &mut [u8],
+        phys_w: u32,
+        phys_h: u32,
+        state: &RenderState<'_>,
+        diff_in: &DiffRenderInput<'_>,
+    ) -> DamageRect {
+        let needed = (phys_w as usize) * (phys_h as usize) * 4;
+        if phys_w == 0 || phys_h == 0 || buf.len() < needed {
+            return DamageRect::empty();
+        }
+        let sf = state.scale_factor.max(0.5);
+        let logical_w = phys_w as f32 / sf;
+        let logical_h = phys_h as f32 / sf;
+        let theme = state.theme;
+
+        let Some(mut pm) = Pixmap::new(phys_w, phys_h) else {
+            return DamageRect::empty();
+        };
+        let bg_c = Color::from_rgba8(
+            theme.canvas_bg[0],
+            theme.canvas_bg[1],
+            theme.canvas_bg[2],
+            theme.canvas_bg[3],
+        );
+        pm.fill(bg_c);
+
+        let left_r = if state.extras.use_docked_chrome && state.extras.show_left_rail {
+            let (lp, _tab) = left_rail_panel_and_tab_rects(logical_w, logical_h, state.toolbar_folded);
+            if state.toolbar_folded { 24.0 } else { lp.right() }
+        } else {
+            0.0
+        };
+        let right_l = if state.extras.use_docked_chrome && !state.extras.right_panel_popped_out {
+            let (rp, _tab) = right_inspector_panel_and_tab_rects(
+                logical_w,
+                logical_h,
+                state.extras.right_panel_folded,
+                state.extras.right_panel_width,
+                false,
+                state.extras.right_panel_float_size,
+            );
+            if state.extras.right_panel_folded {
+                logical_w - 24.0
+            } else {
+                rp.x
+            }
+        } else {
+            logical_w
+        };
+
+        let (tb_rect, tb_hits) = diff_toolbar_hit_rects(logical_w, left_r, right_l);
+        let content_top = tb_rect.bottom() + 8.0;
+        let content_bot = (logical_h - STATUSLINE_HEIGHT - 8.0).max(content_top + 60.0);
+        let content_x = left_r + 10.0;
+        let content_w = (right_l - left_r - 20.0).max(160.0);
+        let content_h = (content_bot - content_top).max(100.0);
+        let font_atlas = &self.font_atlas;
+
+        // Render diff pages inside [content_x..content_x+content_w, content_top..content_bot]
+        if let Some(vd) = diff_in.visual_diff {
+            let aspect = vd.height.max(1) as f32 / vd.width.max(1) as f32;
+            match diff_in.view_mode {
+                DiffViewMode::Overlay => {
+                    let hdr_h = 20.0;
+                    let avail_h = (content_h - hdr_h - 6.0).max(40.0);
+                    let mut pw = (content_w * 0.92 * diff_in.zoom).min(content_w);
+                    let mut ph = pw * aspect;
+                    if ph > avail_h {
+                        ph = avail_h;
+                        pw = (ph / aspect).min(content_w);
+                    }
+                    let px = content_x + (content_w - pw) * 0.5 + diff_in.pan_x;
+                    let py = content_top + hdr_h + 4.0 + (avail_h - ph) * 0.5 + diff_in.pan_y;
+                    let card_l = Rect::new(px, py, pw, ph);
+                    let card = scale_rect(card_l, sf);
+
+                    // Overlay header strip
+                    let hdr_l = Rect::new(px, py - hdr_h, pw, hdr_h);
+                    let hdr = scale_rect(hdr_l, sf);
+                    fill_rect(&mut pm, hdr, with_alpha(theme.surface, 235));
+                    stroke_rect(&mut pm, hdr, theme.border, 0.85 * sf, None);
+                    let title = format!(
+                        "OVERLAY  p.{}/{}   Red: Removed ({})   Green: Added ({})",
+                        diff_in.page_index + 1,
+                        diff_in.page_count,
+                        diff_in.left_name,
+                        diff_in.right_name
+                    );
+                    let tpx = 9.0 * sf;
+                    let (tasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, tpx);
+                    let tlbl = truncate_text_to_width(
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        &title,
+                        tpx,
+                        (hdr.w - 12.0 * sf).max(20.0),
+                    );
+                    {
+                        let mut pmut = pm.as_mut();
+                        draw_text_rgba(
+                            &mut pmut,
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            tlbl,
+                            hdr.x + 6.0 * sf,
+                            hdr.y + (hdr.h + tasc) * 0.5 - sf,
+                            tpx,
+                            theme.fg,
+                        );
+                    }
+
+                    blit_rgba_scaled_into_pixmap(&mut pm, &vd.overlay_rgba, vd.width, vd.height, card);
+                    stroke_rect(&mut pm, card, theme.border, 1.0 * sf, None);
+                    draw_diff_change_boxes(&mut pm, card, &vd.change_boxes, sf, true, true);
+                }
+                DiffViewMode::SideBySide | DiffViewMode::TextDiff => {
+                    let gap = 12.0;
+                    let hdr_h = 20.0;
+                    let pane_w = ((content_w - gap) * 0.5).max(80.0);
+                    let avail_h = (content_h - hdr_h - 6.0).max(40.0);
+                    let mut pw = pane_w * diff_in.zoom.min(1.5);
+                    let mut ph = pw * aspect;
+                    if ph > avail_h {
+                        ph = avail_h;
+                        pw = (ph / aspect).min(pane_w);
+                    }
+                    let total_pair_w = pw * 2.0 + gap;
+                    let start_x = content_x + (content_w - total_pair_w) * 0.5 + diff_in.pan_x;
+                    let start_y = content_top + hdr_h + 4.0 + (avail_h - ph) * 0.5 + diff_in.pan_y;
+
+                    let left_card = scale_rect(Rect::new(start_x, start_y, pw, ph), sf);
+                    let right_card = scale_rect(Rect::new(start_x + pw + gap, start_y, pw, ph), sf);
+
+                    // Left & Right headers
+                    for (is_right, card_l, name, badge_col) in [
+                        (
+                            false,
+                            Rect::new(start_x, start_y - hdr_h, pw, hdr_h),
+                            format!("A: {}  (p.{})", diff_in.left_name, diff_in.page_index + 1),
+                            [220, 62, 68, 255],
+                        ),
+                        (
+                            true,
+                            Rect::new(start_x + pw + gap, start_y - hdr_h, pw, hdr_h),
+                            format!("B: {}  (p.{})", diff_in.right_name, diff_in.page_index + 1),
+                            [42, 184, 96, 255],
+                        ),
+                    ] {
+                        let hr = scale_rect(card_l, sf);
+                        fill_rect(&mut pm, hr, with_alpha(theme.surface, 235));
+                        stroke_rect(&mut pm, hr, theme.border, 0.85 * sf, None);
+                        fill_rect(&mut pm, Rect::new(hr.x, hr.y, 3.0 * sf, hr.h), badge_col);
+                        let tpx = 9.0 * sf;
+                        let (tasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, tpx);
+                        let suffix = if diff_in.view_mode == DiffViewMode::TextDiff {
+                            if let Some(td) = diff_in.text_diff {
+                                if is_right {
+                                    format!("  +{} words", td.added_words.len())
+                                } else {
+                                    format!("  -{} words", td.removed_words.len())
+                                }
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let full_lbl = format!("{name}{suffix}");
+                        let lbl = truncate_text_to_width(
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            &full_lbl,
+                            tpx,
+                            (hr.w - 14.0 * sf).max(20.0),
+                        );
+                        let mut pmut = pm.as_mut();
+                        draw_text_rgba(
+                            &mut pmut,
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            lbl,
+                            hr.x + 8.0 * sf,
+                            hr.y + (hr.h + tasc) * 0.5 - sf,
+                            tpx,
+                            theme.fg,
+                        );
+                    }
+
+                    blit_rgba_scaled_into_pixmap(&mut pm, &vd.left_rgba, vd.width, vd.height, left_card);
+                    blit_rgba_scaled_into_pixmap(&mut pm, &vd.right_rgba, vd.width, vd.height, right_card);
+                    stroke_rect(&mut pm, left_card, theme.border, 1.0 * sf, None);
+                    stroke_rect(&mut pm, right_card, theme.border, 1.0 * sf, None);
+
+                    if diff_in.view_mode == DiffViewMode::SideBySide {
+                        draw_diff_change_boxes(&mut pm, left_card, &vd.change_boxes, sf, true, false);
+                        draw_diff_change_boxes(&mut pm, right_card, &vd.change_boxes, sf, false, true);
+                    } else if let Some(td) = diff_in.text_diff {
+                        // Text Diff: translucent red highlights on Left removed words, green on Right added words!
+                        let (lw_pt, lh_pt) = diff_in.left_page_size_pt;
+                        let (rw_pt, rh_pt) = diff_in.right_page_size_pt;
+                        for r in &td.removed_rects {
+                            let sr = Rect::new(
+                                left_card.x + (r.x / lw_pt.max(1.0)) * left_card.w,
+                                left_card.y + (r.y / lh_pt.max(1.0)) * left_card.h,
+                                (r.w / lw_pt.max(1.0)) * left_card.w,
+                                (r.h / lh_pt.max(1.0)) * left_card.h,
+                            );
+                            fill_rect(&mut pm, sr, [224, 48, 56, 86]);
+                            stroke_rect(&mut pm, sr, [224, 48, 56, 210], 1.0 * sf, None);
+                        }
+                        for r in &td.added_rects {
+                            let sr = Rect::new(
+                                right_card.x + (r.x / rw_pt.max(1.0)) * right_card.w,
+                                right_card.y + (r.y / rh_pt.max(1.0)) * right_card.h,
+                                (r.w / rw_pt.max(1.0)) * right_card.w,
+                                (r.h / rh_pt.max(1.0)) * right_card.h,
+                            );
+                            fill_rect(&mut pm, sr, [34, 178, 86, 86]);
+                            stroke_rect(&mut pm, sr, [34, 178, 86, 210], 1.0 * sf, None);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Draw chrome rails & bottom statusline so Diff Mode matches the app's exact 0px look
+        if state.extras.use_docked_chrome && state.extras.show_left_rail {
+            draw_left_tool_rail_at(&mut pm, font_atlas, logical_w, logical_h, sf, state, 0.0, 0.0);
+        }
+        if state.extras.use_docked_chrome {
+            draw_right_inspector_at(&mut pm, font_atlas, logical_w, logical_h, sf, state, 0.0, 0.0);
+        }
+        draw_statusline(&mut pm, font_atlas, logical_w, logical_h, sf, state);
+
+        // Draw top Diff Toolbar cleanly between Left Rail and Right Inspector
+        draw_diff_toolbar(
+            &mut pm,
+            font_atlas,
+            tb_rect,
+            &tb_hits,
+            diff_in,
+            state.hover_screen_pos,
+            theme,
+            sf,
+        );
+
+        rgba_to_bgra_slice(&mut buf[..needed], pm.data());
+        DamageRect::full(phys_w, phys_h)
+    }
+}
+
+// ============================================================================
+// Phase 4 UI Hit-Rects & Renderers (#15 Quick Switcher, #18 Diff, #20 Sign Pad)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickSwitcherHit {
+    TabFiles,
+    TabFolderSearch,
+    Close,
+    Row(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuickSwitcherHitRect {
+    pub rect: Rect,
+    pub action: QuickSwitcherHit,
+}
+
+/// Computes `(modal_rect, hits)` for the centered 0px Quick Switcher / Cross-Document Search modal (#15).
+pub fn quick_switcher_hit_rects(
+    logical_w: f32,
+    logical_h: f32,
+    item_count: usize,
+    scroll: usize,
+    is_folder_search: bool,
+) -> (Rect, Vec<QuickSwitcherHitRect>) {
+    let mw = (logical_w - 80.0).clamp(380.0, 620.0);
+    let mh = (logical_h - STATUSLINE_HEIGHT - 80.0).clamp(260.0, 420.0);
+    let mx = ((logical_w - mw) * 0.5).max(8.0);
+    let my = ((logical_h - STATUSLINE_HEIGHT - mh) * 0.42).max(16.0);
+    let modal = Rect::new(mx, my, mw, mh);
+
+    let mut hits = Vec::new();
+    let pad = 12.0_f32;
+    let tab_y = my + 10.0;
+    let tab_h = 24.0;
+    hits.push(QuickSwitcherHitRect {
+        rect: Rect::new(mx + pad, tab_y, 78.0, tab_h),
+        action: QuickSwitcherHit::TabFiles,
+    });
+    hits.push(QuickSwitcherHitRect {
+        rect: Rect::new(mx + pad + 84.0, tab_y, 122.0, tab_h),
+        action: QuickSwitcherHit::TabFolderSearch,
+    });
+    hits.push(QuickSwitcherHitRect {
+        rect: Rect::new(mx + mw - pad - 24.0, tab_y, 24.0, tab_h),
+        action: QuickSwitcherHit::Close,
+    });
+
+    let list_y = my + 78.0;
+    let list_bot = my + mh - 28.0;
+    let row_h = if is_folder_search { 40.0 } else { 28.0 };
+    let gap = 3.0;
+    let mut cy = list_y;
+    for idx in scroll..item_count {
+        if cy + row_h > list_bot {
+            break;
+        }
+        hits.push(QuickSwitcherHitRect {
+            rect: Rect::new(mx + pad, cy, mw - pad * 2.0, row_h),
+            action: QuickSwitcherHit::Row(idx),
+        });
+        cy += row_h + gap;
+    }
+
+    (modal, hits)
+}
+
+fn draw_quick_switcher_modal(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    logical_w: f32,
+    logical_h: f32,
+    sf: f32,
+    state: &RenderState<'_>,
+) {
+    let theme = state.theme;
+    let is_folder = state.extras.quick_switcher_tab == QuickSwitcherTab::FolderSearch;
+    let filtered_files = if is_folder {
+        Vec::new()
+    } else {
+        crate::app::recent::filter_quick_switcher_files(
+            state.extras.quick_switcher_files,
+            state.extras.quick_switcher_query,
+        )
+    };
+    let item_count = if is_folder {
+        state.extras.folder_search_hits.len()
+    } else {
+        filtered_files.len()
+    };
+    let (modal_l, hits) = quick_switcher_hit_rects(
+        logical_w,
+        logical_h,
+        item_count,
+        state.extras.quick_switcher_scroll,
+        is_folder,
+    );
+    let modal = scale_rect(modal_l, sf);
+
+    // Subtle modal scrim + sharp 0px modal surface
+    fill_rect(
+        pixmap,
+        Rect::new(0.0, 0.0, logical_w * sf, (logical_h - STATUSLINE_HEIGHT) * sf),
+        [0, 0, 0, 82],
+    );
+    fill_rect(pixmap, modal, with_alpha(theme.window_bg, 250));
+    stroke_rect(pixmap, modal, theme.accent, 1.35 * sf, None);
+
+    let px = 10.0 * sf;
+    let (asc, _, _) = font_atlas.line_metrics(FontFamilyHint::Sans, px);
+    let mpx = 9.0 * sf;
+    let (masc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, mpx);
+
+    // Tabs & close button
+    for hit in &hits {
+        let br = scale_rect(hit.rect, sf);
+        let hovered = state
+            .hover_screen_pos
+            .is_some_and(|p| hit.rect.contains_point(p));
+        match hit.action {
+            QuickSwitcherHit::TabFiles | QuickSwitcherHit::TabFolderSearch => {
+                let active = (hit.action == QuickSwitcherHit::TabFiles && !is_folder)
+                    || (hit.action == QuickSwitcherHit::TabFolderSearch && is_folder);
+                fill_rect(
+                    pixmap,
+                    br,
+                    if active {
+                        theme.accent
+                    } else if hovered {
+                        with_alpha(theme.accent, 38)
+                    } else {
+                        theme.surface
+                    },
+                );
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if active { theme.accent } else { theme.border },
+                    0.9 * sf,
+                    None,
+                );
+                let lbl = if hit.action == QuickSwitcherHit::TabFiles {
+                    "Files"
+                } else {
+                    "Search Folder"
+                };
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, lbl, px);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Sans,
+                    lbl,
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + asc) * 0.5 - sf,
+                    px,
+                    if active {
+                        contrast_text(theme.accent)
+                    } else {
+                        theme.fg
+                    },
+                );
+            }
+            QuickSwitcherHit::Close => {
+                fill_rect(
+                    pixmap,
+                    br,
+                    if hovered { theme.error } else { theme.surface },
+                );
+                stroke_rect(pixmap, br, theme.border, 0.85 * sf, None);
+                let cx = br.x + br.w * 0.5;
+                let cy = br.y + br.h * 0.5;
+                let r = 3.5 * sf;
+                let col = if hovered {
+                    contrast_text(theme.error)
+                } else {
+                    theme.fg
+                };
+                draw_sharp_line(pixmap, Point::new(cx - r, cy - r), Point::new(cx + r, cy + r), col, 1.3 * sf);
+                draw_sharp_line(pixmap, Point::new(cx + r, cy - r), Point::new(cx - r, cy + r), col, 1.3 * sf);
+            }
+            QuickSwitcherHit::Row(idx) => {
+                let selected = idx == state.extras.quick_switcher_selected;
+                fill_rect(
+                    pixmap,
+                    br,
+                    if selected {
+                        with_alpha(theme.accent, 52)
+                    } else if hovered {
+                        with_alpha(theme.accent, 26)
+                    } else {
+                        with_alpha(theme.surface, 175)
+                    },
+                );
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if selected { theme.accent } else { with_alpha(theme.border, 130) },
+                    if selected { 1.1 * sf } else { 0.75 * sf },
+                    None,
+                );
+                if selected {
+                    fill_rect(pixmap, Rect::new(br.x, br.y, 3.0 * sf, br.h), theme.accent);
+                }
+                if !is_folder {
+                    if let Some(item) = filtered_files.get(idx) {
+                        let right_badge = if item.is_open_tab {
+                            "[OPEN]".to_string()
+                        } else if item.page_count > 0 {
+                            format!("{}p", item.page_count)
+                        } else {
+                            item.parent_hint.clone()
+                        };
+                        let rw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &right_badge, mpx);
+                        let avail = (br.w - rw - 24.0 * sf).max(40.0 * sf);
+                        let name = truncate_text_to_width(
+                            font_atlas,
+                            FontFamilyHint::Sans,
+                            &item.file_name,
+                            px,
+                            avail,
+                        );
+                        let mut pm = pixmap.as_mut();
+                        draw_text_rgba(
+                            &mut pm,
+                            font_atlas,
+                            FontFamilyHint::Sans,
+                            name,
+                            br.x + 10.0 * sf,
+                            br.y + (br.h + asc) * 0.5 - sf,
+                            px,
+                            if selected { theme.accent } else { theme.fg },
+                        );
+                        draw_text_rgba(
+                            &mut pm,
+                            font_atlas,
+                            FontFamilyHint::Monospace,
+                            &right_badge,
+                            br.right() - rw - 8.0 * sf,
+                            br.y + (br.h + masc) * 0.5 - sf,
+                            mpx,
+                            if item.is_open_tab { theme.accent } else { theme.fg_muted },
+                        );
+                    }
+                } else if let Some(hit_item) = state.extras.folder_search_hits.get(idx) {
+                    let hdr = format!("{}  p.{}", hit_item.file_name, hit_item.page_index + 1);
+                    let hdr_t = truncate_text_to_width(
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        &hdr,
+                        mpx,
+                        (br.w - 18.0 * sf).max(40.0 * sf),
+                    );
+                    let snip_t = truncate_text_to_width(
+                        font_atlas,
+                        FontFamilyHint::Sans,
+                        &hit_item.snippet,
+                        9.2 * sf,
+                        (br.w - 18.0 * sf).max(40.0 * sf),
+                    );
+                    let mut pm = pixmap.as_mut();
+                    draw_text_rgba(
+                        &mut pm,
+                        font_atlas,
+                        FontFamilyHint::Monospace,
+                        hdr_t,
+                        br.x + 10.0 * sf,
+                        br.y + 14.0 * sf,
+                        mpx,
+                        theme.accent,
+                    );
+                    draw_text_rgba(
+                        &mut pm,
+                        font_atlas,
+                        FontFamilyHint::Sans,
+                        snip_t,
+                        br.x + 10.0 * sf,
+                        br.y + 31.0 * sf,
+                        9.2 * sf,
+                        theme.fg,
+                    );
+                }
+            }
+        }
+    }
+
+    // Search input box
+    let inp_l = Rect::new(modal_l.x + 12.0, modal_l.y + 42.0, modal_l.w - 24.0, 26.0);
+    let inp = scale_rect(inp_l, sf);
+    fill_rect(pixmap, inp, theme.surface);
+    stroke_rect(pixmap, inp, theme.accent, 1.0 * sf, None);
+
+    let placeholder = if is_folder {
+        "Search text across PDFs, notes & sidecars in folder..."
+    } else {
+        "Fuzzy filter recent & folder PDFs..."
+    };
+    let status_txt = if is_folder && state.extras.folder_search_in_progress {
+        "Searching...".to_string()
+    } else {
+        format!("{item_count} results")
+    };
+    let st_w = measure_text_width(font_atlas, FontFamilyHint::Monospace, &status_txt, mpx);
+    {
+        let mut pm = pixmap.as_mut();
+        if state.extras.quick_switcher_query.is_empty() {
+            draw_text_rgba(
+                &mut pm,
+                font_atlas,
+                FontFamilyHint::Sans,
+                placeholder,
+                inp.x + 8.0 * sf,
+                inp.y + (inp.h + asc) * 0.5 - sf,
+                px,
+                theme.fg_muted,
+            );
+        } else {
+            let q_disp = format!("{}|", state.extras.quick_switcher_query);
+            draw_text_rgba(
+                &mut pm,
+                font_atlas,
+                FontFamilyHint::Sans,
+                &q_disp,
+                inp.x + 8.0 * sf,
+                inp.y + (inp.h + asc) * 0.5 - sf,
+                px,
+                theme.fg,
+            );
+        }
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            &status_txt,
+            inp.right() - st_w - 8.0 * sf,
+            inp.y + (inp.h + masc) * 0.5 - sf,
+            mpx,
+            theme.fg_muted,
+        );
+    }
+
+    if item_count == 0 {
+        let empty_msg = if is_folder && state.extras.folder_search_in_progress {
+            "Scanning folder PDFs & sidecars..."
+        } else if is_folder && state.extras.quick_switcher_query.trim().is_empty() {
+            "Type a search term to grep across all PDFs in this folder"
+        } else {
+            "No matching documents found"
+        };
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Sans,
+            empty_msg,
+            modal.x + 18.0 * sf,
+            modal.y + 104.0 * sf,
+            px,
+            theme.fg_muted,
+        );
+    }
+
+    // Footer shortcut legend
+    let footer = "Tab: Switch view   Up/Down: Select   Enter: Open   Esc: Close";
+    let mut pm = pixmap.as_mut();
+    draw_text_rgba(
+        &mut pm,
+        font_atlas,
+        FontFamilyHint::Monospace,
+        footer,
+        modal.x + 12.0 * sf,
+        modal.bottom() - 9.0 * sf,
+        8.4 * sf,
+        theme.fg_muted,
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffToolbarHit {
+    ModeSideBySide,
+    ModeOverlay,
+    ModeTextDiff,
+    PrevChange,
+    NextChange,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiffToolbarHitRect {
+    pub rect: Rect,
+    pub action: DiffToolbarHit,
+}
+
+/// Rendering inputs for PDF Diff Mode (#18).
+pub struct DiffRenderInput<'a> {
+    pub view_mode: DiffViewMode,
+    pub left_name: &'a str,
+    pub right_name: &'a str,
+    pub page_index: usize,
+    pub page_count: usize,
+    pub total_added: usize,
+    pub total_removed: usize,
+    pub changed_pos: (usize, usize),
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub left_page_size_pt: (f32, f32),
+    pub right_page_size_pt: (f32, f32),
+    pub visual_diff: Option<&'a VisualPageDiff>,
+    pub text_diff: Option<&'a PageTextDiff>,
+}
+
+/// Computes `(toolbar_rect, hits)` for the top Diff Mode bar strictly inside `[left_rail_right, right_panel_left]`.
+pub fn diff_toolbar_hit_rects(
+    logical_w: f32,
+    left_rail_right: f32,
+    right_panel_left: f32,
+) -> (Rect, Vec<DiffToolbarHitRect>) {
+    let min_x = left_rail_right + 8.0;
+    let max_x = (right_panel_left - 8.0).min(logical_w - 8.0);
+    let avail_w = (max_x - min_x).max(320.0);
+    let bar_w = avail_w.min(640.0);
+    let bar_h = 30.0;
+    let bx = min_x + (avail_w - bar_w) * 0.5;
+    let by = 8.0;
+    let panel = Rect::new(bx, by, bar_w, bar_h);
+
+    let pad = 4.0;
+    let gap = 4.0;
+    let bh = bar_h - pad * 2.0;
+    let mut cx = bx + pad;
+    let mut hits = Vec::with_capacity(6);
+    for (act, w) in [
+        (DiffToolbarHit::ModeSideBySide, 84.0),
+        (DiffToolbarHit::ModeOverlay, 60.0),
+        (DiffToolbarHit::ModeTextDiff, 68.0),
+    ] {
+        hits.push(DiffToolbarHitRect {
+            rect: Rect::new(cx, by + pad, w, bh),
+            action: act,
+        });
+        cx += w + gap;
+    }
+    cx += 6.0;
+    for (act, w) in [
+        (DiffToolbarHit::PrevChange, 44.0),
+        (DiffToolbarHit::NextChange, 44.0),
+    ] {
+        hits.push(DiffToolbarHitRect {
+            rect: Rect::new(cx, by + pad, w, bh),
+            action: act,
+        });
+        cx += w + gap;
+    }
+    let close_w = 50.0;
+    hits.push(DiffToolbarHitRect {
+        rect: Rect::new(panel.right() - pad - close_w, by + pad, close_w, bh),
+        action: DiffToolbarHit::Close,
+    });
+
+    (panel, hits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_diff_toolbar(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    panel_l: Rect,
+    hits: &[DiffToolbarHitRect],
+    diff_in: &DiffRenderInput<'_>,
+    hover_screen: Option<Point>,
+    theme: &Theme,
+    sf: f32,
+) {
+    let panel = scale_rect(panel_l, sf);
+    fill_rect(pixmap, panel, with_alpha(theme.window_bg, 246));
+    stroke_rect(pixmap, panel, theme.border, 1.0 * sf, None);
+
+    let px = 9.0 * sf;
+    let (asc, _, _) = font_atlas.line_metrics(FontFamilyHint::Sans, px);
+    let mpx = 8.8 * sf;
+    let (masc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, mpx);
+
+    let mut stats_left_x = panel.x + 8.0 * sf;
+    let mut stats_right_x = panel.right() - 8.0 * sf;
+
+    for hit in hits {
+        let br = scale_rect(hit.rect, sf);
+        let hovered = hover_screen.is_some_and(|p| hit.rect.contains_point(p));
+        let active = matches!(
+            (hit.action, diff_in.view_mode),
+            (DiffToolbarHit::ModeSideBySide, DiffViewMode::SideBySide)
+                | (DiffToolbarHit::ModeOverlay, DiffViewMode::Overlay)
+                | (DiffToolbarHit::ModeTextDiff, DiffViewMode::TextDiff)
+        );
+        let is_close = hit.action == DiffToolbarHit::Close;
+        fill_rect(
+            pixmap,
+            br,
+            if active {
+                theme.accent
+            } else if hovered {
+                if is_close { theme.error } else { with_alpha(theme.accent, 45) }
+            } else {
+                theme.surface
+            },
+        );
+        stroke_rect(
+            pixmap,
+            br,
+            if active { theme.accent } else { theme.border },
+            0.85 * sf,
+            None,
+        );
+        let lbl = match hit.action {
+            DiffToolbarHit::ModeSideBySide => "Side-by-Side",
+            DiffToolbarHit::ModeOverlay => "Overlay",
+            DiffToolbarHit::ModeTextDiff => "Text Diff",
+            DiffToolbarHit::PrevChange => "Prev",
+            DiffToolbarHit::NextChange => "Next",
+            DiffToolbarHit::Close => "Close",
+        };
+        let fg = if active {
+            contrast_text(theme.accent)
+        } else if is_close && hovered {
+            contrast_text(theme.error)
+        } else {
+            theme.fg
+        };
+        let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, lbl, px);
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Sans,
+            lbl,
+            br.x + (br.w - tw) * 0.5,
+            br.y + (br.h + asc) * 0.5 - sf,
+            px,
+            fg,
+        );
+        if hit.action == DiffToolbarHit::NextChange {
+            stats_left_x = br.right() + 8.0 * sf;
+        } else if hit.action == DiffToolbarHit::Close {
+            stats_right_x = br.x - 8.0 * sf;
+        }
+    }
+
+    let (pos, total_chg) = diff_in.changed_pos;
+    let stats = format!(
+        "+{} / -{}  {}/{} chg",
+        diff_in.total_added, diff_in.total_removed, pos, total_chg
+    );
+    let avail = (stats_right_x - stats_left_x).max(20.0);
+    let stats_t = truncate_text_to_width(font_atlas, FontFamilyHint::Monospace, &stats, mpx, avail);
+    let stw = measure_text_width(font_atlas, FontFamilyHint::Monospace, &stats_t, mpx);
+    let mut pm = pixmap.as_mut();
+    draw_text_rgba(
+        &mut pm,
+        font_atlas,
+        FontFamilyHint::Monospace,
+        &stats_t,
+        stats_left_x + ((avail - stw) * 0.5).max(0.0),
+        panel.y + (panel.h + masc) * 0.5 - sf,
+        mpx,
+        theme.fg_muted,
+    );
+}
+
+fn blit_rgba_scaled_into_pixmap(
+    dst: &mut Pixmap,
+    rgba: &[u8],
+    sw: u32,
+    sh: u32,
+    dest_rect: Rect,
+) {
+    if sw == 0 || sh == 0 || rgba.len() < (sw as usize) * (sh as usize) * 4 {
+        return;
+    }
+    let Some(mut src_pm) = Pixmap::new(sw, sh) else {
+        return;
+    };
+    // Input is opaque RGBA8 (alpha=255), directly valid as premultiplied RGBA8
+    src_pm.data_mut().copy_from_slice(&rgba[..(sw as usize) * (sh as usize) * 4]);
+    let sx = dest_rect.w / sw as f32;
+    let sy = dest_rect.h / sh as f32;
+    let paint = PixmapPaint {
+        opacity: 1.0,
+        quality: FilterQuality::Bilinear,
+        blend_mode: BlendMode::SourceOver,
+    };
+    let xf = Transform::from_scale(sx, sy).post_translate(dest_rect.x, dest_rect.y);
+    dst.draw_pixmap(0, 0, src_pm.as_ref(), &paint, xf, None);
+}
+
+fn draw_diff_change_boxes(
+    pixmap: &mut Pixmap,
+    card: Rect,
+    boxes: &[crate::engine::diff::DiffChangeBox],
+    sf: f32,
+    show_removed: bool,
+    show_added: bool,
+) {
+    for b in boxes {
+        let col = match b.kind {
+            DiffChangeKind::Removed if show_removed => [224, 48, 56, 220],
+            DiffChangeKind::Added if show_added => [32, 182, 88, 220],
+            DiffChangeKind::Changed => [220, 120, 36, 220],
+            _ => continue,
+        };
+        let r = Rect::new(
+            card.x + b.u0 * card.w,
+            card.y + b.v0 * card.h,
+            ((b.u1 - b.u0) * card.w).max(6.0 * sf),
+            ((b.v1 - b.v0) * card.h).max(6.0 * sf),
+        );
+        fill_rect(pixmap, r, with_alpha(col, 34));
+        stroke_rect(pixmap, r, col, 1.3 * sf, None);
+    }
+}
+
+/// Curated ink colors in the Signing Pad modal (Black, Classic Blue, Deep Navy).
+pub const SIGNATURE_PAD_COLORS: [[u8; 4]; 3] = [
+    [20, 22, 26, 255],
+    [29, 78, 216, 255],
+    [15, 41, 74, 255],
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignaturePadHit {
+    Canvas,
+    ColorChip(usize),
+    Clear,
+    NameInput,
+    Save,
+    PlaceTodayDate,
+    Close,
+    PlaceSaved(usize),
+    DeleteSaved(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SignaturePadHitRect {
+    pub rect: Rect,
+    pub action: SignaturePadHit,
+}
+
+/// Computes `(modal_rect, pad_canvas_rect, hits)` for the centered 0px `SIGNATURES` modal (#20).
+pub fn signature_pad_modal_hit_rects(
+    logical_w: f32,
+    logical_h: f32,
+    saved_count: usize,
+) -> (Rect, Rect, Vec<SignaturePadHitRect>) {
+    let mw = (logical_w - 80.0).clamp(420.0, 540.0);
+    let mh = (logical_h - STATUSLINE_HEIGHT - 60.0).clamp(360.0, 470.0);
+    let mx = ((logical_w - mw) * 0.5).max(8.0);
+    let my = ((logical_h - STATUSLINE_HEIGHT - mh) * 0.45).max(12.0);
+    let modal = Rect::new(mx, my, mw, mh);
+
+    let pad = 14.0;
+    let canvas_rect = Rect::new(mx + pad, my + 38.0, mw - pad * 2.0, 150.0);
+    let mut hits = Vec::new();
+    hits.push(SignaturePadHitRect {
+        rect: Rect::new(mx + mw - pad - 24.0, my + 8.0, 24.0, 22.0),
+        action: SignaturePadHit::Close,
+    });
+    hits.push(SignaturePadHitRect {
+        rect: canvas_rect,
+        action: SignaturePadHit::Canvas,
+    });
+
+    // Row 1 below signing pad: Ink color chips + Clear + Name input
+    let row1_y = canvas_rect.bottom() + 10.0;
+    let row_h = 24.0;
+    let mut cx = mx + pad;
+    for i in 0..SIGNATURE_PAD_COLORS.len() {
+        hits.push(SignaturePadHitRect {
+            rect: Rect::new(cx, row1_y, 22.0, row_h),
+            action: SignaturePadHit::ColorChip(i),
+        });
+        cx += 26.0;
+    }
+    cx += 4.0;
+    hits.push(SignaturePadHitRect {
+        rect: Rect::new(cx, row1_y, 52.0, row_h),
+        action: SignaturePadHit::Clear,
+    });
+    cx += 58.0;
+    let name_w = (mx + mw - pad - cx).max(90.0);
+    hits.push(SignaturePadHitRect {
+        rect: Rect::new(cx, row1_y, name_w, row_h),
+        action: SignaturePadHit::NameInput,
+    });
+
+    // Row 2: [Save Signature] + [+ Today's Date]
+    let row2_y = row1_y + row_h + 8.0;
+    let save_w = 132.0;
+    let date_w = 128.0;
+    hits.push(SignaturePadHitRect {
+        rect: Rect::new(mx + pad, row2_y, save_w, row_h),
+        action: SignaturePadHit::Save,
+    });
+    hits.push(SignaturePadHitRect {
+        rect: Rect::new(mx + pad + save_w + 8.0, row2_y, date_w, row_h),
+        action: SignaturePadHit::PlaceTodayDate,
+    });
+
+    // Saved signatures gallery list with live vector previews
+    let gal_y = row2_y + row_h + 24.0;
+    let gal_bot = modal.bottom() - 12.0;
+    let item_h = 46.0;
+    let item_gap = 6.0;
+    let mut gy = gal_y;
+    for idx in 0..saved_count {
+        if gy + item_h > gal_bot {
+            break;
+        }
+        let del_w = 24.0;
+        let place_w = 56.0;
+        let del_x = mx + mw - pad - del_w;
+        let place_x = del_x - 6.0 - place_w;
+        hits.push(SignaturePadHitRect {
+            rect: Rect::new(place_x, gy + (item_h - 24.0) * 0.5, place_w, 24.0),
+            action: SignaturePadHit::PlaceSaved(idx),
+        });
+        hits.push(SignaturePadHitRect {
+            rect: Rect::new(del_x, gy + (item_h - 24.0) * 0.5, del_w, 24.0),
+            action: SignaturePadHit::DeleteSaved(idx),
+        });
+        gy += item_h + item_gap;
+    }
+
+    (modal, canvas_rect, hits)
+}
+
+fn draw_signature_pad_modal(
+    pixmap: &mut Pixmap,
+    font_atlas: &FontAtlas,
+    logical_w: f32,
+    logical_h: f32,
+    sf: f32,
+    state: &RenderState<'_>,
+) {
+    let theme = state.theme;
+    let saved = state.extras.saved_signatures;
+    let (modal_l, canvas_l, hits) =
+        signature_pad_modal_hit_rects(logical_w, logical_h, saved.len());
+    let modal = scale_rect(modal_l, sf);
+    let canvas_r = scale_rect(canvas_l, sf);
+
+    fill_rect(
+        pixmap,
+        Rect::new(0.0, 0.0, logical_w * sf, (logical_h - STATUSLINE_HEIGHT) * sf),
+        [0, 0, 0, 88],
+    );
+    fill_rect(pixmap, modal, with_alpha(theme.window_bg, 252));
+    stroke_rect(pixmap, modal, theme.accent, 1.35 * sf, None);
+
+    let px = 9.8 * sf;
+    let (asc, _, _) = font_atlas.line_metrics(FontFamilyHint::Sans, px);
+    let hpx = 10.2 * sf;
+    let (hasc, _, _) = font_atlas.line_metrics(FontFamilyHint::Monospace, hpx);
+
+    // Header title
+    {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            "SIGNATURES",
+            modal.x + 14.0 * sf,
+            modal.y + 18.0 * sf + hasc * 0.35,
+            hpx,
+            theme.fg,
+        );
+    }
+
+    // High-contrast crisp white signing pad canvas + baseline guide
+    fill_rect(pixmap, canvas_r, [252, 253, 255, 255]);
+    stroke_rect(pixmap, canvas_r, theme.border, 1.0 * sf, None);
+    let base_y = canvas_r.y + canvas_r.h * 0.74;
+    draw_sharp_line(
+        pixmap,
+        Point::new(canvas_r.x + 26.0 * sf, base_y),
+        Point::new(canvas_r.right() - 18.0 * sf, base_y),
+        [190, 198, 210, 255],
+        1.0 * sf,
+    );
+    // Subtle `X` sign-here marker
+    let xm = canvas_r.x + 16.0 * sf;
+    let ym = base_y - 6.0 * sf;
+    let xr = 4.0 * sf;
+    draw_sharp_line(pixmap, Point::new(xm - xr, ym - xr), Point::new(xm + xr, ym + xr), [155, 165, 180, 255], 1.1 * sf);
+    draw_sharp_line(pixmap, Point::new(xm + xr, ym - xr), Point::new(xm - xr, ym + xr), [155, 165, 180, 255], 1.1 * sf);
+
+    if state.extras.signature_pad_strokes.is_empty()
+        && state.extras.signature_pad_active_stroke.is_none()
+    {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Sans,
+            "Draw signature with stylus or mouse...",
+            canvas_r.x + 30.0 * sf,
+            base_y - 12.0 * sf,
+            9.5 * sf,
+            [140, 148, 162, 255],
+        );
+    }
+
+    // Draw live strokes on the signing pad (coordinates stored in canvas-local logical pixels)
+    let pad_proj = PageProjector {
+        origin_px: Point::new(canvas_r.x, canvas_r.y),
+        scale_px: sf,
+        sf,
+    };
+    for s in state.extras.signature_pad_strokes {
+        draw_pen_stroke(pixmap, s, pad_proj, 1.0, false, InkColorMode::Normal, theme);
+    }
+    if let Some(active) = state.extras.signature_pad_active_stroke {
+        draw_pen_stroke(pixmap, active, pad_proj, 1.0, false, InkColorMode::Normal, theme);
+    }
+
+    // Controls
+    for hit in &hits {
+        let br = scale_rect(hit.rect, sf);
+        let hovered = state
+            .hover_screen_pos
+            .is_some_and(|p| hit.rect.contains_point(p));
+        match hit.action {
+            SignaturePadHit::Canvas => {}
+            SignaturePadHit::Close => {
+                fill_rect(pixmap, br, if hovered { theme.error } else { theme.surface });
+                stroke_rect(pixmap, br, theme.border, 0.85 * sf, None);
+                let cx = br.x + br.w * 0.5;
+                let cy = br.y + br.h * 0.5;
+                let r = 3.5 * sf;
+                let col = if hovered { contrast_text(theme.error) } else { theme.fg };
+                draw_sharp_line(pixmap, Point::new(cx - r, cy - r), Point::new(cx + r, cy + r), col, 1.3 * sf);
+                draw_sharp_line(pixmap, Point::new(cx + r, cy - r), Point::new(cx - r, cy + r), col, 1.3 * sf);
+            }
+            SignaturePadHit::ColorChip(idx) => {
+                let col = SIGNATURE_PAD_COLORS[idx];
+                let selected = state.extras.signature_pad_color == col;
+                fill_rect(pixmap, br, col);
+                stroke_rect(
+                    pixmap,
+                    br,
+                    if selected { theme.accent } else { theme.border },
+                    if selected { 2.0 * sf } else { 0.9 * sf },
+                    None,
+                );
+            }
+            SignaturePadHit::Clear => {
+                fill_rect(pixmap, br, if hovered { with_alpha(theme.accent, 42) } else { theme.surface });
+                stroke_rect(pixmap, br, theme.border, 0.85 * sf, None);
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, "Clear", px);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(&mut pm, font_atlas, FontFamilyHint::Sans, "Clear", br.x + (br.w - tw) * 0.5, br.y + (br.h + asc) * 0.5 - sf, px, theme.fg);
+            }
+            SignaturePadHit::NameInput => {
+                fill_rect(pixmap, br, theme.surface);
+                stroke_rect(pixmap, br, theme.border, 0.9 * sf, None);
+                let empty = state.extras.signature_pad_name.is_empty();
+                let txt = if empty { "Signature name..." } else { state.extras.signature_pad_name };
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Sans,
+                    txt,
+                    br.x + 7.0 * sf,
+                    br.y + (br.h + asc) * 0.5 - sf,
+                    px,
+                    if empty { theme.fg_muted } else { theme.fg },
+                );
+            }
+            SignaturePadHit::Save => {
+                let enabled = !state.extras.signature_pad_strokes.is_empty();
+                fill_rect(
+                    pixmap,
+                    br,
+                    if enabled {
+                        theme.accent
+                    } else {
+                        with_alpha(theme.surface, 160)
+                    },
+                );
+                stroke_rect(pixmap, br, if enabled { theme.accent } else { theme.border }, 0.9 * sf, None);
+                let lbl = "Save Signature";
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, lbl, px);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Sans,
+                    lbl,
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + asc) * 0.5 - sf,
+                    px,
+                    if enabled { contrast_text(theme.accent) } else { theme.fg_muted },
+                );
+            }
+            SignaturePadHit::PlaceTodayDate => {
+                fill_rect(pixmap, br, if hovered { with_alpha(theme.accent, 44) } else { theme.surface });
+                stroke_rect(pixmap, br, theme.border, 0.9 * sf, None);
+                let lbl = "+ Today's Date";
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, lbl, px);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Sans,
+                    lbl,
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + asc) * 0.5 - sf,
+                    px,
+                    theme.fg,
+                );
+            }
+            SignaturePadHit::PlaceSaved(_) => {
+                fill_rect(pixmap, br, if hovered { theme.accent } else { with_alpha(theme.accent, 42) });
+                stroke_rect(pixmap, br, theme.accent, 0.9 * sf, None);
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Sans, "Place", px);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Sans,
+                    "Place",
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + asc) * 0.5 - sf,
+                    px,
+                    if hovered { contrast_text(theme.accent) } else { theme.accent },
+                );
+            }
+            SignaturePadHit::DeleteSaved(_) => {
+                fill_rect(pixmap, br, if hovered { theme.error } else { theme.surface });
+                stroke_rect(pixmap, br, theme.border, 0.85 * sf, None);
+                let tw = measure_text_width(font_atlas, FontFamilyHint::Monospace, "x", px);
+                let mut pm = pixmap.as_mut();
+                draw_text_rgba(
+                    &mut pm,
+                    font_atlas,
+                    FontFamilyHint::Monospace,
+                    "x",
+                    br.x + (br.w - tw) * 0.5,
+                    br.y + (br.h + asc) * 0.5 - sf,
+                    px,
+                    if hovered { contrast_text(theme.error) } else { theme.fg_muted },
+                );
+            }
+        }
+    }
+
+    // Saved signatures gallery header + live vector preview cards
+    let gal_hdr_y = (canvas_l.bottom() + 80.0) * sf;
+    {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Monospace,
+            "SAVED SIGNATURES",
+            modal.x + 14.0 * sf,
+            gal_hdr_y,
+            8.6 * sf,
+            theme.fg_muted,
+        );
+    }
+
+    let gal_y = canvas_l.bottom() + 74.0 + 16.0;
+    let gal_bot = modal_l.bottom() - 12.0;
+    let item_h = 46.0;
+    let item_gap = 6.0;
+    let mut gy = gal_y;
+    if saved.is_empty() {
+        let mut pm = pixmap.as_mut();
+        draw_text_rgba(
+            &mut pm,
+            font_atlas,
+            FontFamilyHint::Sans,
+            "No saved signatures yet — draw above and click Save Signature.",
+            modal.x + 14.0 * sf,
+            (gy + 16.0) * sf,
+            9.2 * sf,
+            theme.fg_muted,
+        );
+    } else {
+        for sig in saved {
+            if gy + item_h > gal_bot {
+                break;
+            }
+            let row_l = Rect::new(modal_l.x + 14.0, gy, modal_l.w - 28.0 - 92.0, item_h);
+            let row = scale_rect(row_l, sf);
+            fill_rect(pixmap, row, with_alpha(theme.surface, 200));
+            stroke_rect(pixmap, row, theme.border, 0.85 * sf, None);
+
+            // Live vector preview thumbnail on left of card
+            let thumb_r = Rect::new(row.x + 4.0 * sf, row.y + 4.0 * sf, 132.0 * sf, row.h - 8.0 * sf);
+            fill_rect(pixmap, thumb_r, [250, 251, 254, 255]);
+            stroke_rect(pixmap, thumb_r, with_alpha(theme.border, 150), 0.7 * sf, None);
+
+            let sx = (thumb_r.w - 10.0 * sf) / sig.bounds_w.max(8.0);
+            let sy = (thumb_r.h - 8.0 * sf) / sig.bounds_h.max(8.0);
+            let sc = sx.min(sy).clamp(0.1, 4.0);
+            let ox = thumb_r.x + (thumb_r.w - sig.bounds_w * sc) * 0.5;
+            let oy = thumb_r.y + (thumb_r.h - sig.bounds_h * sc) * 0.5;
+            let prev_proj = PageProjector {
+                origin_px: Point::new(ox, oy),
+                scale_px: sc,
+                sf,
+            };
+            for s in &sig.strokes {
+                draw_pen_stroke(pixmap, s, prev_proj, 1.0, false, InkColorMode::Normal, theme);
+            }
+
+            let name_avail = (row.right() - thumb_r.right() - 12.0 * sf).max(30.0 * sf);
+            let lbl = truncate_text_to_width(font_atlas, FontFamilyHint::Sans, &sig.name, px, name_avail);
+            let mut pm = pixmap.as_mut();
+            draw_text_rgba(
+                &mut pm,
+                font_atlas,
+                FontFamilyHint::Sans,
+                lbl,
+                thumb_r.right() + 8.0 * sf,
+                row.y + (row.h + asc) * 0.5 - sf,
+                px,
+                theme.fg,
+            );
+            gy += item_h + item_gap;
+        }
     }
 }
 
