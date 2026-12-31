@@ -614,3 +614,67 @@ char *cov_ocr_recognize_crop(
 void cov_ocr_free_string(char *s) {
     free(s);
 }
+
+/* Native raster image decoder (JPEG / PNG / WebP / BMP / TIFF / GIF / PNM) via already-linked
+ * Leptonica (`pixReadMem`). Outputs straight 8-bit RGBA (`*out_rgba`) allocated via malloc.
+ * Caller must free `*out_rgba` with `cov_leptonica_free`. Returns 0 on success.
+ */
+int cov_leptonica_decode_image(
+    const uint8_t *data,
+    size_t len,
+    uint8_t **out_rgba,
+    int *out_w,
+    int *out_h
+) {
+    if (out_rgba) *out_rgba = NULL;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (!data || len == 0 || !out_rgba || !out_w || !out_h) return -1;
+
+    PIX *raw = pixReadMem(data, len);
+    if (!raw) return -2;
+
+    l_int32 orig_spp = pixGetSpp(raw);
+    PIX *rgba_pix = pixConvertTo32(raw);
+    pixDestroy(&raw);
+    if (!rgba_pix) return -3;
+
+    int w = pixGetWidth(rgba_pix);
+    int h = pixGetHeight(rgba_pix);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+        pixDestroy(&rgba_pix);
+        return -4;
+    }
+
+    size_t nbytes = (size_t)w * (size_t)h * 4u;
+    uint8_t *buf = (uint8_t *)malloc(nbytes);
+    if (!buf) {
+        pixDestroy(&rgba_pix);
+        return -5;
+    }
+
+    l_uint32 *src = pixGetData(rgba_pix);
+    l_int32 wpl = pixGetWpl(rgba_pix);
+    int has_alpha = (orig_spp == 4);
+    for (int y = 0; y < h; y++) {
+        const l_uint32 *row = src + (size_t)y * (size_t)wpl;
+        uint8_t *dst = buf + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; x++) {
+            l_uint32 px = row[x];
+            dst[x * 4 + 0] = (uint8_t)((px >> L_RED_SHIFT) & 0xFFu);
+            dst[x * 4 + 1] = (uint8_t)((px >> L_GREEN_SHIFT) & 0xFFu);
+            dst[x * 4 + 2] = (uint8_t)((px >> L_BLUE_SHIFT) & 0xFFu);
+            dst[x * 4 + 3] = has_alpha ? (uint8_t)((px >> L_ALPHA_SHIFT) & 0xFFu) : 255u;
+        }
+    }
+
+    pixDestroy(&rgba_pix);
+    *out_rgba = buf;
+    *out_w = w;
+    *out_h = h;
+    return 0;
+}
+
+void cov_leptonica_free(void *ptr) {
+    free(ptr);
+}

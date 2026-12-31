@@ -85,7 +85,7 @@
       "screenshot": "14_laser_pointer_trail.png"
     },
     {
-      "detail": "qa∩hw=0.0, qa∩move=0.0, qa∩del=0.0, hw∩box=0.0, hw∩asym=0.0, curve_px=11402",
+      "detail": "qa∩hw=0.0, qa∩move=0.0, qa∩del=0.0, hw∩box=0.0, hw∩asym=0.0, curve_px=11422",
       "id": "15_unified_latex_plot_with_hw_preview",
       "passed": true,
       "screenshot": "15_unified_latex_plot_with_hw_preview.png"
@@ -119,10 +119,34 @@
       "id": "20_layers_panel_selective_visibility",
       "passed": true,
       "screenshot": "20_layers_panel_selective_visibility.png"
+    },
+    {
+      "detail": "qa_hits=6, crop_handles=4, qa∩rot=0.0, qa∩lr=0.0, qa∩ri=0.0",
+      "id": "21_placed_image_svg_crop_rotate_opacity",
+      "passed": true,
+      "screenshot": "21_placed_image_svg_crop_rotate_opacity.png"
+    },
+    {
+      "detail": "files_hits=6, grep_hits=5, zero_statusline_overlap=true",
+      "id": "22_quick_switcher_and_folder_search",
+      "passed": true,
+      "screenshot": "22_quick_switcher_and_folder_search.png"
+    },
+    {
+      "detail": "tb_hits=6, boxes=2, tb∩lr=0.0, tb∩ri=0.0, tb∩st=0.0",
+      "id": "23_pdf_visual_and_text_diff_mode",
+      "passed": true,
+      "screenshot": "23_pdf_visual_and_text_diff_mode.png"
+    },
+    {
+      "detail": "placed_strokes=2, pad_hits=11, auto_select_tool=Select",
+      "id": "24_signature_pad_and_auto_selected_signature",
+      "passed": true,
+      "screenshot": "24_signature_pad_and_auto_selected_signature.png"
     }
   ],
-  "elapsed_ms": 861,
+  "elapsed_ms": 913,
   "failures": 0,
   "screenshots_dir": ".agents/visual_qa/screenshots",
-  "total_checks": 20
+  "total_checks": 24
 }

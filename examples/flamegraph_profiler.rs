@@ -663,14 +663,14 @@ fn make_rich_test_doc(pdf_path: &Path, num_extra_pages: usize) -> Document {
         });
     }
 
-    pages[0].placed_images.push(PlacedImage {
-        id: "snip_1".to_string(),
-        rect: Rect::new(610.0, 16.0, 150.0, 100.0),
-        width_px: 300,
-        height_px: 200,
-        png_bytes: make_sample_png(300, 200),
-        layer_id: 0,
-    });
+    pages[0].placed_images.push(PlacedImage::new(
+        "snip_1".to_string(),
+        Rect::new(610.0, 16.0, 150.0, 100.0),
+        300,
+        200,
+        make_sample_png(300, 200),
+        0,
+    ));
 
     for p in 1..=num_extra_pages {
         let mut pg = PageState::new_blank(595.0, 842.0, PageGuide::Ruled);

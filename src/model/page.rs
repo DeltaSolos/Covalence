@@ -164,7 +164,15 @@ pub struct DetectedImage {
     pub is_full_page_scan: bool,
 }
 
-/// User-placed PNG image snippet embedded on a page (e.g., from Region Snipping -> Place Right).
+fn default_image_opacity() -> f32 {
+    1.0
+}
+
+fn default_image_crop_uv() -> [f32; 4] {
+    [0.0, 0.0, 1.0, 1.0]
+}
+
+/// User-placed image (PNG/JPEG/WebP/BMP/SVG rasterized to PNG) embedded on a page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlacedImage {
     pub id: String,
@@ -174,6 +182,54 @@ pub struct PlacedImage {
     pub png_bytes: Vec<u8>,
     #[serde(default)]
     pub layer_id: u32,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    #[serde(default = "default_image_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_image_crop_uv")]
+    pub crop_uv: [f32; 4],
+}
+
+impl PlacedImage {
+    pub fn new(
+        id: String,
+        rect: Rect,
+        width_px: u32,
+        height_px: u32,
+        png_bytes: Vec<u8>,
+        layer_id: u32,
+    ) -> Self {
+        Self {
+            id,
+            rect,
+            width_px,
+            height_px,
+            png_bytes,
+            layer_id,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            crop_uv: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+
+    pub fn normalized_crop_uv(&self) -> [f32; 4] {
+        let u0 = self.crop_uv[0].clamp(0.0, 0.95);
+        let v0 = self.crop_uv[1].clamp(0.0, 0.95);
+        let u1 = self.crop_uv[2].clamp(u0 + 0.05, 1.0);
+        let v1 = self.crop_uv[3].clamp(v0 + 0.05, 1.0);
+        [u0, v0, u1, v1]
+    }
+
+    pub fn is_cropped(&self) -> bool {
+        let [u0, v0, u1, v1] = self.normalized_crop_uv();
+        u0 > 0.002 || v0 > 0.002 || u1 < 0.998 || v1 < 0.998
+    }
+
+    pub fn has_non_default_transform(&self) -> bool {
+        self.rotation_deg.abs() > 0.01
+            || (self.opacity.clamp(0.05, 1.0) - 1.0).abs() > 0.002
+            || self.is_cropped()
+    }
 }
 
 /// Destination of an interactive PDF `/Link` annotation.

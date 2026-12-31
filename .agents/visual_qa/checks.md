@@ -86,3 +86,19 @@ Mark items as `[INTENDED]`, `[BUG]`, or `[NEEDS HUMAN REVIEW]` whenever the user
   - Floating `0px` `LAYERS` panel sits cleanly to the right of the Left Tool Rail (which highlights the `Layers` wireframe button) with `Base Notes`, `Solutions` (`L` locked, `E` off), and `Hidden Draft` (`V` off), `[+]`, `[V]`, `[L]`, `[E]`, `[R]`, `[x]` controls, and footer legend — zero overlap with Left Rail, Right Inspector, or Statusline.
   - Bottom statusline displays `[L: Solutions]` when > 1 layer exists.
   - Visible layers (blue Base Notes + red Solutions) render crisply while the hidden green draft layer produces zero pixels on the canvas.
+
+## Phase 4: Placed SVG/Image Transforms, Fuzzy Quick Switcher & Folder Search, Visual/Text PDF Diff Mode, and Vector Signatures
+
+- **`21_placed_image_svg_crop_rotate_opacity.png`** `[INTENDED]`
+  - Placed vector SVG graphics render crisply at high DPI with rotation (`-12°`), custom opacity (`80%`/`85%`), and clean `crop_uv` clipping.
+  - Selected placed image shows dashed selection bounds, 4 corner scale handles, top-center rotation knob, and 4 thick accent edge-crop bars when Crop mode is active.
+  - Floating Quick Action Bar (`[-] [85%] [+] [Crop] [Reset Crop] [Delete]`) clears the top-center rotation knob and stays clear of Left Rail and Right Inspector (zero overlap).
+- **`22_quick_switcher_and_folder_search.png`** `[INTENDED]`
+  - Left half: Centered `0px` GTK-themed `Files` Quick Switcher (`Ctrl+P` / `:recent`) shows fuzzy-filtered recent/folder PDFs with `[OPEN]` / page-count badges and clear highlight on the selected row.
+  - Right half: `Search Folder` tab (`Ctrl+Shift+F` / `:grep`) displays cross-document filename, page number, and matched snippets with zero overlap against the bottom statusline.
+- **`23_pdf_visual_and_text_diff_mode.png`** `[INTENDED]`
+  - Top `0px` Diff Mode toolbar (`[Side-by-Side | Overlay | Text Diff]  [Prev] [Next]  [+4 / -2  1/2 chg]  [Close]`) sits cleanly centered between Left Rail and Right Inspector with zero overlap against Left Rail, Right Inspector, or Bottom Statusline.
+  - Paired pages display `A:` / `B:` headers with red/green accent bars and translucent red (removed) / green (added) word-diff highlights cleanly aligned on the pages.
+- **`24_signature_pad_and_auto_selected_signature.png`** `[INTENDED]`
+  - Left half: Centered `0px` `SIGNATURES` modal shows high-contrast white signing pad with baseline guide & `X` marker, pressure-sensitive cursive signature strokes, Black/Blue/Navy ink chips, `[Clear]`, Name input, `[Save Signature]`, `[+ Today's Date]`, and saved signature gallery card with live vector preview + `[Place]`/`[x]`.
+  - Right half: Placed signature is immediately auto-selected in `Select` tool with full `#2` transform handles (dashed bbox, 4 corner scale handles, top-center rotation knob) ready for instant resize/rotate/recolor.

@@ -1685,6 +1685,20 @@ impl Document {
                     }
                 }
             }
+            UndoAction::ReplacePlacedImages {
+                page_index,
+                new_images,
+                ..
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    for new_im in new_images {
+                        if let Some(slot) = p.placed_images.iter_mut().find(|im| im.id == new_im.id)
+                        {
+                            *slot = new_im.clone();
+                        }
+                    }
+                }
+            }
             UndoAction::SetMargins { changes } => {
                 for (idx, _old, new_m) in changes {
                     if let Some(p) = self.pages.get_mut(*idx) {
@@ -2099,6 +2113,20 @@ impl Document {
                     for im in &mut p.placed_images {
                         if image_ids.contains(&im.id) {
                             im.rect = im.rect.translate(-*dx, -*dy);
+                        }
+                    }
+                }
+            }
+            UndoAction::ReplacePlacedImages {
+                page_index,
+                old_images,
+                ..
+            } => {
+                if let Some(p) = self.pages.get_mut(*page_index) {
+                    for old_im in old_images {
+                        if let Some(slot) = p.placed_images.iter_mut().find(|im| im.id == old_im.id)
+                        {
+                            *slot = old_im.clone();
                         }
                     }
                 }

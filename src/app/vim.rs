@@ -3,14 +3,18 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
 use crate::app::config::{AppConfig, ExpressKeyAction, ThemeMode};
+use crate::app::recent::{FolderSearchHit, QuickSwitcherFileItem};
+use crate::app::signatures::{make_date_vector_strokes, today_iso_date, SavedSignature};
 use crate::app::stamps::{StampIcon, StampTemplate};
 use crate::engine::grammar::CheckLanguage;
+use crate::engine::media::{is_supported_image_path, DecodedMedia};
 use crate::model::{
     eval_pressure_curve, is_scratch_out_gesture, polygon_bbox, recognize_or_smooth, Document,
     FieldId, FieldSource, FieldType, FillableField, GeometrySnapLock, GeometryToolKind,
-    GeometryToolState, MarginExpansion, McpPolicy, PageCrop, PageGuide, PageKind, PageState, Point,
-    ProposalKind, RecognizedDrawing, Rect, Shape, SideCanvasSide, Stroke, StrokePoint, StrokeStyle,
-    StrokeTool, UndoAction, PRESSURE_CURVE_FIRM, PRESSURE_CURVE_LINEAR, PRESSURE_CURVE_SOFT,
+    GeometryToolState, MarginExpansion, McpPolicy, PageCrop, PageGuide, PageKind, PageState,
+    PlacedImage, Point, ProposalKind, RecognizedDrawing, Rect, Shape, SideCanvasSide, Stroke,
+    StrokePoint, StrokeStyle, StrokeTool, UndoAction, PRESSURE_CURVE_FIRM, PRESSURE_CURVE_LINEAR,
+    PRESSURE_CURVE_SOFT,
 };
 use crate::model::shape::QuickShapeTool;
 
@@ -103,7 +107,14 @@ pub enum SelectMode {
     Lasso,
 }
 
-/// Interactive transform handle on a selected strokes/shapes bounding box.
+/// Active tab in the Fuzzy Quick Switcher / Cross-Document Search modal (`Ctrl+P` / `Ctrl+Shift+F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuickSwitcherTab {
+    Files,
+    FolderSearch,
+}
+
+/// Interactive transform handle on a selected strokes/shapes/placed-image bounding box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionHandle {
     TopLeft,
@@ -111,6 +122,10 @@ pub enum SelectionHandle {
     BottomRight,
     BottomLeft,
     Rotate,
+    CropTop,
+    CropRight,
+    CropBottom,
+    CropLeft,
 }
 
 /// Computes the 5 interactive transform handle rects in page coordinates for a selection `bbox`.
@@ -145,7 +160,36 @@ pub fn selection_handle_rects(bbox: Rect, zoom: f32) -> [(SelectionHandle, Rect)
     ]
 }
 
-/// Live drag state while scaling or rotating selected strokes & shapes.
+/// Computes the 4 interactive edge-crop bar rects in page coordinates when image crop mode is active.
+pub fn image_crop_handle_rects(bbox: Rect, zoom: f32) -> [(SelectionHandle, Rect); 4] {
+    let inv_z = 1.0 / zoom.max(0.35);
+    let bar_len = (22.0 * inv_z).min(bbox.w * 0.45).max(8.0 * inv_z);
+    let bar_len_v = (22.0 * inv_z).min(bbox.h * 0.45).max(8.0 * inv_z);
+    let thick = 5.0 * inv_z;
+    let half_t = thick * 0.5;
+    let cx = bbox.x + bbox.w * 0.5;
+    let cy = bbox.y + bbox.h * 0.5;
+    [
+        (
+            SelectionHandle::CropTop,
+            Rect::new(cx - bar_len * 0.5, bbox.y - half_t, bar_len, thick),
+        ),
+        (
+            SelectionHandle::CropRight,
+            Rect::new(bbox.right() - half_t, cy - bar_len_v * 0.5, thick, bar_len_v),
+        ),
+        (
+            SelectionHandle::CropBottom,
+            Rect::new(cx - bar_len * 0.5, bbox.bottom() - half_t, bar_len, thick),
+        ),
+        (
+            SelectionHandle::CropLeft,
+            Rect::new(bbox.x - half_t, cy - bar_len_v * 0.5, thick, bar_len_v),
+        ),
+    ]
+}
+
+/// Live drag state while scaling, rotating, or cropping selected strokes, shapes & placed images.
 #[derive(Debug, Clone)]
 pub struct SelectionTransformState {
     pub handle: SelectionHandle,
@@ -154,6 +198,7 @@ pub struct SelectionTransformState {
     pub start_page: Point,
     pub orig_strokes: Vec<Stroke>,
     pub orig_shapes: Vec<Shape>,
+    pub orig_images: Vec<PlacedImage>,
     pub current_angle_deg: f32,
 }
 
@@ -303,6 +348,34 @@ pub enum AppCommand {
         name: Option<String>,
     },
     ToggleLayersPanel,
+    InsertImageFile { path: PathBuf },
+    OpenQuickSwitcher {
+        tab: QuickSwitcherTab,
+        initial_query: Option<String>,
+    },
+    StartFolderSearch { query: String },
+    OpenFileAtLocation {
+        path: PathBuf,
+        page_index: Option<usize>,
+        rect: Option<Rect>,
+    },
+    OpenDiff { path: PathBuf },
+    CloseDiff,
+    OpenSignaturePad,
+    SaveSignature {
+        name: String,
+        strokes: Vec<Stroke>,
+    },
+    DeleteSignature { index: usize },
+    PlaceSignature {
+        page_index: usize,
+        center: Point,
+        signature: SavedSignature,
+    },
+    PlaceTodayDate {
+        page_index: usize,
+        center: Point,
+    },
 }
 
 /// Active browser-style text selection over PDF/OCR text in Normal mode.
@@ -546,6 +619,36 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         name: "unsplit",
         args: "",
         description: "Close split-pane side-by-side view",
+    },
+    CommandSpec {
+        name: "diff",
+        args: "<other.pdf>",
+        description: "Compare current PDF visually & textually against another PDF",
+    },
+    CommandSpec {
+        name: "diffoff",
+        args: "",
+        description: "Exit PDF Diff comparison mode",
+    },
+    CommandSpec {
+        name: "recent",
+        args: "",
+        description: "Open fuzzy Recent Files switcher (Ctrl+P)",
+    },
+    CommandSpec {
+        name: "grep",
+        args: "[query]",
+        description: "Cross-document search across folder PDFs & sidecars (Ctrl+Shift+F)",
+    },
+    CommandSpec {
+        name: "image",
+        args: "<path>",
+        description: "Place a PNG, JPEG, WebP, BMP, or SVG image on the current page",
+    },
+    CommandSpec {
+        name: "sign",
+        args: "",
+        description: "Open vector Signing Pad & reusable signature library",
     },
     CommandSpec {
         name: "e",
@@ -835,6 +938,26 @@ pub struct AppController {
     pub selected_shapes: Vec<String>,
     pub selected_fields: Vec<FieldId>,
     pub selected_placed_images: Vec<String>,
+    /// True when edge-crop handles are active on a single selected `PlacedImage` (#12).
+    pub image_crop_mode: bool,
+    /// Fuzzy Recent-Files Switcher & Cross-Document Folder Search modal state (#15).
+    pub quick_switcher_open: bool,
+    pub quick_switcher_tab: QuickSwitcherTab,
+    pub quick_switcher_query: String,
+    pub quick_switcher_selected: usize,
+    pub quick_switcher_scroll: usize,
+    pub quick_switcher_files: Vec<QuickSwitcherFileItem>,
+    pub folder_search_hits: Vec<FolderSearchHit>,
+    pub folder_search_in_progress: bool,
+    pub folder_search_seq: u64,
+    /// Vector Signature Pad modal & armed signature state (#20).
+    pub signature_pad_open: bool,
+    pub signature_pad_strokes: Vec<Stroke>,
+    pub signature_pad_active_stroke: Option<Stroke>,
+    pub signature_pad_color: [u8; 4],
+    pub signature_pad_name: String,
+    pub signature_pad_name_focused: bool,
+    pub active_signature: Option<SavedSignature>,
     /// Active interactive scale / rotate handle drag on selected strokes & shapes.
     pub active_transform: Option<SelectionTransformState>,
     /// Internal vector clipboard for selected strokes/shapes (persists across pages & tabs).
@@ -1023,6 +1146,23 @@ impl AppController {
             selected_shapes: Vec::new(),
             selected_fields: Vec::new(),
             selected_placed_images: Vec::new(),
+            image_crop_mode: false,
+            quick_switcher_open: false,
+            quick_switcher_tab: QuickSwitcherTab::Files,
+            quick_switcher_query: String::new(),
+            quick_switcher_selected: 0,
+            quick_switcher_scroll: 0,
+            quick_switcher_files: Vec::new(),
+            folder_search_hits: Vec::new(),
+            folder_search_in_progress: false,
+            folder_search_seq: 0,
+            signature_pad_open: false,
+            signature_pad_strokes: Vec::new(),
+            signature_pad_active_stroke: None,
+            signature_pad_color: [20, 22, 26, 255],
+            signature_pad_name: String::new(),
+            signature_pad_name_focused: false,
+            active_signature: None,
             active_transform: None,
             object_clipboard: None,
             active_stroke_style: StrokeStyle::Solid,
@@ -2182,6 +2322,7 @@ impl AppController {
         self.selected_shapes.clear();
         self.selected_fields.clear();
         self.selected_placed_images.clear();
+        self.image_crop_mode = false;
         self.selection_start = None;
         self.selection_rect = None;
         self.lasso_points.clear();
@@ -2194,6 +2335,7 @@ impl AppController {
         self.draft_field_start = None;
         self.draft_field_rect = None;
         self.active_stamp = None;
+        self.active_signature = None;
     }
 
     pub fn effective_language(&self, doc: &Document, config: &AppConfig) -> CheckLanguage {
@@ -2341,6 +2483,16 @@ impl AppController {
             return self.handle_pages_key(doc, key);
         }
 
+        // Fuzzy Quick Switcher / Cross-Document Folder Search modal (#15)
+        if self.quick_switcher_open {
+            return self.handle_quick_switcher_key(key, mods);
+        }
+
+        // Vector Signing Pad modal (#20)
+        if self.signature_pad_open {
+            return self.handle_signature_pad_key(key, mods);
+        }
+
         // Inline Stamp Creator / Editor modal
         if self.stamp_editor_open {
             return self.handle_stamp_editor_key(key);
@@ -2459,6 +2611,26 @@ impl AppController {
                 KeyInput::Char('b') | KeyInput::Char('B') if self.mode != AppMode::Insert => {
                     self.add_quick_bookmark(doc);
                     return AppCommand::Redraw;
+                }
+                KeyInput::Char('p') | KeyInput::Char('P') if !mods.shift => {
+                    if self.mode == AppMode::Insert {
+                        self.commit_insert_undo(doc);
+                        self.exit_to_idle();
+                    }
+                    return AppCommand::OpenQuickSwitcher {
+                        tab: QuickSwitcherTab::Files,
+                        initial_query: None,
+                    };
+                }
+                KeyInput::Char('f') | KeyInput::Char('F') if mods.shift => {
+                    if self.mode == AppMode::Insert {
+                        self.commit_insert_undo(doc);
+                        self.exit_to_idle();
+                    }
+                    return AppCommand::OpenQuickSwitcher {
+                        tab: QuickSwitcherTab::FolderSearch,
+                        initial_query: None,
+                    };
                 }
                 KeyInput::Char('f') | KeyInput::Char('F') => {
                     if self.mode == AppMode::Insert {
@@ -2584,7 +2756,7 @@ impl AppController {
         let trimmed = self.command_buffer.trim_start();
         if let Some((cmd_raw, arg_raw)) = trimmed.split_once(' ') {
             let cmd = cmd_raw.to_ascii_lowercase();
-            if matches!(cmd.as_str(), "vsplit" | "merge" | "e" | "edit" | "open" | "tabe" | "tabnew" | "badd") {
+            if matches!(cmd.as_str(), "vsplit" | "diff" | "merge" | "e" | "edit" | "open" | "tabe" | "tabnew" | "badd") {
                 let pdfs = list_sibling_pdfs(&doc.pdf_path, arg_raw.trim());
                 if !pdfs.is_empty() {
                     return pdfs
@@ -2594,6 +2766,21 @@ impl AppController {
                                 format!("{cmd} {fname}"),
                                 "[PDF]".to_string(),
                                 format!("Open '{}' from same folder", fname),
+                            )
+                        })
+                        .collect();
+                }
+            }
+            if cmd == "image" {
+                let imgs = list_sibling_images(&doc.pdf_path, arg_raw.trim());
+                if !imgs.is_empty() {
+                    return imgs
+                        .into_iter()
+                        .map(|(fname, _path)| {
+                            (
+                                format!("image {fname}"),
+                                "[IMG]".to_string(),
+                                format!("Place '{}' onto current page", fname),
                             )
                         })
                         .collect();
@@ -6277,6 +6464,26 @@ impl AppController {
                     self.pan_y += half_page_px;
                     return AppCommand::PanChanged;
                 }
+                KeyInput::Char('p') | KeyInput::Char('P') if !mods.shift => {
+                    if self.mode == AppMode::Insert {
+                        self.commit_insert_undo(doc);
+                        self.exit_to_idle();
+                    }
+                    return AppCommand::OpenQuickSwitcher {
+                        tab: QuickSwitcherTab::Files,
+                        initial_query: None,
+                    };
+                }
+                KeyInput::Char('f') | KeyInput::Char('F') if mods.shift => {
+                    if self.mode == AppMode::Insert {
+                        self.commit_insert_undo(doc);
+                        self.exit_to_idle();
+                    }
+                    return AppCommand::OpenQuickSwitcher {
+                        tab: QuickSwitcherTab::FolderSearch,
+                        initial_query: None,
+                    };
+                }
                 KeyInput::Char('f') | KeyInput::Char('F') => {
                     return self.goto_page(doc, self.page_index.saturating_add(count.unwrap_or(1)));
                 }
@@ -7392,6 +7599,53 @@ impl AppController {
                 }
             }
             "unsplit" => AppCommand::CloseSplit,
+            "diff" => {
+                if rest.is_empty() {
+                    self.set_toast("Usage: :diff <other.pdf>");
+                    AppCommand::Redraw
+                } else {
+                    let arg = rest.join(" ");
+                    let direct = PathBuf::from(&arg);
+                    if direct.is_file() {
+                        AppCommand::OpenDiff { path: direct }
+                    } else if let Some(resolved) = resolve_pdf_in_same_folder(&doc.pdf_path, &arg) {
+                        AppCommand::OpenDiff { path: resolved }
+                    } else {
+                        self.set_toast(format!("No matching PDF for '{}' in folder", arg));
+                        AppCommand::Redraw
+                    }
+                }
+            }
+            "diffoff" => AppCommand::CloseDiff,
+            "recent" => AppCommand::OpenQuickSwitcher {
+                tab: QuickSwitcherTab::Files,
+                initial_query: None,
+            },
+            "grep" => {
+                let q = rest.join(" ").trim().to_string();
+                AppCommand::OpenQuickSwitcher {
+                    tab: QuickSwitcherTab::FolderSearch,
+                    initial_query: if q.is_empty() { None } else { Some(q) },
+                }
+            }
+            "image" => {
+                if rest.is_empty() {
+                    self.set_toast("Usage: :image <path.png|jpg|svg|webp|bmp>");
+                    AppCommand::Redraw
+                } else {
+                    let arg = rest.join(" ");
+                    let direct = PathBuf::from(&arg);
+                    if direct.is_file() {
+                        AppCommand::InsertImageFile { path: direct }
+                    } else if let Some(resolved) = resolve_image_in_same_folder(&doc.pdf_path, &arg) {
+                        AppCommand::InsertImageFile { path: resolved }
+                    } else {
+                        self.set_toast(format!("Image not found: '{}'", arg));
+                        AppCommand::Redraw
+                    }
+                }
+            }
+            "sign" | "signature" | "signatures" => AppCommand::OpenSignaturePad,
             "stamps" | "stamp" => {
                 self.settings_open = false;
                 self.help_open = false;
@@ -7995,6 +8249,19 @@ impl AppController {
         }
         self.hover_page_pos = Some(page_pos);
 
+        // If a saved vector signature is armed, clicking places it and auto-selects its strokes!
+        if let Some(sig) = self.active_signature.clone() {
+            self.unfocus_text_field(doc);
+            if !mods.shift {
+                self.active_signature = None;
+            }
+            return AppCommand::PlaceSignature {
+                page_index: self.page_index,
+                center: page_pos,
+                signature: sig,
+            };
+        }
+
         // If a reusable stamp is armed, clicking places it directly at page_pos!
         if let Some(stamp) = self.active_stamp.clone() {
             self.unfocus_text_field(doc);
@@ -8147,8 +8414,27 @@ impl AppController {
                     self.start_laser_stroke(page_pos);
                 }
                 PenToolKind::Select => {
-                    // 1. Check interactive scale / rotate handles FIRST when strokes or shapes are selected
-                    if (!self.selected_strokes.is_empty() || !self.selected_shapes.is_empty())
+                    // 0. Check edge crop handles FIRST when image crop mode is active on a selected image
+                    if self.image_crop_mode
+                        && self.selected_placed_images.len() == 1
+                        && self.selected_strokes.is_empty()
+                        && self.selected_shapes.is_empty()
+                        && self.focused_field.is_none()
+                    {
+                        if let Some(sel_box) = self.selected_objects_bbox(doc) {
+                            let hit_pad = (6.0 / self.zoom.max(0.35)).max(5.0);
+                            for (handle, hrect) in image_crop_handle_rects(sel_box, self.zoom) {
+                                if hrect.inflate(hit_pad).contains_point(page_pos) {
+                                    self.begin_selection_transform(doc, handle, sel_box, page_pos);
+                                    return AppCommand::Redraw;
+                                }
+                            }
+                        }
+                    }
+                    // 1. Check interactive scale / rotate handles FIRST when strokes, shapes, or images are selected
+                    if (!self.selected_strokes.is_empty()
+                        || !self.selected_shapes.is_empty()
+                        || !self.selected_placed_images.is_empty())
                         && self.focused_field.is_none()
                     {
                         if let Some(sel_box) = self.selected_objects_bbox(doc) {
@@ -8171,10 +8457,33 @@ impl AppController {
                             return AppCommand::Redraw;
                         }
                     }
+                    // 2b. Direct click on a PlacedImage selects it immediately for move/scale/rotate/crop!
+                    if let Some(hit_img_id) = doc.pages.get(self.page_index).and_then(|pg| {
+                        pg.placed_images
+                            .iter()
+                            .rev()
+                            .find(|im| {
+                                doc.is_layer_editable(im.layer_id)
+                                    && im.rect.contains_point(page_pos)
+                            })
+                            .map(|im| im.id.clone())
+                    }) {
+                        self.selected_strokes.clear();
+                        self.selected_shapes.clear();
+                        self.selected_fields.clear();
+                        self.selected_placed_images = vec![hit_img_id];
+                        self.image_crop_mode = false;
+                        self.pending_snip = None;
+                        self.lasso_points.clear();
+                        self.drag_move_anchor = Some(page_pos);
+                        self.drag_move_total = Point::new(0.0, 0.0);
+                        return AppCommand::Redraw;
+                    }
                     self.selected_strokes.clear();
                     self.selected_shapes.clear();
                     self.selected_fields.clear();
                     self.selected_placed_images.clear();
+                    self.image_crop_mode = false;
                     self.pending_snip = None;
                     self.lasso_points.clear();
                     match self.select_mode {
@@ -8310,14 +8619,38 @@ impl AppController {
         self.focused_field = None;
         self.pinned_popover_field = None;
 
-        // Normal mode (or Pen mode with Cursor tool) drag outside a field performs pure
-        // browser-style PDF/OCR text selection (separate from the Select/Snip tool!).
+        // Normal mode (or Pen mode with Cursor tool): if clicking a PlacedImage (or its handles),
+        // select it directly in Select tool so move/scale/rotate/crop/opacity work effortlessly!
         if self.mode == AppMode::Normal
             || (self.mode == AppMode::Pen && self.pen_tool == PenToolKind::Cursor)
         {
+            if let Some(hit_img_id) = doc.pages.get(self.page_index).and_then(|pg| {
+                pg.placed_images
+                    .iter()
+                    .rev()
+                    .find(|im| {
+                        doc.is_layer_editable(im.layer_id) && im.rect.contains_point(page_pos)
+                    })
+                    .map(|im| im.id.clone())
+            }) {
+                self.mode = AppMode::Pen;
+                self.set_pen_tool(PenToolKind::Select);
+                self.selected_strokes.clear();
+                self.selected_shapes.clear();
+                self.selected_fields.clear();
+                self.selected_placed_images = vec![hit_img_id];
+                self.image_crop_mode = false;
+                self.text_selection = None;
+                self.text_selection_dragging = false;
+                self.drag_move_anchor = Some(page_pos);
+                self.drag_move_total = Point::new(0.0, 0.0);
+                return AppCommand::Redraw;
+            }
             self.selected_strokes.clear();
             self.selected_shapes.clear();
             self.selected_fields.clear();
+            self.selected_placed_images.clear();
+            self.image_crop_mode = false;
             self.pending_snip = None;
             self.selection_start = None;
             self.selection_rect = None;
@@ -8464,7 +8797,7 @@ impl AppController {
         }
     }
 
-    /// Begins an interactive corner-scale or top-center rotation drag on selected strokes & shapes.
+    /// Begins an interactive corner-scale, rotation, or image-crop drag on selected objects.
     fn begin_selection_transform(
         &mut self,
         doc: &Document,
@@ -8487,7 +8820,13 @@ impl AppController {
             .filter(|sh| self.selected_shapes.contains(&sh.id))
             .cloned()
             .collect();
-        if orig_strokes.is_empty() && orig_shapes.is_empty() {
+        let orig_images: Vec<PlacedImage> = pg
+            .placed_images
+            .iter()
+            .filter(|im| self.selected_placed_images.contains(&im.id))
+            .cloned()
+            .collect();
+        if orig_strokes.is_empty() && orig_shapes.is_empty() && orig_images.is_empty() {
             return;
         }
         self.pending_snip = None;
@@ -8498,11 +8837,12 @@ impl AppController {
             start_page,
             orig_strokes,
             orig_shapes,
+            orig_images,
             current_angle_deg: 0.0,
         });
     }
 
-    /// Updates live preview of selected strokes & shapes during corner scale or rotation handle drag.
+    /// Updates live preview of selected strokes, shapes & placed images during handle drag.
     fn update_selection_transform(
         &mut self,
         doc: &mut Document,
@@ -8538,6 +8878,18 @@ impl AppController {
                         slot.rotate_about(tf.center, rad);
                     }
                 }
+                for orig in &tf.orig_images {
+                    if let Some(slot) = pg.placed_images.iter_mut().find(|im| im.id == orig.id) {
+                        *slot = orig.clone();
+                        let mut next_deg = (orig.rotation_deg + deg) % 360.0;
+                        if next_deg > 180.0 {
+                            next_deg -= 360.0;
+                        } else if next_deg < -180.0 {
+                            next_deg += 360.0;
+                        }
+                        slot.rotation_deg = next_deg;
+                    }
+                }
             }
             SelectionHandle::TopLeft
             | SelectionHandle::TopRight
@@ -8555,7 +8907,7 @@ impl AppController {
                     SelectionHandle::BottomLeft => {
                         (Point::new(b.right(), b.y), -b.w, b.h)
                     }
-                    SelectionHandle::Rotate => unreachable!(),
+                    _ => unreachable!(),
                 };
                 let raw_sx = if orig_dx.abs() > 1.0 {
                     (page_pos.x - anchor.x) / orig_dx
@@ -8592,12 +8944,68 @@ impl AppController {
                         slot.scale_about(anchor, sx, sy);
                     }
                 }
+                for orig in &tf.orig_images {
+                    if let Some(slot) = pg.placed_images.iter_mut().find(|im| im.id == orig.id) {
+                        *slot = orig.clone();
+                        let nx = anchor.x + (orig.rect.x - anchor.x) * sx;
+                        let ny = anchor.y + (orig.rect.y - anchor.y) * sy;
+                        let nw = (orig.rect.w * sx).max(12.0);
+                        let nh = (orig.rect.h * sy).max(12.0);
+                        slot.rect = Rect::new(nx, ny, nw, nh);
+                    }
+                }
+            }
+            SelectionHandle::CropTop
+            | SelectionHandle::CropRight
+            | SelectionHandle::CropBottom
+            | SelectionHandle::CropLeft => {
+                let dx = page_pos.x - tf.start_page.x;
+                let dy = page_pos.y - tf.start_page.y;
+                for orig in &tf.orig_images {
+                    if let Some(slot) = pg.placed_images.iter_mut().find(|im| im.id == orig.id) {
+                        *slot = orig.clone();
+                        let [u0, v0, u1, v1] = orig.normalized_crop_uv();
+                        let uv_w = (u1 - u0).max(0.05);
+                        let uv_h = (v1 - v0).max(0.05);
+                        let full_w = orig.rect.w / uv_w;
+                        let full_h = orig.rect.h / uv_h;
+                        let min_uv = 0.08_f32;
+                        let mut nu0 = u0;
+                        let mut nv0 = v0;
+                        let mut nu1 = u1;
+                        let mut nv1 = v1;
+                        match tf.handle {
+                            SelectionHandle::CropLeft => {
+                                nu0 = (u0 + dx / full_w.max(1.0)).clamp(0.0, u1 - min_uv);
+                            }
+                            SelectionHandle::CropRight => {
+                                nu1 = (u1 + dx / full_w.max(1.0)).clamp(u0 + min_uv, 1.0);
+                            }
+                            SelectionHandle::CropTop => {
+                                nv0 = (v0 + dy / full_h.max(1.0)).clamp(0.0, v1 - min_uv);
+                            }
+                            SelectionHandle::CropBottom => {
+                                nv1 = (v1 + dy / full_h.max(1.0)).clamp(v0 + min_uv, 1.0);
+                            }
+                            _ => {}
+                        }
+                        let full_x0 = orig.rect.x - u0 * full_w;
+                        let full_y0 = orig.rect.y - v0 * full_h;
+                        slot.crop_uv = [nu0, nv0, nu1, nv1];
+                        slot.rect = Rect::new(
+                            full_x0 + nu0 * full_w,
+                            full_y0 + nv0 * full_h,
+                            ((nu1 - nu0) * full_w).max(12.0),
+                            ((nv1 - nv0) * full_h).max(12.0),
+                        );
+                    }
+                }
             }
         }
         doc.bump_revision();
     }
 
-    /// Commits an active scale/rotate handle drag as a single undoable step.
+    /// Commits an active scale/rotate/crop handle drag as a single undoable step.
     fn commit_selection_transform(&mut self, doc: &mut Document) {
         let Some(tf) = self.active_transform.take() else {
             return;
@@ -8631,6 +9039,20 @@ impl AppController {
                     page_index: self.page_index,
                     old_shapes: tf.orig_shapes,
                     new_shapes,
+                });
+            }
+        }
+        if !tf.orig_images.is_empty() {
+            let new_images: Vec<PlacedImage> = tf
+                .orig_images
+                .iter()
+                .filter_map(|o| pg.placed_images.iter().find(|im| im.id == o.id).cloned())
+                .collect();
+            if new_images != tf.orig_images {
+                actions.push(UndoAction::ReplacePlacedImages {
+                    page_index: self.page_index,
+                    old_images: tf.orig_images,
+                    new_images,
                 });
             }
         }
@@ -9293,6 +9715,9 @@ impl AppController {
             // Redraw only if hover target (margin handle or interactive field) changed or
             // an interactive modal/overlay/stamp preview is active.
             if self.active_stamp.is_some()
+                || self.active_signature.is_some()
+                || self.quick_switcher_open
+                || self.signature_pad_open
                 || self.settings_open
                 || self.pressure_curve_open
                 || self.help_open
@@ -9894,6 +10319,35 @@ impl AppController {
             }
             return AppCommand::Redraw;
         }
+        // Fuzzy Quick Switcher / Cross-Document Folder Search modal (#15)
+        if self.quick_switcher_open {
+            for ch in text.chars() {
+                if !ch.is_control() {
+                    self.quick_switcher_query.push(ch);
+                }
+            }
+            self.quick_switcher_selected = 0;
+            self.quick_switcher_scroll = 0;
+            if self.quick_switcher_tab == QuickSwitcherTab::FolderSearch
+                && self.quick_switcher_query.trim().len() >= 2
+            {
+                return AppCommand::StartFolderSearch {
+                    query: self.quick_switcher_query.clone(),
+                };
+            }
+            return AppCommand::Redraw;
+        }
+
+        // Vector Signing Pad modal (#20)
+        if self.signature_pad_open {
+            for ch in text.chars() {
+                if !ch.is_control() && self.signature_pad_name.chars().count() < 40 {
+                    self.signature_pad_name.push(ch);
+                }
+            }
+            return AppCommand::Redraw;
+        }
+
         if self.stamp_editor_open {
             for ch in text.chars() {
                 if !ch.is_control() && self.stamp_editor_name.chars().count() < 28 {
@@ -10161,6 +10615,8 @@ impl AppController {
                 || self.search_input_active
                 || self.stamp_editor_open
                 || self.bookmark_editor_open
+                || self.quick_switcher_open
+                || self.signature_pad_open
                 || self.pending_gap_insert_after.is_some())
     }
 
@@ -11041,7 +11497,7 @@ impl AppController {
         AppCommand::Redraw
     }
 
-    fn delete_selection(&mut self, doc: &mut Document) {
+    pub fn delete_selection(&mut self, doc: &mut Document) {
         let mut actions = Vec::new();
         if let Some(pg) = doc.pages.get(self.page_index) {
             if !self.selected_strokes.is_empty() {
@@ -11094,11 +11550,23 @@ impl AppController {
                     }
                 }
             }
+            // Also delete explicitly selected PlacedImages (e.g. pasted/dropped image or SVG)
+            for img in &pg.placed_images {
+                if self.selected_placed_images.contains(&img.id)
+                    && doc.is_layer_editable(img.layer_id)
+                {
+                    actions.push(UndoAction::RemovePlacedImage {
+                        page_index: self.page_index,
+                        image: img.clone(),
+                    });
+                }
+            }
             // If an active Select marquee overlaps placed snip images, Delete also removes them (undoable!)
             if let Some((sp_idx, sel_r)) = self.pending_snip {
                 if sp_idx == self.page_index {
                     for img in &pg.placed_images {
                         if doc.is_layer_editable(img.layer_id)
+                            && !self.selected_placed_images.contains(&img.id)
                             && img.rect.containment_in(&sel_r) >= 0.50
                         {
                             actions.push(UndoAction::RemovePlacedImage {
@@ -11125,7 +11593,400 @@ impl AppController {
             self.selected_strokes.clear();
             self.selected_shapes.clear();
             self.selected_fields.clear();
+            self.selected_placed_images.clear();
+            self.image_crop_mode = false;
             self.set_toast("Deleted selection");
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 4 Helpers: #12 Placed Images, #15 Quick Switcher, #20 Signatures
+    // ------------------------------------------------------------------------
+
+    /// Returns the currently selected `PlacedImage` when exactly one placed image is selected
+    /// (with no strokes/shapes mixed in), used for image Quick Actions & Crop mode.
+    pub fn single_selected_placed_image<'a>(&self, doc: &'a Document) -> Option<&'a PlacedImage> {
+        if self.selected_placed_images.len() != 1
+            || !self.selected_strokes.is_empty()
+            || !self.selected_shapes.is_empty()
+            || self.focused_field.is_some()
+        {
+            return None;
+        }
+        let id = &self.selected_placed_images[0];
+        doc.pages
+            .get(self.page_index)?
+            .placed_images
+            .iter()
+            .find(|im| &im.id == id)
+    }
+
+    /// Places a decoded PNG/JPEG/WebP/BMP/SVG image centered at `center_pt` on `active_layer_id`
+    /// (scaled cleanly to fit ~42% of the page width if oversized) and IMMEDIATELY auto-selects it
+    /// in `Select` tool with transform handles ready!
+    pub fn place_decoded_image(
+        &mut self,
+        doc: &mut Document,
+        page_index: usize,
+        center_pt: Point,
+        media: DecodedMedia,
+    ) -> Option<String> {
+        if !self.check_active_layer_editable(doc) {
+            return None;
+        }
+        let pg = doc.pages.get(page_index)?;
+        let max_w = (pg.effective_base_width() * 0.48).clamp(160.0, 420.0);
+        let max_h = (pg.effective_base_height() * 0.48).clamp(140.0, 420.0);
+        let aspect = media.height_px.max(1) as f32 / media.width_px.max(1) as f32;
+        let mut w = (media.width_px as f32 * 0.5).clamp(72.0, max_w);
+        let mut h = w * aspect;
+        if h > max_h {
+            h = max_h;
+            w = (h / aspect.max(0.05)).max(36.0);
+        }
+        let rect = Rect::new(center_pt.x - w * 0.5, center_pt.y - h * 0.5, w, h);
+        let id = format!("img_{}", doc.alloc_id());
+        let placed = PlacedImage::new(
+            id.clone(),
+            rect,
+            media.width_px,
+            media.height_px,
+            media.png_bytes,
+            doc.active_layer_id,
+        );
+        doc.execute(UndoAction::AddPlacedImage {
+            page_index,
+            image: placed,
+        });
+        self.unfocus_text_field(doc);
+        self.page_index = page_index;
+        self.mode = AppMode::Pen;
+        self.set_pen_tool(PenToolKind::Select);
+        self.clear_all_selections();
+        self.selected_placed_images.push(id.clone());
+        self.image_crop_mode = false;
+        self.set_toast(format!(
+            "Placed image ({}x{} px) — drag handles to scale/rotate/crop",
+            media.width_px, media.height_px
+        ));
+        Some(id)
+    }
+
+    /// Adjusts opacity of selected placed image(s) by `delta` (`0.05..=1.0`) in 1 undoable step.
+    pub fn adjust_selected_image_opacity(&mut self, doc: &mut Document, delta: f32) -> bool {
+        if self.selected_placed_images.is_empty() {
+            return false;
+        }
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        let old_images: Vec<PlacedImage> = pg
+            .placed_images
+            .iter()
+            .filter(|im| {
+                self.selected_placed_images.contains(&im.id)
+                    && doc.is_layer_editable(im.layer_id)
+            })
+            .cloned()
+            .collect();
+        if old_images.is_empty() {
+            return false;
+        }
+        let mut new_images = old_images.clone();
+        let mut last_pct = 100i32;
+        for im in &mut new_images {
+            im.opacity = ((im.opacity + delta) * 20.0).round() / 20.0;
+            im.opacity = im.opacity.clamp(0.05, 1.0);
+            last_pct = (im.opacity * 100.0).round() as i32;
+        }
+        if new_images == old_images {
+            return false;
+        }
+        doc.execute(UndoAction::ReplacePlacedImages {
+            page_index: self.page_index,
+            old_images,
+            new_images,
+        });
+        self.set_toast(format!("Image opacity: {last_pct}%"));
+        true
+    }
+
+    /// Resets `crop_uv` of selected placed image(s) to `[0, 0, 1, 1]` and restores full uncropped rect in 1 undoable step.
+    pub fn reset_selected_image_crop(&mut self, doc: &mut Document) -> bool {
+        if self.selected_placed_images.is_empty() {
+            return false;
+        }
+        let Some(pg) = doc.pages.get(self.page_index) else {
+            return false;
+        };
+        let old_images: Vec<PlacedImage> = pg
+            .placed_images
+            .iter()
+            .filter(|im| {
+                self.selected_placed_images.contains(&im.id)
+                    && doc.is_layer_editable(im.layer_id)
+                    && im.is_cropped()
+            })
+            .cloned()
+            .collect();
+        if old_images.is_empty() {
+            return false;
+        }
+        let mut new_images = old_images.clone();
+        for im in &mut new_images {
+            let [u0, v0, u1, v1] = im.normalized_crop_uv();
+            let full_w = im.rect.w / (u1 - u0).max(0.05);
+            let full_h = im.rect.h / (v1 - v0).max(0.05);
+            im.rect = Rect::new(
+                im.rect.x - u0 * full_w,
+                im.rect.y - v0 * full_h,
+                full_w,
+                full_h,
+            );
+            im.crop_uv = [0.0, 0.0, 1.0, 1.0];
+        }
+        doc.execute(UndoAction::ReplacePlacedImages {
+            page_index: self.page_index,
+            old_images,
+            new_images,
+        });
+        self.image_crop_mode = false;
+        self.set_toast("Reset image crop");
+        true
+    }
+
+    /// Places a saved vector signature on `active_layer_id` in 1 undoable batch AND immediately
+    /// auto-selects all placed strokes in `Select` tool with full #2 transform handles!
+    pub fn place_signature_strokes(
+        &mut self,
+        doc: &mut Document,
+        page_index: usize,
+        center: Point,
+        sig: &SavedSignature,
+    ) -> Vec<u64> {
+        if !self.check_active_layer_editable(doc) {
+            return Vec::new();
+        }
+        let layer_id = doc.active_layer_id;
+        let strokes = sig.instantiate_at(page_index, center, layer_id, || doc.alloc_id());
+        if strokes.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<u64> = strokes.iter().map(|s| s.id).collect();
+        let actions: Vec<UndoAction> = strokes
+            .into_iter()
+            .map(|stroke| UndoAction::AddStroke { page_index, stroke })
+            .collect();
+        doc.execute(UndoAction::Batch(actions));
+        self.unfocus_text_field(doc);
+        self.page_index = page_index;
+        self.mode = AppMode::Pen;
+        self.set_pen_tool(PenToolKind::Select);
+        self.clear_all_selections();
+        self.selected_strokes = ids.clone();
+        self.set_toast(format!(
+            "Placed signature '{}' — drag handles to resize/rotate",
+            sig.name
+        ));
+        ids
+    }
+
+    /// Places today's local date (`YYYY-MM-DD`) as crisp vector strokes on `active_layer_id`
+    /// and auto-selects them with full #2 transform handles!
+    pub fn place_today_date_strokes(
+        &mut self,
+        doc: &mut Document,
+        page_index: usize,
+        center: Point,
+        color: [u8; 4],
+    ) -> Vec<u64> {
+        if !self.check_active_layer_editable(doc) {
+            return Vec::new();
+        }
+        let date_str = today_iso_date();
+        let layer_id = doc.active_layer_id;
+        let strokes =
+            make_date_vector_strokes(&date_str, page_index, center, color, layer_id, || {
+                doc.alloc_id()
+            });
+        if strokes.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<u64> = strokes.iter().map(|s| s.id).collect();
+        let actions: Vec<UndoAction> = strokes
+            .into_iter()
+            .map(|stroke| UndoAction::AddStroke { page_index, stroke })
+            .collect();
+        doc.execute(UndoAction::Batch(actions));
+        self.unfocus_text_field(doc);
+        self.page_index = page_index;
+        self.mode = AppMode::Pen;
+        self.set_pen_tool(PenToolKind::Select);
+        self.clear_all_selections();
+        self.selected_strokes = ids.clone();
+        self.set_toast(format!("Placed date {date_str} — drag handles to resize"));
+        ids
+    }
+
+    fn handle_quick_switcher_key(&mut self, key: KeyInput, mods: Modifiers) -> AppCommand {
+        match key {
+            KeyInput::Escape => {
+                self.quick_switcher_open = false;
+                AppCommand::Redraw
+            }
+            KeyInput::Tab | KeyInput::BackTab => {
+                self.quick_switcher_tab = match self.quick_switcher_tab {
+                    QuickSwitcherTab::Files => QuickSwitcherTab::FolderSearch,
+                    QuickSwitcherTab::FolderSearch => QuickSwitcherTab::Files,
+                };
+                self.quick_switcher_selected = 0;
+                self.quick_switcher_scroll = 0;
+                if self.quick_switcher_tab == QuickSwitcherTab::FolderSearch
+                    && !self.quick_switcher_query.trim().is_empty()
+                {
+                    return AppCommand::StartFolderSearch {
+                        query: self.quick_switcher_query.clone(),
+                    };
+                }
+                AppCommand::Redraw
+            }
+            KeyInput::Up => {
+                self.quick_switcher_selected = self.quick_switcher_selected.saturating_sub(1);
+                AppCommand::Redraw
+            }
+            KeyInput::Down => {
+                let max_len = match self.quick_switcher_tab {
+                    QuickSwitcherTab::Files => crate::app::recent::filter_quick_switcher_files(
+                        &self.quick_switcher_files,
+                        &self.quick_switcher_query,
+                    )
+                    .len(),
+                    QuickSwitcherTab::FolderSearch => self.folder_search_hits.len(),
+                };
+                if max_len > 0 {
+                    self.quick_switcher_selected =
+                        (self.quick_switcher_selected + 1).min(max_len - 1);
+                }
+                AppCommand::Redraw
+            }
+            KeyInput::Enter => {
+                match self.quick_switcher_tab {
+                    QuickSwitcherTab::Files => {
+                        let filtered = crate::app::recent::filter_quick_switcher_files(
+                            &self.quick_switcher_files,
+                            &self.quick_switcher_query,
+                        );
+                        if let Some(item) = filtered.get(self.quick_switcher_selected) {
+                            let path = item.path.clone();
+                            self.quick_switcher_open = false;
+                            return AppCommand::OpenFileAtLocation {
+                                path,
+                                page_index: None,
+                                rect: None,
+                            };
+                        }
+                    }
+                    QuickSwitcherTab::FolderSearch => {
+                        if let Some(hit) = self.folder_search_hits.get(self.quick_switcher_selected)
+                        {
+                            let path = hit.path.clone();
+                            let page_index = Some(hit.page_index);
+                            let rect = hit.rect;
+                            self.quick_switcher_open = false;
+                            return AppCommand::OpenFileAtLocation {
+                                path,
+                                page_index,
+                                rect,
+                            };
+                        } else if !self.quick_switcher_query.trim().is_empty() {
+                            return AppCommand::StartFolderSearch {
+                                query: self.quick_switcher_query.clone(),
+                            };
+                        }
+                    }
+                }
+                AppCommand::Redraw
+            }
+            KeyInput::Backspace => {
+                self.quick_switcher_query.pop();
+                self.quick_switcher_selected = 0;
+                self.quick_switcher_scroll = 0;
+                if self.quick_switcher_tab == QuickSwitcherTab::FolderSearch {
+                    if self.quick_switcher_query.trim().is_empty() {
+                        self.folder_search_hits.clear();
+                        self.folder_search_in_progress = false;
+                    } else {
+                        return AppCommand::StartFolderSearch {
+                            query: self.quick_switcher_query.clone(),
+                        };
+                    }
+                }
+                AppCommand::Redraw
+            }
+            KeyInput::Char('p') | KeyInput::Char('P') if mods.ctrl => {
+                self.quick_switcher_open = false;
+                AppCommand::Redraw
+            }
+            KeyInput::Char('n') if mods.ctrl => {
+                self.handle_quick_switcher_key(KeyInput::Down, Modifiers::default())
+            }
+            KeyInput::Char('k') if mods.ctrl => {
+                self.handle_quick_switcher_key(KeyInput::Up, Modifiers::default())
+            }
+            KeyInput::Char(ch) if !mods.ctrl && !mods.alt => {
+                self.quick_switcher_query.push(ch);
+                self.quick_switcher_selected = 0;
+                self.quick_switcher_scroll = 0;
+                if self.quick_switcher_tab == QuickSwitcherTab::FolderSearch
+                    && self.quick_switcher_query.trim().len() >= 2
+                {
+                    return AppCommand::StartFolderSearch {
+                        query: self.quick_switcher_query.clone(),
+                    };
+                }
+                AppCommand::Redraw
+            }
+            _ => AppCommand::Redraw,
+        }
+    }
+
+    fn handle_signature_pad_key(&mut self, key: KeyInput, mods: Modifiers) -> AppCommand {
+        match key {
+            KeyInput::Escape => {
+                self.signature_pad_open = false;
+                self.signature_pad_active_stroke = None;
+                self.signature_pad_name_focused = false;
+                AppCommand::Redraw
+            }
+            KeyInput::Backspace => {
+                if self.signature_pad_name_focused || !self.signature_pad_name.is_empty() {
+                    self.signature_pad_name.pop();
+                } else {
+                    self.signature_pad_strokes.pop();
+                }
+                AppCommand::Redraw
+            }
+            KeyInput::Enter => {
+                if !self.signature_pad_strokes.is_empty() {
+                    let name = if self.signature_pad_name.trim().is_empty() {
+                        "Signature".to_string()
+                    } else {
+                        self.signature_pad_name.trim().to_string()
+                    };
+                    let strokes = std::mem::take(&mut self.signature_pad_strokes);
+                    self.signature_pad_name.clear();
+                    return AppCommand::SaveSignature { name, strokes };
+                }
+                AppCommand::Redraw
+            }
+            KeyInput::Char(ch) if !mods.ctrl && !mods.alt => {
+                self.signature_pad_name_focused = true;
+                if self.signature_pad_name.len() < 40 {
+                    self.signature_pad_name.push(ch);
+                }
+                AppCommand::Redraw
+            }
+            _ => AppCommand::Redraw,
         }
     }
 
@@ -11986,14 +12847,14 @@ pub fn place_snip_right_with_answer_box(
     let answer_id = answer_field.id.clone();
 
     let img_id = doc.alloc_id();
-    let placed = crate::model::PlacedImage {
-        id: format!("img_{}", img_id),
-        rect: dest_rect,
+    let placed = crate::model::PlacedImage::new(
+        format!("img_{}", img_id),
+        dest_rect,
+        px_w,
+        px_h,
         png_bytes,
-        width_px: px_w,
-        height_px: px_h,
-        layer_id: doc.active_layer_id,
-    };
+        doc.active_layer_id,
+    );
 
     let mut batch = Vec::with_capacity(3);
     if new_m != old_m {
@@ -12057,14 +12918,14 @@ pub fn place_snip_new_page_with_answer_box(
     let answer_id = answer_field.id.clone();
 
     let img_id = doc.alloc_id();
-    let placed = crate::model::PlacedImage {
-        id: format!("img_{}", img_id),
-        rect: dest_rect,
+    let placed = crate::model::PlacedImage::new(
+        format!("img_{}", img_id),
+        dest_rect,
+        px_w,
+        px_h,
         png_bytes,
-        width_px: px_w,
-        height_px: px_h,
-        layer_id: doc.active_layer_id,
-    };
+        doc.active_layer_id,
+    );
 
     doc.execute(UndoAction::Batch(vec![
         UndoAction::InsertBlankPage {
@@ -12225,6 +13086,71 @@ pub fn resolve_pdf_in_same_folder(current_pdf: &std::path::Path, query: &str) ->
     }
     let matches = list_sibling_pdfs(current_pdf, trimmed);
     matches.into_iter().next().map(|(_, p)| p)
+}
+
+/// Lists supported image/SVG files in the same folder as `current_pdf` matching `query`.
+pub fn list_sibling_images(current_pdf: &std::path::Path, query: &str) -> Vec<(String, PathBuf)> {
+    let dir = current_pdf
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let q = query.trim().to_ascii_lowercase();
+    let mut scored: Vec<(u8, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() || !is_supported_image_path(&p) {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let low = fname.to_ascii_lowercase();
+        let rank = if q.is_empty() {
+            1
+        } else if low == q {
+            0
+        } else if low.starts_with(&q) {
+            1
+        } else if low.contains(&q) {
+            2
+        } else if is_fuzzy_subseq(&q, &low) {
+            3
+        } else {
+            continue;
+        };
+        scored.push((rank, fname, p));
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(12)
+        .map(|(_, f, p)| (f, p))
+        .collect()
+}
+
+pub fn resolve_image_in_same_folder(current_pdf: &std::path::Path, query: &str) -> Option<PathBuf> {
+    let trimmed = query.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = PathBuf::from(trimmed);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Some(dir) = current_pdf.parent() {
+        let rel = dir.join(trimmed);
+        if rel.is_file() {
+            return Some(rel);
+        }
+    }
+    list_sibling_images(current_pdf, trimmed)
+        .into_iter()
+        .next()
+        .map(|(_, p)| p)
 }
 
 fn is_fuzzy_subseq(needle: &str, haystack: &str) -> bool {

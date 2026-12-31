@@ -13,7 +13,7 @@ use covalence::storage::{
     create_blank_notebook_pdf, default_notebook_path, export_shareable_pdf_full,
     parse_export_page_range, save_sidecar, ExportOptions, NotebookPageSize,
 };
-use covalence::wayland::{open_document, run_gui_with_session};
+use covalence::wayland::{open_document, run_gui_diff, run_gui_with_session};
 
 fn print_usage() {
     eprintln!(
@@ -23,6 +23,7 @@ fn print_usage() {
            covalence [--new-window] [--restore] [doc1.pdf doc2.pdf ...]\n\
                                                           Open PDF(s) as tabs, or launch Welcome Screen when no files given\n\
            covalence --new-note [path.pdf]                Create & open a standalone blank notebook\n\
+           covalence --diff <a.pdf> <b.pdf>               Open Visual & Text PDF Diff comparison mode\n\
            covalence --mcp [document.pdf] [--allow-mcp]   Run local-only MCP server on stdio\n\
            covalence --scan <document.pdf>                Run hybrid OCR/CV scan & cache sidecar\n\
            covalence --export <document.pdf> [--pages 1-5,8] [--clean] [-o out.pdf] [--force]\n\
@@ -51,6 +52,19 @@ fn main() -> ExitCode {
 
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("covalence {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    // Visual & Text PDF Diff comparison (`covalence --diff a.pdf b.pdf`)
+    if args[0] == "--diff" {
+        let (Some(a), Some(b)) = (args.get(1), args.get(2)) else {
+            eprintln!("usage: covalence --diff <a.pdf> <b.pdf>");
+            return ExitCode::from(2);
+        };
+        if let Err(e) = run_gui_diff(&PathBuf::from(a), &PathBuf::from(b), config) {
+            eprintln!("covalence diff error: {e}");
+            return ExitCode::FAILURE;
+        }
         return ExitCode::SUCCESS;
     }
 
